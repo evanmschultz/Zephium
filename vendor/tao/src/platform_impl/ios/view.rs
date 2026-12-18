@@ -643,7 +643,9 @@ pub fn create_delegate_class() {
 
       // Dynamically set the delegate class name
       config.setDelegateClass(Some(super::scene::TaoSceneDelegate::class()));
-      Retained::as_ptr(&config) as _
+      // UIKit takes the result as an autoreleased return value. A borrowed
+      // pointer here is freed when `config` drops, before UIKit retains it.
+      Retained::autorelease_return(config) as _
     }
   }
 

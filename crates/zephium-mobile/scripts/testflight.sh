@@ -81,6 +81,12 @@ restore() {
 }
 trap restore EXIT
 
+# No upload of a build whose release form has not started: a debug build can
+# survive faults that end an optimized one at launch.
+if [ "$mode" = upload ]; then
+  "$crate_dir/scripts/release-smoke.sh"
+fi
+
 # The swift shim in tools/ is needed by the Tauri Swift package on Xcode 27.
 export PATH="$crate_dir/tools:$PATH"
 

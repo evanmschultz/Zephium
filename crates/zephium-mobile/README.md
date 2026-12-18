@@ -120,24 +120,32 @@ sends a made-up event through the same path as UIKit's.
 
 ## Pair with the Mac and sync
 
-1. Install and open the Zephium Mac app built from this fork. It listens for
-   sync only on Tailscale addresses (100.64.0.0/10 and fd7a:115c:a1e0::/48),
-   port 47821, and only once a device is paired.
-2. In Terminal on the Mac, at the root of this repository, run
-   `crates/zephium-sync/scripts/pair-qr.sh iphone` (or `ipad`; each device
-   needs a name not yet paired). It pairs a new device with
-   `zephium-sync pair`, building the release binary the first time, and
-   shows the pairing link as a QR code in Quick Look. It never prints the
-   link. Add `--data-dir DIR` for another data folder.
+1. Install and open the Zephium Mac app built from this fork, and have
+   Tailscale on and signed in on the Mac and on the device. The Mac listens
+   for sync only on Tailscale addresses (100.64.0.0/10 and
+   fd7a:115c:a1e0::/48), port 47821, and only while a device is linked or
+   waiting to link.
+2. On the Mac: Zephium > Settings > Sync. The page says whether Tailscale is
+   connected and under what name; Check again reads it anew. Choose Link a
+   device, keep or change the suggested name (iPhone, iPad, ...), and choose
+   Show code. The app draws the QR code itself; the link it holds is never
+   written to disk or a log.
 3. Point the iPhone's or iPad's Camera at the code and tap the Zephium
    banner. Zephium opens and asks "Pair with your Mac?", naming the Mac. Tap
    Pair. Nothing is kept before that tap, because any web page can open a
    `zephium-sync://` link too; a page inside Zephium cannot open one at all.
-   The phone keeps the link in its app data folder (file mode 0600), syncs
-   once and says so.
-4. Close the preview. The script then removes the code image, which holds
-   the device's secret.
-5. The Mac app notices the new device within ten seconds; it needs no restart.
+   The phone keeps the link in its app data folder (file mode 0600) and
+   syncs at once.
+4. The Mac's dialog changes from "Waiting for the device…" to "Linked:
+   <name>" when that first signed request arrives, then closes. The device
+   is listed under Linked devices, with when it last synced and a Remove
+   button.
+
+A code works once and for ten minutes. Closing the dialog before the device
+used it withdraws it; an unused code older than ten minutes is refused and
+removed by the Mac. For a device that cannot scan, Show link instead under
+the code reveals the link with a Copy button; paste it under Settings > Sync
+> Paste a link instead on the device.
 
 In debug builds the development driver's
 `{"op": "open_url", "link": "zephium-sync://pair?..."}` has the app open a link
@@ -145,10 +153,12 @@ through iOS, as the Camera app would, and
 `{"op": "alert_tap", "title": "Pair"}` taps a button of the dialog on top.
 Its output redacts the link.
 
-Without a camera, `cargo run -p zephium-sync --release -- pair --name iphone`
-prints the link instead (add `--host <magicdns-name>` and `--ip <tailnet-ip>`
-if it cannot find them). Paste it under Settings > Sync > Paste a link
-instead. The link holds the secret: do not share it or leave it in a log.
+Without the Mac app's window (a headless Mac),
+`cargo run -p zephium-sync --release -- pair --name iphone` prints a link
+instead (add `--host <magicdns-name>` and `--ip <tailnet-ip>` if it cannot
+find them). It follows the same ten-minute rule. Paste it under Settings >
+Sync > Paste a link instead. The link holds the secret: do not share it or
+leave it in a log.
 
 `zephium-sync list`, `revoke <name-or-id>`, `off` and `on` manage devices.
 The default data folder is the release app's, `app.zephium`. A development

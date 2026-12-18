@@ -5,7 +5,10 @@
 //! device is paired and sync is on, it keeps one listener on each tailnet
 //! address at [`DEFAULT_PORT`](crate::DEFAULT_PORT); otherwise none. It
 //! never binds a wildcard or a LAN address. Pairing, revoking and turning
-//! sync off or on from the command line take effect at the next scan.
+//! sync off or on from the command line take effect at the next scan;
+//! [`rescan_now`] lets the app's own Settings skip the wait. A pairing left
+//! unused for [`LINK_TTL_SECS`](crate::sidecar::LINK_TTL_SECS) is refused and
+//! removed, and a waiting pairing links on its device's first signed request.
 //!
 //! Each connection carries one signed request and one signed reply. Nothing
 //! is read past the head until the device and its clock check out, and a
@@ -17,14 +20,14 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::auth::{self, ReplayGuard};
 use crate::http::{self, Head, HttpError};
 use crate::hub::{self, HubError};
-use crate::sidecar::Sidecar;
+use crate::sidecar::{LinkState, Sidecar};
 use crate::wire::{self, SyncRequest, MAX_BODY_BYTES, MAX_ID_CHARS};
 use crate::{tailnet, SharedStore, DEFAULT_PORT, SIDECAR_FILE};
 
@@ -43,6 +46,33 @@ const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const EXCHANGE_DEADLINE: Duration = Duration::from_secs(60);
 /// The saved session is read from the store at most this often.
 const SESSION_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Wakes the supervisor before its next [`RESCAN`].
+static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Has the supervisor read the sidecar and the addresses again now, as after
+/// a pairing, a removal or the sync switch in Settings.
+pub fn rescan_now() {
+    *lock(&WAKE.0) = true;
+    WAKE.1.notify_all();
+}
+
+/// Sleeps up to `timeout`, or until [`rescan_now`].
+fn wait_for_rescan(timeout: Duration) {
+    let mut woken = lock(&WAKE.0);
+    let deadline = Instant::now() + timeout;
+    while !*woken {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        woken = WAKE
+            .1
+            .wait_timeout(woken, left)
+            .map_or_else(|poisoned| poisoned.into_inner().0, |(guard, _)| guard);
+    }
+    *woken = false;
+}
 
 /// Starts the supervisor thread for `data_dir`, the folder that holds the
 /// store and `sync.sqlite`. Returns at once; the thread runs until exit.
@@ -136,9 +166,11 @@ impl Shared {
         Sidecar::open(&self.data_dir).ok()
     }
 
-    /// Listen only while a device is paired and sync is on.
-    fn should_listen(&self) -> bool {
+    /// Listen only while a device is paired and sync is on. Pairings left
+    /// unused too long go first.
+    fn should_listen(&self, now: i64) -> bool {
         self.sidecar().is_some_and(|sidecar| {
+            let _ = sidecar.purge_expired_links(now);
             sidecar.enabled().unwrap_or(false) && sidecar.has_devices().unwrap_or(false)
         })
     }
@@ -149,7 +181,7 @@ fn supervise(shared: &Arc<Shared>) {
     // Addresses whose bind failure was already reported.
     let mut failed: BTreeSet<SocketAddr> = BTreeSet::new();
     loop {
-        let wanted: Vec<SocketAddr> = if shared.should_listen() {
+        let wanted: Vec<SocketAddr> = if shared.should_listen(auth::now_unix()) {
             tailnet::local_addresses()
                 .into_iter()
                 .map(|ip| SocketAddr::new(ip, DEFAULT_PORT))
@@ -184,7 +216,7 @@ fn supervise(shared: &Arc<Shared>) {
                 }
             }
         }
-        std::thread::sleep(RESCAN);
+        wait_for_rescan(RESCAN);
     }
 }
 
@@ -415,6 +447,12 @@ fn respond<R: Read>(
     let Some(sidecar) = shared.sidecar() else {
         return Some(unauthorized());
     };
+    // An expired pairing is removed here and never answered.
+    match sidecar.link_state(claim.device, now) {
+        Ok(LinkState::Waiting { .. } | LinkState::Linked) => {}
+        Ok(LinkState::Expired | LinkState::Gone) => return Some(unauthorized()),
+        Err(_) => return Some(plain(500, "state")),
+    }
     let secret = match sidecar.device_secret(claim.device) {
         Ok(Some(secret)) => secret,
         Ok(None) => return Some(unauthorized()),
@@ -441,6 +479,17 @@ fn respond<R: Read>(
     }
     if !lock(&shared.replay).admit(claim.signature, claim.ts, now) {
         return Some(unauthorized());
+    }
+    // The device proved its secret: a waiting pairing is now linked.
+    if sidecar.finish_link(claim.device).is_err() {
+        return Some(plain(500, "state"));
+    }
+    // The pairing may have been withdrawn or have expired while the request
+    // was read: only a device that is linked now is answered.
+    match sidecar.link_state(claim.device, now) {
+        Ok(LinkState::Linked) => {}
+        Ok(_) => return Some(unauthorized()),
+        Err(_) => return Some(plain(500, "state")),
     }
     let signer = Signer {
         secret,
@@ -750,6 +799,69 @@ mod tests {
         answer.join().unwrap();
     }
 
+    /// A pairing made the way Settings makes one, with its link.
+    fn pending_link(dir: &Path, server: &FixedServer, name: &str, now: i64) -> PairingLink {
+        let sidecar = Sidecar::open(dir).unwrap();
+        let device = sidecar.add_pending_device(name, now).unwrap();
+        PairingLink::new(
+            sidecar.mac_id().unwrap(),
+            device.id,
+            None,
+            vec![server.local_addr().ip()],
+            server.local_addr().port(),
+            &device.secret,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_new_pairing_waits_links_on_its_first_signed_request_and_expires_unused() {
+        let fx = fixture();
+        let sidecar = Sidecar::open(&fx.dir).unwrap();
+        let now = auth::now_unix();
+
+        // Made now: the code waits, then the device's signed hello links it.
+        let phone = pending_link(&fx.dir, &fx.server, "iPhone", now);
+        assert!(matches!(
+            sidecar.link_state(&phone.device_id, now).unwrap(),
+            LinkState::Waiting { .. }
+        ));
+        client::hello(&phone).unwrap();
+        assert_eq!(
+            sidecar.link_state(&phone.device_id, now).unwrap(),
+            LinkState::Linked
+        );
+
+        // A code left unused for ten minutes is refused, and its device goes.
+        let late = pending_link(
+            &fx.dir,
+            &fx.server,
+            "iPad",
+            now - crate::sidecar::LINK_TTL_SECS,
+        );
+        assert!(matches!(client::hello(&late), Err(SyncError::Unauthorized)));
+        assert!(sidecar.device_secret(&late.device_id).unwrap().is_none());
+        assert_eq!(
+            sidecar.link_state(&late.device_id, now).unwrap(),
+            LinkState::Gone
+        );
+
+        // A code whose dialog closed before the device used it is refused.
+        let cancelled = pending_link(&fx.dir, &fx.server, "iPad", now);
+        assert!(sidecar.cancel_link(&cancelled.device_id).unwrap());
+        assert!(matches!(
+            client::hello(&cancelled),
+            Err(SyncError::Unauthorized)
+        ));
+
+        // Removing a linked device cuts it off the same way.
+        assert_eq!(sidecar.revoke(&phone.device_id).unwrap(), 1);
+        assert!(matches!(
+            client::hello(&phone),
+            Err(SyncError::Unauthorized)
+        ));
+    }
+
     #[test]
     fn only_loopback_is_taken_as_a_fixed_address() {
         let (store, _) = store_with_profile();
@@ -762,13 +874,20 @@ mod tests {
         let (store, _) = store_with_profile();
         let dir = tempfile::tempdir().unwrap();
         let shared = Shared::new(store, dir.path().to_path_buf());
-        assert!(!shared.should_listen(), "no sidecar");
+        assert!(!shared.should_listen(1), "no sidecar");
         let sidecar = Sidecar::open(dir.path()).unwrap();
-        assert!(!shared.should_listen(), "no device");
+        assert!(!shared.should_listen(1), "no device");
         sidecar.add_device("iphone", 1).unwrap();
-        assert!(shared.should_listen());
+        assert!(shared.should_listen(1));
         sidecar.set_enabled(false).unwrap();
-        assert!(!shared.should_listen(), "sync off");
+        assert!(!shared.should_listen(1), "sync off");
+        sidecar.set_enabled(true).unwrap();
+        sidecar.revoke("iphone").unwrap();
+        sidecar.add_pending_device("ipad", 100).unwrap();
+        assert!(shared.should_listen(100), "a waiting pairing listens");
+        let expired = 100 + crate::sidecar::LINK_TTL_SECS;
+        assert!(!shared.should_listen(expired), "an unused pairing goes");
+        assert!(!sidecar.has_devices().unwrap());
     }
 
     #[test]

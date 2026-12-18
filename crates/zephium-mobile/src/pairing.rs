@@ -1,6 +1,6 @@
 //! Pairing by a link the system opens. The Camera app opens the
-//! `zephium-sync://pair?...` link of the QR code that `pair-qr.sh` shows on
-//! the Mac. Any web page can open such a link too, so the app pairs only
+//! `zephium-sync://pair?...` link of the QR code the Mac app shows under
+//! Settings > Sync > Link a device. Any web page can open such a link too, so the app pairs only
 //! after the person taps Pair in a dialog that names the Mac. A link holds
 //! the device secret: the words here name the Mac and never repeat the link.
 

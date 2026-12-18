@@ -1,4 +1,5 @@
-//! Tailscale address ranges, and on macOS the Mac's own tailnet addresses.
+//! Tailscale address ranges, on macOS the Mac's own tailnet addresses, and
+//! how Tailscale stands on this Mac.
 //!
 //! Tailscale gives each node one IPv4 address in the CGNAT range
 //! 100.64.0.0/10 and one IPv6 address in fd7a:115c:a1e0::/48. The Mac binds
@@ -6,6 +7,7 @@
 //! tailnet.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
 
 pub fn is_tailnet_v4(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
@@ -106,6 +108,202 @@ pub fn local_addresses() -> Vec<IpAddr> {
     tailscale_addresses(&found)
 }
 
+/// Where the Tailscale command may be. A Mac app starts with a short PATH,
+/// so the usual install places are named too.
+const TAILSCALE_COMMANDS: [&str; 4] = [
+    "tailscale",
+    "/opt/homebrew/bin/tailscale",
+    "/usr/local/bin/tailscale",
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+];
+/// The Mac app's own bundle, present even when its command is not installed.
+const TAILSCALE_APP: &str = "/Applications/Tailscale.app";
+/// How long `tailscale status` may take before it counts as not answering.
+const STATUS_DEADLINE: Duration = Duration::from_secs(3);
+/// Most bytes of status read; this Mac's part comes first and is small.
+const MAX_STATUS_BYTES: u64 = 4 * 1024 * 1024;
+
+/// What `tailscale status --json` reports about this Mac.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliStatus {
+    /// The daemon's state, such as `Running`, `NeedsLogin` or `Stopped`.
+    pub backend: Option<String>,
+    /// This Mac's MagicDNS name, without its final dot.
+    pub host: Option<String>,
+    /// This Mac's tailnet addresses.
+    pub ips: Vec<IpAddr>,
+}
+
+/// What asking the Tailscale command gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliOutcome {
+    /// No Tailscale command was found.
+    Missing,
+    /// A command ran but did not answer: Tailscale is not running.
+    NoAnswer,
+    Answered(CliStatus),
+}
+
+/// Reads `tailscale status --json` output; None when it is not that.
+pub fn parse_cli_status(json: &[u8]) -> Option<CliStatus> {
+    let status: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let backend = status
+        .get("BackendState")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let me = status.get("Self");
+    let host = me
+        .and_then(|me| me.get("DNSName"))
+        .and_then(serde_json::Value::as_str)
+        .map(|name| name.trim_end_matches('.').to_owned())
+        .filter(|name| is_magicdns_name(name));
+    let ips = me
+        .and_then(|me| me.get("TailscaleIPs"))
+        .and_then(serde_json::Value::as_array)
+        .map(|ips| {
+            ips.iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(|ip| ip.parse::<IpAddr>().ok())
+                .filter(|ip| is_tailnet(*ip))
+                .collect()
+        })
+        .unwrap_or_default();
+    if backend.is_none() && me.is_none() {
+        return None;
+    }
+    Some(CliStatus { backend, host, ips })
+}
+
+/// Asks the Tailscale command for this Mac's status, within a deadline.
+pub fn ask_cli() -> CliOutcome {
+    let mut found = false;
+    for command in TAILSCALE_COMMANDS {
+        match run_bounded(command, &["status", "--json", "--peers=false"]) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => found = true,
+            Ok(None) => found = true,
+            Ok(Some(output)) => {
+                if let Some(status) = parse_cli_status(&output) {
+                    return CliOutcome::Answered(status);
+                }
+                found = true;
+            }
+        }
+    }
+    if found {
+        CliOutcome::NoAnswer
+    } else {
+        CliOutcome::Missing
+    }
+}
+
+/// Runs `command` with `args` and returns its output when it succeeds in
+/// time; a command still running at the deadline is killed.
+fn run_bounded(command: &str, args: &[&str]) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Read while waiting, so a full pipe never stalls the command.
+    let reader = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = stdout.take(MAX_STATUS_BYTES).read_to_end(&mut out);
+            out
+        })
+    });
+    let deadline = Instant::now() + STATUS_DEADLINE;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    // A killed command may leave a child holding the pipe: its reader is
+    // left to finish on its own rather than waited for.
+    Ok(match status {
+        Some(status) if status.success() => reader.and_then(|reader| reader.join().ok()),
+        _ => None,
+    })
+}
+
+/// How Tailscale stands on this Mac, as Settings says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// This Mac holds a tailnet address, so a phone can reach it.
+    Connected,
+    /// Tailscale runs but nobody is signed in.
+    SignedOut,
+    /// Tailscale is installed but off or not running.
+    Off,
+    /// Tailscale is not installed.
+    Missing,
+}
+
+/// Tailscale on this Mac: how it stands, its name and its addresses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub presence: Presence,
+    /// This Mac's MagicDNS name, when Tailscale reports one.
+    pub host: Option<String>,
+    /// The tailnet addresses this Mac's interfaces hold: where it listens.
+    pub ips: Vec<IpAddr>,
+}
+
+/// Decides [`Status`] from the interface addresses, the command's answer and
+/// whether the Tailscale app is installed.
+pub fn decide(local: Vec<IpAddr>, cli: CliOutcome, app_installed: bool) -> Status {
+    let installed = app_installed || cli != CliOutcome::Missing;
+    let answer = match cli {
+        CliOutcome::Answered(status) => Some(status),
+        CliOutcome::Missing | CliOutcome::NoAnswer => None,
+    };
+    let signed_out = answer
+        .as_ref()
+        .and_then(|status| status.backend.as_deref())
+        .is_some_and(|backend| matches!(backend, "NeedsLogin" | "NeedsMachineAuth"));
+    let presence = if !local.is_empty() {
+        Presence::Connected
+    } else if !installed {
+        Presence::Missing
+    } else if signed_out {
+        Presence::SignedOut
+    } else {
+        Presence::Off
+    };
+    Status {
+        presence,
+        host: answer.and_then(|status| status.host),
+        ips: local,
+    }
+}
+
+/// How Tailscale stands on this Mac now. Runs the Tailscale command, so it
+/// can take up to a few seconds: call it off the interface thread. Off
+/// macOS no address is ever bound, so it is never [`Presence::Connected`].
+pub fn status() -> Status {
+    #[cfg(target_os = "macos")]
+    let local = local_addresses();
+    #[cfg(not(target_os = "macos"))]
+    let local = Vec::new();
+    decide(
+        local,
+        ask_cli(),
+        std::path::Path::new(TAILSCALE_APP).is_dir(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +363,138 @@ mod tests {
             .map(|ip| ip.to_string())
             .collect();
         assert_eq!(found, ["100.101.102.103", "fd7a:115c:a1e0::1"]);
+    }
+
+    #[test]
+    fn status_json_gives_the_state_name_and_addresses() {
+        let running = br#"{"BackendState":"Running","Self":{"DNSName":"mac.tail1234.ts.net.","TailscaleIPs":["100.101.102.103","fd7a:115c:a1e0::1","10.0.0.1"]}}"#;
+        assert_eq!(
+            parse_cli_status(running),
+            Some(CliStatus {
+                backend: Some("Running".into()),
+                host: Some("mac.tail1234.ts.net".into()),
+                ips: vec![
+                    "100.101.102.103".parse().unwrap(),
+                    "fd7a:115c:a1e0::1".parse().unwrap()
+                ],
+            })
+        );
+        let signed_out =
+            br#"{"BackendState":"NeedsLogin","Self":{"DNSName":"","TailscaleIPs":null}}"#;
+        assert_eq!(
+            parse_cli_status(signed_out),
+            Some(CliStatus {
+                backend: Some("NeedsLogin".into()),
+                host: None,
+                ips: vec![],
+            })
+        );
+        let bad_name = br#"{"BackendState":"Running","Self":{"DNSName":"evil.example.com."}}"#;
+        assert_eq!(parse_cli_status(bad_name).unwrap().host, None);
+        for not_status in [&b"not json"[..], b"{}", b"[]", b"null"] {
+            assert_eq!(parse_cli_status(not_status), None);
+        }
+    }
+
+    #[test]
+    fn presence_reads_addresses_first_then_the_command() {
+        let ip: IpAddr = "100.64.0.1".parse().unwrap();
+        let answered = |backend: &str| {
+            CliOutcome::Answered(CliStatus {
+                backend: Some(backend.into()),
+                host: Some("mac.tail.ts.net".into()),
+                ips: vec![],
+            })
+        };
+        let cases = [
+            (
+                "connected",
+                vec![ip],
+                answered("Running"),
+                true,
+                Presence::Connected,
+            ),
+            (
+                "addresses, no command",
+                vec![ip],
+                CliOutcome::Missing,
+                false,
+                Presence::Connected,
+            ),
+            (
+                "signed out",
+                vec![],
+                answered("NeedsLogin"),
+                true,
+                Presence::SignedOut,
+            ),
+            (
+                "machine not approved",
+                vec![],
+                answered("NeedsMachineAuth"),
+                true,
+                Presence::SignedOut,
+            ),
+            ("stopped", vec![], answered("Stopped"), true, Presence::Off),
+            (
+                "not running",
+                vec![],
+                CliOutcome::NoAnswer,
+                true,
+                Presence::Off,
+            ),
+            (
+                "app without command",
+                vec![],
+                CliOutcome::Missing,
+                true,
+                Presence::Off,
+            ),
+            (
+                "not installed",
+                vec![],
+                CliOutcome::Missing,
+                false,
+                Presence::Missing,
+            ),
+        ];
+        for (name, local, cli, app, expected) in cases {
+            let status = decide(local.clone(), cli, app);
+            assert_eq!(status.presence, expected, "{name}");
+            assert_eq!(
+                status.ips, local,
+                "{name}: the link names only bound addresses"
+            );
+        }
+        assert_eq!(
+            decide(vec![ip], answered("Running"), true).host.as_deref(),
+            Some("mac.tail.ts.net")
+        );
+    }
+
+    #[test]
+    fn a_command_that_does_not_exist_reads_as_missing() {
+        let error = run_bounded("/nonexistent/zephium-tailscale", &[]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_or_slow_command_gives_no_output() {
+        assert_eq!(
+            run_bounded("/bin/sh", &["-c", "echo hi"]).unwrap(),
+            Some(b"hi\n".to_vec())
+        );
+        assert_eq!(
+            run_bounded("/bin/sh", &["-c", "echo hi; exit 1"]).unwrap(),
+            None
+        );
+        let started = Instant::now();
+        assert_eq!(
+            run_bounded("/bin/sh", &["-c", "exec sleep 30"]).unwrap(),
+            None
+        );
+        assert!(started.elapsed() < STATUS_DEADLINE + Duration::from_secs(5));
     }
 
     #[cfg(target_os = "macos")]

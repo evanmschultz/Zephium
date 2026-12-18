@@ -14,11 +14,15 @@ use zeroize::Zeroizing;
 use crate::auth::{self, RandomError, SECRET_BYTES};
 use crate::wire::{Coverage, Tombstone};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 /// Devices one Mac may pair.
 pub const MAX_DEVICES: usize = 16;
 /// Characters of a device name.
 pub const MAX_DEVICE_NAME_CHARS: usize = 64;
+/// How long a new pairing waits for its device's first signed request. Past
+/// it the pairing is refused and removed, so a code nobody scanned, or one
+/// seen by someone else later, opens nothing.
+pub const LINK_TTL_SECS: i64 = 10 * 60;
 /// Tombstones kept; past this the oldest go, and a visit they covered could
 /// come back from a device that was offline the whole time.
 pub const MAX_TOMBSTONES: i64 = 10_000;
@@ -63,6 +67,10 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS echoes (
         id INTEGER PRIMARY KEY
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS pending_links (
+        device_id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL
+    ) STRICT;
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +96,21 @@ pub struct Device {
     pub last_seen: Option<i64>,
     /// The Mac `history.id` this device last said it had taken in.
     pub history_cursor: i64,
+    /// False while its pairing waits for the device's first signed request.
+    pub linked: bool,
+}
+
+/// Where a pairing made by [`Sidecar::add_pending_device`] stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    /// No signed request yet; the code works until `expires_at`.
+    Waiting { expires_at: i64 },
+    /// The device proved its secret at least once.
+    Linked,
+    /// Unused for [`LINK_TTL_SECS`]; the pairing is now removed.
+    Expired,
+    /// No such device: cancelled, removed or never made.
+    Gone,
 }
 
 /// A device just paired, with the secret its pairing link carries.
@@ -196,8 +219,27 @@ impl Sidecar {
         self.set_meta("enabled", if enabled { "1" } else { "0" })
     }
 
-    /// Pairs a new device under a unique name.
+    /// Pairs a new device under a unique name, linked at once. Pairings a
+    /// person makes go through [`Self::add_pending_device`].
     pub fn add_device(&self, name: &str, now: i64) -> Result<NewDevice, SidecarError> {
+        self.insert_device(name, now)
+    }
+
+    /// Pairs a new device that counts as linked only once it signs its first
+    /// request, and is refused and removed if it has not within
+    /// [`LINK_TTL_SECS`].
+    pub fn add_pending_device(&self, name: &str, now: i64) -> Result<NewDevice, SidecarError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let device = self.insert_device(name, now)?;
+        transaction.execute(
+            "INSERT INTO pending_links(device_id, created_at) VALUES (?1, ?2)",
+            params![device.id, now],
+        )?;
+        transaction.commit()?;
+        Ok(device)
+    }
+
+    fn insert_device(&self, name: &str, now: i64) -> Result<NewDevice, SidecarError> {
         let name = name.trim();
         if name.is_empty()
             || name.chars().count() > MAX_DEVICE_NAME_CHARS
@@ -226,7 +268,8 @@ impl Sidecar {
 
     pub fn devices(&self) -> Result<Vec<Device>, SidecarError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, name, created_at, last_seen, history_cursor
+            "SELECT id, name, created_at, last_seen, history_cursor,
+                 NOT EXISTS(SELECT 1 FROM pending_links WHERE device_id = devices.id)
              FROM devices ORDER BY created_at, id",
         )?;
         let devices = statement
@@ -237,6 +280,7 @@ impl Sidecar {
                     created_at: row.get(2)?,
                     last_seen: row.get(3)?,
                     history_cursor: row.get(4)?,
+                    linked: row.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -261,10 +305,95 @@ impl Sidecar {
 
     /// Removes a device by id or by name; returns how many went.
     pub fn revoke(&self, id_or_name: &str) -> Result<usize, SidecarError> {
-        Ok(self.conn.execute(
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute(
+            "DELETE FROM pending_links WHERE device_id IN
+                 (SELECT id FROM devices WHERE id = ?1 OR name = ?1)",
+            [id_or_name],
+        )?;
+        let removed = transaction.execute(
             "DELETE FROM devices WHERE id = ?1 OR name = ?1",
             [id_or_name],
-        )?)
+        )?;
+        transaction.commit()?;
+        Ok(removed)
+    }
+
+    /// Where the pairing of device `id` stands at `now`. A pairing found
+    /// expired is removed here, so it can never be used after.
+    pub fn link_state(&self, id: &str, now: i64) -> Result<LinkState, SidecarError> {
+        let row: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT (SELECT created_at FROM pending_links WHERE device_id = devices.id)
+                 FROM devices WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match row {
+            None => LinkState::Gone,
+            Some(None) => LinkState::Linked,
+            Some(Some(created_at)) => {
+                let expires_at = created_at.saturating_add(LINK_TTL_SECS);
+                if now < expires_at {
+                    LinkState::Waiting { expires_at }
+                } else {
+                    self.revoke(id)?;
+                    LinkState::Expired
+                }
+            }
+        })
+    }
+
+    /// Marks device `id` linked once it has proved its secret; true when it
+    /// was waiting until now.
+    pub fn finish_link(&self, id: &str) -> Result<bool, SidecarError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM pending_links WHERE device_id = ?1", [id])?
+            > 0)
+    }
+
+    /// Withdraws a pairing nobody has used yet; true when one went. A device
+    /// that already linked stays: removing it is [`Self::revoke`].
+    pub fn cancel_link(&self, id: &str) -> Result<bool, SidecarError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let pending =
+            transaction.execute("DELETE FROM pending_links WHERE device_id = ?1", [id])?;
+        if pending > 0 {
+            transaction.execute("DELETE FROM devices WHERE id = ?1", [id])?;
+        }
+        transaction.commit()?;
+        Ok(pending > 0)
+    }
+
+    /// Removes every pairing left unused for [`LINK_TTL_SECS`]; returns how
+    /// many went.
+    pub fn purge_expired_links(&self, now: i64) -> Result<usize, SidecarError> {
+        let cutoff = now.saturating_sub(LINK_TTL_SECS);
+        // The hub asks every scan: a read answers when nothing is due.
+        let due: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_links WHERE created_at <= ?1)",
+            [cutoff],
+            |row| row.get(0),
+        )?;
+        if !due {
+            return Ok(0);
+        }
+        let transaction = self.conn.unchecked_transaction()?;
+        let removed = transaction.execute(
+            "DELETE FROM devices WHERE id IN
+                 (SELECT device_id FROM pending_links WHERE created_at <= ?1)",
+            [cutoff],
+        )?;
+        transaction.execute(
+            "DELETE FROM pending_links WHERE created_at <= ?1
+                 OR device_id NOT IN (SELECT id FROM devices)",
+            [cutoff],
+        )?;
+        transaction.commit()?;
+        Ok(removed)
     }
 
     /// Notes that a device synced and what it has taken in.
@@ -562,6 +691,105 @@ mod tests {
         assert_eq!(sidecar.revoke(&pad.id).unwrap(), 1);
         assert!(sidecar.device_secret(&phone.id).unwrap().is_none());
         assert!(!sidecar.has_devices().unwrap());
+    }
+
+    #[test]
+    fn a_pending_pairing_links_once_or_expires_after_ten_minutes() {
+        let sidecar = Sidecar::in_memory().unwrap();
+        let phone = sidecar.add_pending_device("iPhone", 1_000).unwrap();
+        let expires_at = 1_000 + LINK_TTL_SECS;
+        assert_eq!(
+            sidecar.link_state(&phone.id, 1_000).unwrap(),
+            LinkState::Waiting { expires_at }
+        );
+        assert!(!sidecar.devices().unwrap()[0].linked);
+        assert!(sidecar.has_devices().unwrap(), "a waiting pairing listens");
+        // The device's first signed request links it, once.
+        assert!(sidecar.finish_link(&phone.id).unwrap());
+        assert!(!sidecar.finish_link(&phone.id).unwrap());
+        assert_eq!(
+            sidecar.link_state(&phone.id, expires_at + 1).unwrap(),
+            LinkState::Linked,
+            "a linked device never expires"
+        );
+        assert!(sidecar.devices().unwrap()[0].linked);
+        assert!(
+            !sidecar.cancel_link(&phone.id).unwrap(),
+            "a linked device stays"
+        );
+
+        let pad = sidecar.add_pending_device("iPad", 1_000).unwrap();
+        assert_eq!(
+            sidecar.link_state(&pad.id, expires_at - 1).unwrap(),
+            LinkState::Waiting { expires_at }
+        );
+        assert_eq!(
+            sidecar.link_state(&pad.id, expires_at).unwrap(),
+            LinkState::Expired
+        );
+        assert!(sidecar.device_secret(&pad.id).unwrap().is_none(), "removed");
+        assert_eq!(
+            sidecar.link_state(&pad.id, expires_at).unwrap(),
+            LinkState::Gone
+        );
+        // The name is free again.
+        sidecar.add_pending_device("iPad", 2_000).unwrap();
+    }
+
+    #[test]
+    fn cancel_purge_and_revoke_leave_no_pending_rows() {
+        let sidecar = Sidecar::in_memory().unwrap();
+        let pending = |sidecar: &Sidecar| -> i64 {
+            sidecar
+                .conn
+                .query_row("SELECT COUNT(*) FROM pending_links", [], |row| row.get(0))
+                .unwrap()
+        };
+        let cancelled = sidecar.add_pending_device("one", 100).unwrap();
+        assert!(sidecar.cancel_link(&cancelled.id).unwrap());
+        assert!(sidecar.device_secret(&cancelled.id).unwrap().is_none());
+        assert!(!sidecar.cancel_link(&cancelled.id).unwrap());
+
+        let old = sidecar.add_pending_device("old", 100).unwrap();
+        let fresh = sidecar
+            .add_pending_device("fresh", 100 + LINK_TTL_SECS)
+            .unwrap();
+        let linked = sidecar.add_device("linked", 0).unwrap();
+        assert_eq!(sidecar.purge_expired_links(100 + LINK_TTL_SECS).unwrap(), 1);
+        assert!(sidecar.device_secret(&old.id).unwrap().is_none());
+        assert!(sidecar.device_secret(&fresh.id).unwrap().is_some());
+        assert!(sidecar.device_secret(&linked.id).unwrap().is_some());
+        assert_eq!(pending(&sidecar), 1);
+
+        assert_eq!(sidecar.revoke("fresh").unwrap(), 1);
+        assert_eq!(pending(&sidecar), 0);
+        assert!(
+            sidecar.add_pending_device("", 1).is_err(),
+            "names are checked as for any device"
+        );
+        assert_eq!(pending(&sidecar), 0, "a refused pairing leaves no row");
+    }
+
+    #[test]
+    fn devices_paired_before_pending_links_existed_stay_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Sidecar::open(dir.path()).unwrap();
+        let phone = first.add_pending_device("iphone", 10).unwrap();
+        // Back to the version 2 layout, which had no pending pairings.
+        first
+            .conn
+            .execute_batch("DROP TABLE pending_links; PRAGMA user_version = 2;")
+            .unwrap();
+        drop(first);
+        let again = Sidecar::open(dir.path()).unwrap();
+        assert_eq!(
+            again
+                .link_state(&phone.id, 10 + LINK_TTL_SECS * 10)
+                .unwrap(),
+            LinkState::Linked
+        );
+        assert!(again.devices().unwrap()[0].linked);
+        again.add_pending_device("ipad", 20).unwrap();
     }
 
     #[test]

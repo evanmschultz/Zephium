@@ -114,8 +114,6 @@
         <div class="row pair">
           <strong>{copy.pairTitle}</strong>
           <p class="scan">{copy.pairScan}</p>
-          <p>{copy.pairRun}</p>
-          <code class="command">{copy.pairCommand(wide ? "ipad" : "iphone")}</code>
           <details class="paste-instead">
             <summary>{copy.pasteInstead}</summary>
             <form
@@ -240,17 +238,6 @@
   .pair p.scan {
     color: var(--color-text);
     font-size: 0.9375rem;
-  }
-
-  .command {
-    padding: 10px 12px;
-    border-radius: var(--radius-control);
-    background: var(--color-field);
-    color: var(--color-text);
-    font-family: ui-monospace, "SF Mono", Menlo, monospace;
-    font-size: 0.8125rem;
-    overflow-wrap: anywhere;
-    user-select: all;
   }
 
   .paste-instead summary {

@@ -11,6 +11,8 @@
 //! - [`sidecar`]: paired devices, cursors, tombstones and the on/off flag.
 //! - [`hub`]: what the Mac does with one request, with no networking.
 //! - [`client`]: the phone side: pairing links, one sync run, deletions.
+//! - [`link`]: linking a new device by a code that waits for it.
+//! - [`qr`]: the QR code a link is shown as, drawn here with no network.
 //! - `server` (macOS): the listener on the Mac's tailnet addresses.
 //!
 //! History merges as a union keyed by `(url, visited_at)`; the store's import
@@ -29,6 +31,8 @@ pub mod client;
 mod history;
 mod http;
 pub mod hub;
+pub mod link;
+pub mod qr;
 pub mod sidecar;
 pub mod tailnet;
 pub mod wire;

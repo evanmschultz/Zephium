@@ -665,6 +665,18 @@ export const commands = {
 	loginItemSet: (enabled: boolean) => __TAURI_INVOKE<LoginItemStatus>("login_item_set", { enabled }),
 	/**  Opens Login Items in System Settings, where a pending approval is given. */
 	loginItemOpenSettings: () => __TAURI_INVOKE<boolean>("login_item_open_settings"),
+	/**  Reads sync's state and Tailscale's. Asking Tailscale can take a moment. */
+	syncStatus: () => __TAURI_INVOKE<SyncStatus>("sync_status"),
+	/**  Turns sync on or off, then reports what the sidecar holds. */
+	syncSetEnabled: (enabled: boolean) => __TAURI_INVOKE<SyncStatus>("sync_set_enabled", { enabled }),
+	/**  Makes a code for a new device called `name`. */
+	syncLinkStart: (name: string) => __TAURI_INVOKE<SyncLinkStart>("sync_link_start", { name }),
+	/**  Where the code for `device_id` stands; the dialog asks while it shows. */
+	syncLinkState: (deviceId: string) => __TAURI_INVOKE<SyncLinkState>("sync_link_state", { deviceId }),
+	/**  Withdraws a code its device has not used; a device that linked stays. */
+	syncLinkCancel: (deviceId: string) => __TAURI_INVOKE<boolean>("sync_link_cancel", { deviceId }),
+	/**  Unlinks a device: it can no longer sync until linked again. */
+	syncDeviceRemove: (deviceId: string) => __TAURI_INVOKE<boolean>("sync_device_remove", { deviceId }),
 	haptic: (kind: HapticKind) => __TAURI_INVOKE<void>("haptic", { kind }),
 	/**  The Bookmarks panel's reads and writes, scoped to the focused profile. */
 	bookmarkCall: (expectedProfile: string, call: BookmarkCall) => __TAURI_INVOKE<BookmarkResponse>("bookmark_call", { expectedProfile, call }),
@@ -3308,6 +3320,75 @@ export type SwipeScroll = {
 	dy: number | null,
 	time: number | null,
 };
+
+export type SyncDevice = {
+	id: string,
+	name: string,
+	/**  When it last synced, in Unix seconds. */
+	last_seen: number | null,
+};
+
+/**  A code made for one device, shown until it links or the dialog closes. */
+export type SyncLinkCode = {
+	device_id: string,
+	name: string,
+	/**
+	 *  The pairing link. It carries the device secret: hold it in the dialog
+	 *  only, never log or keep it.
+	 */
+	link: string,
+	/**  Modules on each side of the QR code, without its quiet zone. */
+	qr_size: number,
+	/**  SVG path data of the dark modules. */
+	qr_path: string,
+	/**  When the code stops working unused, in Unix seconds. */
+	expires_at: number | null,
+};
+
+export type SyncLinkRefusal =
+/**  The name is empty, too long or has control characters. */
+"name" |
+/**  Another device has the name. */
+"taken" |
+/**  Every device slot is taken. */
+"full" |
+/**  This Mac has no tailnet address. */
+"offline" |
+/**  Sync is off. */
+"sync_off" |
+/**  This build serves no sync. */
+"unavailable" | "failed";
+
+export type SyncLinkStart = { kind: "code"; code: SyncLinkCode } | { kind: "refused"; reason: SyncLinkRefusal };
+
+export type SyncLinkState =
+/**  No signed request from the device yet. */
+"waiting" |
+/**  The device signed its first request. */
+"linked" |
+/**  Unused for ten minutes; the code is gone. */
+"expired" |
+/**  Cancelled, removed or unknown. */
+"gone";
+
+export type SyncStatus = {
+	/**  False where this build serves no sync, such as off macOS. */
+	available: boolean,
+	enabled: boolean,
+	tailscale: SyncTailscale,
+	/**  This Mac as devices reach it: its MagicDNS name, or an address. */
+	mac_name: string | null,
+	/**  Linked devices; a code still waiting for its device is not one. */
+	devices: SyncDevice[],
+	/**  A name no device has, to offer for the next one. */
+	suggested_name: string,
+	/**  Every device slot is taken. */
+	full: boolean,
+};
+
+export type SyncTailscale =
+/**  This Mac holds a tailnet address; a device can reach it. */
+"connected" | "signed_out" | "off" | "missing";
 
 export type TabAudioView = {
 	muted: boolean,

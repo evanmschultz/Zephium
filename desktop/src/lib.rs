@@ -129,6 +129,7 @@ mod startup_recovery;
 #[cfg(feature = "work-development-traces")]
 mod startup_styles;
 mod swipe;
+mod sync_settings;
 mod system_time;
 mod tab_previews;
 mod tab_switcher;
@@ -2224,6 +2225,12 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             login_item::login_item_status,
             login_item::login_item_set,
             login_item::login_item_open_settings,
+            sync_settings::sync_status,
+            sync_settings::sync_set_enabled,
+            sync_settings::sync_link_start,
+            sync_settings::sync_link_state,
+            sync_settings::sync_link_cancel,
+            sync_settings::sync_device_remove,
             haptics::haptic,
             bookmark_call,
             time_call,
@@ -8830,7 +8837,7 @@ pub fn run() {
                     std::io::Error::other("process-global application store is already installed")
                 })?;
                 #[cfg(target_os = "macos")]
-                zephium_sync::server::start(store.clone(), &data_dir);
+                sync_settings::start(store.clone(), &data_dir);
                 let startup = startup_recovery::begin(&data_dir);
                 let recovery_needed = match &startup {
                     Ok(attempt) => attempt.requires_recovery(),

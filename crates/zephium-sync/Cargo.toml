@@ -12,6 +12,7 @@ path = "src/main.rs"
 zephium-core.workspace = true
 zephium-store.workspace = true
 base64.workspace = true
+qrcodegen = "=1.8.0"
 ring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

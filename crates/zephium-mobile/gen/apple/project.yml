@@ -48,9 +48,9 @@ targets:
       properties:
         LSRequiresIPhoneOS: true
         CFBundleDisplayName: Zephium
-        # The Mac shows its pairing link as a QR code (crates/zephium-sync/
-        # scripts/pair-qr.sh); the Camera app opens it here. The app pairs
-        # only after the person confirms in a dialog.
+        # The Mac app shows its pairing link as a QR code (Settings > Sync >
+        # Link a device); the Camera app opens it here. The app pairs only
+        # after the person confirms in a dialog.
         CFBundleURLTypes:
           - CFBundleURLName: com.evanmschultz.zephium.pairing
             CFBundleURLSchemes: [zephium-sync]

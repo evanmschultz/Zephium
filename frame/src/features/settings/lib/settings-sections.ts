@@ -1,5 +1,7 @@
 import * as m from "$shared/i18n/messages";
 import { preferences } from "$domain/preferences";
+import { IS_MAC } from "$shared/platform";
+import { syncCopy } from "./sync";
 import {
   PuzzleIcon,
   Settings01Icon,
@@ -21,6 +23,7 @@ import {
   Brain01Icon,
   Plug01Icon,
   DashboardSquare02Icon,
+  LaptopPhoneSyncIcon,
 } from "@hugeicons/core-free-icons";
 /** Navigation order: groups in `groups` order, sections within a group as
  *  listed here. Ids are deep-link targets, so a rename changes titles only. */
@@ -145,6 +148,13 @@ const allSections = [
     icon: KeyboardIcon,
   },
   {
+    id: "sync",
+    group: "app",
+    title: () => syncCopy.section,
+    description: () => syncCopy.sectionDescription,
+    icon: LaptopPhoneSyncIcon,
+  },
+  {
     id: "about",
     group: "app",
     title: m.section_about,
@@ -178,6 +188,7 @@ const featureSections: Partial<Record<SettingsSection, () => boolean>> = {
   memory: preferences.aiEnabled,
   sites: preferences.aiEnabled,
   mcp: preferences.aiEnabled,
+  sync: () => IS_MAC,
 };
 export const shownSections = () =>
   sections.filter((section) => featureSections[section.id]?.() ?? true);

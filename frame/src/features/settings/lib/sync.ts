@@ -1,0 +1,107 @@
+import type { SyncLinkRefusal, SyncTailscale } from "$shared/ipc/bindings";
+
+/*
+ * Settings › Sync, in words. English only for now, like the phone app's
+ * chrome: these move to the message catalogs when sync is translated.
+ */
+export const syncCopy = {
+  section: "Sync",
+  sectionDescription: "Sync history with Zephium on your iPhone and iPad.",
+  macGroup: "This Mac",
+  macNote: "Sync runs over Tailscale, between your own devices. Nothing goes through a cloud.",
+  tailscale: "Tailscale",
+  checking: "Checking Tailscale…",
+  tailscaleState: {
+    connected: (name: string) => `Connected as ${name}`,
+    signed_out: "Tailscale is not signed in. Open Tailscale and sign in, then check again.",
+    off: "Tailscale is not connected. Open Tailscale and turn it on, then check again.",
+    missing:
+      "Tailscale is not installed. Get it from the Mac App Store or tailscale.com, sign in, then check again.",
+  } satisfies Record<SyncTailscale, unknown>,
+  checkAgain: "Check again",
+  syncTitle: "Sync history",
+  syncHelp: "Linked devices send and receive history while Zephium runs.",
+  devicesGroup: "Linked devices",
+  devicesNote: "A linked device syncs until you remove it.",
+  noDevices: "No device is linked yet.",
+  lastSynced: (when: string) => `Last synced ${when}`,
+  neverSynced: "Never synced",
+  remove: "Remove",
+  removeLabel: (name: string) => `Remove ${name}`,
+  removeTitle: (name: string) => `Remove ${name}?`,
+  removeBody:
+    "It stops syncing with this Mac. History already synced stays on both. To sync it again, link it again.",
+  removed: (name: string) => `Removed ${name}`,
+  removeFailed: "The device was not removed. Try again.",
+  linkTitle: "Link a device",
+  linkDescription: "Link an iPhone or iPad with its Camera.",
+  linkNeedsTailscale: "Connect Tailscale on this Mac to link a device.",
+  linkNeedsSync: "Turn on sync to link a device.",
+  linkFull: "16 devices are linked. Remove one to link another.",
+  nameDescription: "Name the device. The name shows in your list of linked devices.",
+  nameLabel: "Device name",
+  nameTaken: "A linked device already has this name.",
+  nameInvalid: "Use 1 to 64 characters.",
+  showCode: "Show code",
+  cancel: "Cancel",
+  done: "Done",
+  scan: "Open the Camera on your iPhone or iPad and point it at this code",
+  scanThen: "Then tap the Zephium banner and tap Pair.",
+  qrLabel: (name: string) => `QR code to link ${name}`,
+  waiting: "Waiting for the device…",
+  linked: (name: string) => `Linked: ${name}`,
+  expiresIn: (time: string) => `The code works for ${time}.`,
+  expired: "This code expired. Make a new one to link the device.",
+  newCode: "Make a new code",
+  showLink: "Show link instead",
+  linkField: "Pairing link",
+  linkHelp:
+    "For a device that cannot scan: open this link on it. The link works once, for this device only. Share it with nothing else.",
+  copyLink: "Copy link",
+  copied: "Link copied",
+  copyFailed: "Copy did not work. Select the link and copy it.",
+  refusal: {
+    name: "Use 1 to 64 characters.",
+    taken: "A linked device already has this name.",
+    full: "16 devices are linked. Remove one to link another.",
+    offline: "This Mac is not on Tailscale. Open Tailscale and sign in, then try again.",
+    sync_off: "Turn on sync to link a device.",
+    unavailable: "Sync is not available in this build of Zephium.",
+    failed: "The code was not made. Try again.",
+  } satisfies Record<SyncLinkRefusal, string>,
+} as const;
+
+const MAX_NAME_CHARS = 64;
+
+/** A C0 or C1 control character, which a device name may not hold. */
+function isControl(char: string) {
+  const code = char.codePointAt(0) ?? 0;
+  return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+}
+
+/** Why a device name cannot be used, or null when it can. Rust has the last
+ *  word; this only saves a round trip while typing. */
+export function nameProblem(name: string, taken: readonly string[]): string | null {
+  const chars = [...name.trim()];
+  if (!chars.length || chars.length > MAX_NAME_CHARS || chars.some(isControl))
+    return syncCopy.nameInvalid;
+  const lower = name.trim().toLowerCase();
+  if (taken.some((other) => other.trim().toLowerCase() === lower)) return syncCopy.nameTaken;
+  return null;
+}
+
+/** Seconds as m:ss, never below zero. */
+export function countdown(seconds: number): string {
+  const left = Math.max(0, Math.ceil(seconds));
+  return `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+}
+
+/** How long ago `then` was, in Unix seconds, as short words. */
+export function ago(then: number, now: number): string {
+  const seconds = Math.max(0, now - then);
+  if (seconds < 60) return "just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)} h ago`;
+  const days = Math.floor(seconds / 86_400);
+  return days === 1 ? "yesterday" : `${days} days ago`;
+}

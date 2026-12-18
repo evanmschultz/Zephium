@@ -1,0 +1,296 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { commands, type SyncDevice, type SyncStatus } from "$shared/ipc/bindings";
+  import * as notices from "$session/notice.svelte";
+  import Button from "$shared/ui/Button";
+  import Icon from "$shared/ui/Icon";
+  import SettingsGroup from "$shared/ui/SettingsGroup";
+  import SettingsRow from "$shared/ui/SettingsRow";
+  import Switch from "$shared/ui/Switch";
+  import Link01Icon from "@hugeicons/core-free-icons/Link01Icon";
+  import SmartPhone01Icon from "@hugeicons/core-free-icons/SmartPhone01Icon";
+  import AccountDialog from "../account/AccountDialog.svelte";
+  import LinkDialog from "../sync/LinkDialog.svelte";
+  import { ago, syncCopy as copy } from "../../lib/sync";
+
+  // Tailscale can change behind Zephium's back: read on open, when the
+  // window comes back, and on Check again; never on a timer.
+  let status = $state.raw<SyncStatus | null>(null);
+  let checking = $state(false);
+  let switching = $state(false);
+  let linking = $state(false);
+  let removing = $state.raw<SyncDevice | null>(null);
+  let removePending = $state(false);
+  let removeFailed = $state(false);
+  let epoch = 0;
+
+  async function read() {
+    const at = ++epoch;
+    checking = true;
+    try {
+      const next = await commands.syncStatus();
+      if (at === epoch) status = next;
+    } catch {
+      // The last known answer stands.
+    } finally {
+      if (at === epoch) checking = false;
+    }
+  }
+
+  async function setEnabled(enabled: boolean) {
+    switching = true;
+    const at = ++epoch;
+    try {
+      const next = await commands.syncSetEnabled(enabled);
+      if (at === epoch) status = next;
+    } catch {
+      // The switch shows what the Mac holds, so it springs back.
+    } finally {
+      switching = false;
+    }
+  }
+
+  async function remove() {
+    const device = removing;
+    if (!device || removePending) return;
+    removePending = true;
+    removeFailed = false;
+    const removed = await commands.syncDeviceRemove(device.id).catch(() => false);
+    removePending = false;
+    if (!removed) {
+      removeFailed = true;
+      return;
+    }
+    removing = null;
+    notices.show(copy.removed(device.name));
+    void read();
+  }
+
+  onMount(() => {
+    void read();
+    const reread = () => void read();
+    window.addEventListener("focus", reread);
+    return () => window.removeEventListener("focus", reread);
+  });
+
+  const connected = $derived(status?.tailscale === "connected");
+  const tailscaleText = $derived.by(() => {
+    if (!status) return copy.checking;
+    if (status.tailscale === "connected")
+      return copy.tailscaleState.connected(status.mac_name ?? "");
+    return copy.tailscaleState[status.tailscale];
+  });
+  const linkBlocked = $derived(
+    !status
+      ? null
+      : !status.enabled
+        ? copy.linkNeedsSync
+        : !connected
+          ? copy.linkNeedsTailscale
+          : status.full
+            ? copy.linkFull
+            : null,
+  );
+  const now = $derived.by(() => {
+    void status;
+    return Math.floor(Date.now() / 1000);
+  });
+</script>
+
+{#if status && !status.available}
+  <p class="sync-note" role="alert">{copy.refusal.unavailable}</p>
+{:else}
+  <SettingsGroup title={copy.macGroup} description={copy.macNote}>
+    <SettingsRow settingId="sync.tailscale" title={copy.tailscale} description={tailscaleText}>
+      <div class="tailscale">
+        <span class="dot" data-on={connected} aria-hidden="true"></span>
+        <Button size="compact" variant="ghost" pending={checking} onclick={() => void read()}
+          >{copy.checkAgain}</Button
+        >
+      </div>
+    </SettingsRow>
+    <SettingsRow settingId="sync.enabled" title={copy.syncTitle} description={copy.syncHelp}>
+      <Switch
+        label={copy.syncTitle}
+        labelHidden
+        checked={status?.enabled ?? false}
+        disabled={!status || switching}
+        onchange={(value) => void setEnabled(value)}
+      />
+    </SettingsRow>
+  </SettingsGroup>
+
+  <SettingsGroup title={copy.devicesGroup} description={copy.devicesNote}>
+    {#each status?.devices ?? [] as device (device.id)}
+      <div class="device-row">
+        <span class="tile" aria-hidden="true"
+          ><Icon icon={SmartPhone01Icon} size={17} strokeWidth={1.5} /></span
+        >
+        <div class="copy">
+          <h3>{device.name}</h3>
+          <p>
+            {device.last_seen ? copy.lastSynced(ago(device.last_seen, now)) : copy.neverSynced}
+          </p>
+        </div>
+        <Button
+          size="compact"
+          variant="ghost"
+          aria-label={copy.removeLabel(device.name)}
+          onclick={() => {
+            removeFailed = false;
+            removing = device;
+          }}>{copy.remove}</Button
+        >
+      </div>
+    {:else}
+      {#if status}<p class="device-empty">{copy.noDevices}</p>{/if}
+    {/each}
+    <div class="device-row device-add" data-setting="sync.link">
+      <span class="tile add" aria-hidden="true"
+        ><Icon icon={Link01Icon} size={17} strokeWidth={1.5} /></span
+      >
+      <div class="copy">
+        <h3>{copy.linkTitle}</h3>
+        <p>{linkBlocked ?? copy.linkDescription}</p>
+      </div>
+      <Button size="compact" disabled={!status || !!linkBlocked} onclick={() => (linking = true)}
+        >{copy.linkTitle}</Button
+      >
+    </div>
+  </SettingsGroup>
+{/if}
+
+{#if status}
+  <LinkDialog
+    bind:open={linking}
+    suggested={status.suggested_name}
+    taken={status.devices.map((device) => device.name)}
+    onlinked={() => void read()}
+  />
+{/if}
+
+<AccountDialog
+  bind:open={
+    () => removing !== null,
+    (open) => {
+      if (!open && !removePending) removing = null;
+    }
+  }
+  title={removing ? copy.removeTitle(removing.name) : ""}
+  description={copy.removeBody}
+>
+  <form
+    onsubmit={(event) => {
+      event.preventDefault();
+      void remove();
+    }}
+  >
+    {#if removeFailed}<p class="sync-error" role="alert">{copy.removeFailed}</p>{/if}
+    <footer>
+      <Button disabled={removePending} onclick={() => (removing = null)}>{copy.cancel}</Button>
+      <Button type="submit" variant="danger" pending={removePending}>{copy.remove}</Button>
+    </footer>
+  </form>
+</AccountDialog>
+
+<style>
+  .sync-note {
+    margin: 0 16px;
+    color: var(--color-muted);
+    font-size: var(--text-label);
+    line-height: 1.5;
+  }
+
+  .sync-error {
+    margin: 0;
+    color: var(--color-danger);
+    font-size: var(--text-body);
+  }
+
+  .tailscale {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .dot {
+    flex: none;
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: var(--radius-capsule);
+    background: var(--color-warning);
+  }
+
+  .dot[data-on="true"] {
+    background: var(--color-success);
+  }
+
+  .device-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    box-sizing: border-box;
+    min-height: var(--row-page);
+    padding: 12px 18px 12px 14px;
+  }
+
+  .device-row + .device-row::before,
+  .device-empty + .device-row::before {
+    content: "";
+    position: absolute;
+    inset-inline: 58px 0;
+    top: 0;
+    height: 1px;
+    background: var(--color-border);
+  }
+
+  .device-empty {
+    margin: 0;
+    padding: 14px 18px;
+    color: var(--color-muted);
+    font-size: var(--text-label);
+  }
+
+  .tile {
+    display: grid;
+    flex: none;
+    inline-size: 32px;
+    block-size: 32px;
+    border-radius: var(--radius-control);
+    background: var(--color-fill);
+    color: var(--color-text);
+    place-items: center;
+  }
+
+  .tile.add {
+    border: 1px dashed var(--color-border-strong);
+    box-sizing: border-box;
+    background: none;
+    color: var(--color-muted);
+  }
+
+  .copy {
+    flex: 1;
+    min-width: 0;
+  }
+
+  h3 {
+    margin: 0;
+    overflow: hidden;
+    color: var(--color-text);
+    font-size: var(--text-page-title);
+    font-weight: 500;
+    line-height: 19px;
+    letter-spacing: -0.008em;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .copy p {
+    margin: 2px 0 0;
+    color: var(--color-muted);
+    font-size: var(--text-label);
+    line-height: 1.5;
+  }
+</style>

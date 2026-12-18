@@ -36,6 +36,7 @@
     performance: () => import("./sections/PerformancePage.svelte"),
     account: () => import("./sections/AccountPage.svelte"),
     about: () => import("./sections/AboutPage.svelte"),
+    sync: () => import("./sections/SyncPage.svelte"),
   };
   // A section this build does not offer opens the first one instead; one
   // that left with Work and AI opens the Work page, where they come back.

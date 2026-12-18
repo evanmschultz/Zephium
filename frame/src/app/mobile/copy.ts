@@ -62,11 +62,11 @@ export const copy = {
   sync: "Sync with your Mac",
   syncHelp: "History syncs with Zephium on your Mac over Tailscale. Nothing goes through a cloud.",
   pairTitle: "Pair with your Mac",
-  pairScan: "Scan the QR code on your Mac with the Camera app, then tap the Zephium banner.",
-  pairRun: "To show the code, run this in Terminal on your Mac, in the Zephium source folder:",
-  pairCommand: (device: string) => `crates/zephium-sync/scripts/pair-qr.sh ${device}`,
+  pairScan:
+    "On your Mac: Zephium → Settings → Sync → Link a device. Then point this device's Camera at the code.",
   pasteInstead: "Paste a link instead",
-  pasteHelp: "Run zephium-sync pair on your Mac and copy the link it prints. Paste it here.",
+  pasteHelp:
+    "On your Mac, under the code, choose Show link instead and copy the link. Paste it here.",
   pairLabel: "Pairing link",
   pairPlaceholder: "zephium-sync://pair?…",
   paste: "Paste",

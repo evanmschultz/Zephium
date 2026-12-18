@@ -11,15 +11,16 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use zephium_sync::client::PairingLink;
 use zephium_sync::sidecar::Sidecar;
-use zephium_sync::{auth, tailnet, DEFAULT_PORT};
+use zephium_sync::{auth, link, tailnet, DEFAULT_PORT};
 
 const USAGE: &str = "usage: zephium-sync [--data-dir DIR] COMMAND
 
 commands:
   pair --name NAME [--host MAGICDNS] [--ip IP]... [--port PORT]
                  pair a phone; prints the link to paste into Zephium on it
+                 within ten minutes (the Mac app's Settings > Sync shows
+                 the same link as a QR code)
   list           list paired devices
   revoke DEVICE  unpair a device, by name or id
   off            stop syncing (the Mac stops listening)
@@ -183,21 +184,14 @@ fn pair(args: &Args) -> Result<(), String> {
         return Err("no tailnet address found: turn Tailscale on, or pass --host or --ip".into());
     }
     let sidecar = Sidecar::open(&dir).map_err(|e| e.to_string())?;
-    let mac_id = sidecar.mac_id().map_err(|e| e.to_string())?;
-    let device = sidecar
-        .add_device(name, auth::now_unix())
+    let code = link::create(&sidecar, name, host, ips, port, auth::now_unix())
         .map_err(|e| e.to_string())?;
-    let link = match PairingLink::new(mac_id, device.id.clone(), host, ips, port, &device.secret) {
-        Ok(link) => link,
-        Err(error) => {
-            let _ = sidecar.revoke(&device.id);
-            return Err(error.to_string());
-        }
-    };
-    println!("{}", link.to_link_string().as_str());
+    println!("{}", code.link.as_str());
     eprintln!(
-        "Paired {name}. Paste this link into Zephium on that device. It holds the device's \
-         secret: share it with nothing else. Sync starts within ten seconds while Zephium runs."
+        "Made a link for {}. Paste it into Zephium on that device within ten minutes; unused, \
+         it stops working then. It holds the device's secret: share it with nothing else. \
+         Sync starts within ten seconds while Zephium runs.",
+        code.name
     );
     Ok(())
 }
@@ -213,40 +207,12 @@ fn local_tailnet_addresses() -> Vec<IpAddr> {
 }
 
 /// The MagicDNS name and addresses `tailscale status` reports, if the
-/// Tailscale command is installed.
+/// Tailscale command is installed and answers.
 fn detect_tailscale() -> Option<(Option<String>, Vec<IpAddr>)> {
-    let commands = [
-        "tailscale",
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    ];
-    let output = commands.iter().find_map(|command| {
-        std::process::Command::new(command)
-            .args(["status", "--json"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-    })?;
-    let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let me = status.get("Self")?;
-    let host = me
-        .get("DNSName")
-        .and_then(serde_json::Value::as_str)
-        .map(|name| name.trim_end_matches('.').to_owned())
-        .filter(|name| tailnet::is_magicdns_name(name));
-    let ips = me
-        .get("TailscaleIPs")
-        .and_then(serde_json::Value::as_array)
-        .map(|ips| {
-            ips.iter()
-                .filter_map(serde_json::Value::as_str)
-                .filter_map(|ip| ip.parse::<IpAddr>().ok())
-                .filter(|ip| tailnet::is_tailnet(*ip))
-                .collect()
-        })
-        .unwrap_or_default();
-    Some((host, ips))
+    match tailnet::ask_cli() {
+        tailnet::CliOutcome::Answered(status) => Some((status.host, status.ips)),
+        tailnet::CliOutcome::Missing | tailnet::CliOutcome::NoAnswer => None,
+    }
 }
 
 fn list(args: &Args) -> Result<(), String> {
@@ -259,10 +225,14 @@ fn list(args: &Args) -> Result<(), String> {
     }
     let now = auth::now_unix();
     for device in devices {
-        let seen = device.last_seen.map_or_else(
-            || "never synced".to_owned(),
-            |at| format!("synced {} ago", ago(now.saturating_sub(at))),
-        );
+        let seen = if device.linked {
+            device.last_seen.map_or_else(
+                || "never synced".to_owned(),
+                |at| format!("synced {} ago", ago(now.saturating_sub(at))),
+            )
+        } else {
+            "waiting for its first sync".to_owned()
+        };
         println!("{}  {}  {seen}", device.name, device.id);
     }
     Ok(())

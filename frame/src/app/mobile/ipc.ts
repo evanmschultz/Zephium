@@ -50,9 +50,14 @@ type SyncStatus = {
   pairing?: PairingStatus | null;
 };
 
+/** How a page shares the screen with the navigation. */
+export type PageLayoutMode = "whole" | "standard";
+
 export type Settings = {
   searchEngine: SearchEngine;
   contentBlocking: boolean;
+  /** Whole screen: the bars go away and a floating button brings them back. */
+  pageLayout: PageLayoutMode;
 };
 
 export type State = {
@@ -60,6 +65,12 @@ export type State = {
   activeId: string | null;
   sync: SyncStatus;
   settings: Settings;
+  /**
+   * In the whole-screen layout, the person asked for the navigation (the
+   * floating button, a shortcut). The chrome also shows it while no page
+   * shows or a sheet is open.
+   */
+  navigation: boolean;
 };
 
 export type HistoryEntry = {
@@ -94,7 +105,10 @@ export type AppletInfo = {
   ready: boolean;
 };
 
-/** CSS px insets of the page area inside the window. */
+/** A rect in CSS px from the window's top left. */
+export type Cover = { x: number; y: number; width: number; height: number };
+
+/** CSS px insets of the page area inside the window, and what is over it. */
 export type PageLayout = {
   top: number;
   right: number;
@@ -102,6 +116,19 @@ export type PageLayout = {
   left: number;
   /** A full-screen sheet covers the page: native hides its page views. */
   overlay: boolean;
+  /** The whole-screen layout: the page view fills the window. */
+  whole: boolean;
+  /** The bars show; the insets are their room. */
+  navigation: boolean;
+  /** A sheet that leaves the page partly visible: native cuts it out and dims the page. */
+  cover: Cover | null;
+  /**
+   * The chrome's viewport, in CSS px. Native ignores it, but a new size makes
+   * the layout new: native then places the page in its window's new bounds
+   * even when every inset stayed the same (whole screen, bars away, turned).
+   */
+  width: number;
+  height: number;
 };
 
 /** The command payloads, by command name: the arguments Tauri receives. */
@@ -117,7 +144,9 @@ type Commands = {
   tab_stop: [{ id: string }, void];
   tab_share: [{ id: string }, void];
   tab_find: [{ id: string }, void];
-  chrome_set_layout: [PageLayout, void];
+  chrome_set_layout: [{ layout: PageLayout }, void];
+  /** Shows or puts away the navigation in the whole-screen layout. */
+  chrome_navigation: [{ shown: boolean }, void];
   history_search: [{ query: string; limit: number }, HistoryEntry[]];
   history_page: [{ before: number | null; limit: number }, HistoryEntry[]];
   history_forget: [{ urls: string[] }, void];
@@ -135,6 +164,8 @@ type Commands = {
   settings_set: [{ settings: Settings }, void];
   /** Opens the built-in Apple Pencil test page in a new tab; returns its id. */
   pencil_test_open: [Record<string, never>, string];
+  /** Opens the built-in keyboard and trackpad test page in a new tab; returns its id. */
+  keyboard_test_open: [Record<string, never>, string];
   applets_list: [Record<string, never>, AppletInfo[]];
   /** Checks a pasted applet pairing link; native then asks the person to confirm. */
   applet_pair: [{ link: string }, void];
@@ -155,6 +186,24 @@ const STATE_EVENT = "mobile://state";
 /** The native event that carries a short message to show as a notice. */
 const NOTICE_EVENT = "mobile://notice";
 
+/**
+ * What native asks of the chrome when a hardware keyboard shortcut runs:
+ * native owns the keys (they work while a page has focus), the chrome
+ * opens its own sheets and sidebar.
+ */
+export type ChromeCommand =
+  | "address"
+  | "newTab"
+  | "newPrivateTab"
+  | "toggleSidebar"
+  | "tabs"
+  | "history"
+  | "settings"
+  | "closeSheet";
+
+/** The native event that carries a {@link ChromeCommand}. */
+const COMMAND_EVENT = "mobile://command";
+
 /** How the chrome reaches native; a test or the browser preview supplies its own. */
 export type Transport = {
   invoke<C extends Command>(command: C, args: Args<C>): Promise<Reply<C>>;
@@ -162,6 +211,8 @@ export type Transport = {
   onState(handler: (state: State) => void): Promise<() => void>;
   /** Native's own notices, such as a pairing confirmed in a native dialog. */
   onNotice(handler: (message: string) => void): Promise<() => void>;
+  /** Native's requests, such as Command-L or Command-T pressed. */
+  onCommand(handler: (command: ChromeCommand) => void): Promise<() => void>;
 };
 
 export function tauriTransport(): Transport {
@@ -169,5 +220,6 @@ export function tauriTransport(): Transport {
     invoke: (command, args) => invoke(command, args),
     onState: (handler) => listen<State>(STATE_EVENT, (event) => handler(event.payload)),
     onNotice: (handler) => listen<string>(NOTICE_EVENT, (event) => handler(event.payload)),
+    onCommand: (handler) => listen<ChromeCommand>(COMMAND_EVENT, (event) => handler(event.payload)),
   };
 }

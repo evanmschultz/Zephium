@@ -16,15 +16,77 @@
   import type { MobileController } from "../controller.svelte";
   import { copy } from "../copy";
   import { hostOf, isBlank, titleOf } from "../model/format";
+  import { arrowMove, opensContextMenu } from "../model/keyboard";
   import TabMark from "./TabMark.svelte";
+  import TabMenu, { type MenuItem } from "./TabMenu.svelte";
 
-  let { app, oncollapse }: { app: MobileController; oncollapse: () => void } = $props();
+  let {
+    app,
+    oncollapse,
+    oncopy,
+  }: { app: MobileController; oncollapse: () => void; oncopy: (url: string) => void } = $props();
 
   const tab = $derived(app.activeTab);
   const host = $derived(tab && !isBlank(tab.url) ? hostOf(tab.url) : "");
+
+  let aside: HTMLElement | undefined = $state();
+  let list: HTMLElement | undefined = $state();
+  let menu = $state<{ id: string; at: { x: number; y: number }; bounds: DOMRect } | null>(null);
+  const menuTab = $derived(
+    menu ? (app.state.tabs.find((item) => item.id === menu?.id) ?? null) : null,
+  );
+
+  /** A tab's actions: from a secondary click, the menu key or Shift-F10. */
+  function openMenu(id: string, at: { x: number; y: number }) {
+    if (!aside) return;
+    menu = { id, at, bounds: aside.getBoundingClientRect() };
+  }
+
+  function items(item: NonNullable<typeof menuTab>): MenuItem[] {
+    const actions: MenuItem[] = [];
+    if (!isBlank(item.url)) {
+      actions.push({ label: copy.duplicateTab, run: () => void app.duplicate(item.id) });
+      actions.push({ label: copy.copyLink, run: () => oncopy(item.url) });
+    }
+    actions.push({
+      label: copy.closeTab(titleOf(item, copy.untitled)),
+      run: () => void app.closeTab(item.id),
+      destructive: true,
+    });
+    return actions;
+  }
+
+  /** Up, Down, Home and End move between the tabs; the menu key opens a tab's actions. */
+  function listKeydown(event: KeyboardEvent) {
+    const buttons = [...(list?.querySelectorAll<HTMLElement>("button.open") ?? [])];
+    const index = buttons.indexOf(event.target as HTMLElement);
+    if (index < 0) return;
+    if (opensContextMenu(event)) {
+      event.preventDefault();
+      const rect = buttons[index]!.getBoundingClientRect();
+      openMenu(app.state.tabs[index]!.id, { x: rect.left + 12, y: rect.bottom });
+      return;
+    }
+    const to = arrowMove(event.key, index, buttons.length);
+    if (to === null) return;
+    event.preventDefault();
+    buttons[to]?.focus();
+  }
+
+  /** A secondary click with a trackpad or a mouse. */
+  function pointerdown(event: PointerEvent, id: string) {
+    if (event.button !== 2) return;
+    event.preventDefault();
+    openMenu(id, { x: event.clientX, y: event.clientY });
+  }
+
+  function contextmenu(event: MouseEvent, id: string) {
+    event.preventDefault();
+    if (!menu) openMenu(id, { x: event.clientX, y: event.clientY });
+  }
 </script>
 
-<aside class="sidebar" aria-label={copy.sidebar}>
+<aside class="sidebar" aria-label={copy.sidebar} bind:this={aside}>
   <div class="controls">
     <IconButton
       icon={SidebarLeftIcon}
@@ -74,7 +136,7 @@
   </button>
 
   <nav class="tabs scrolls" aria-label={copy.tabs}>
-    <ul>
+    <ul bind:this={list}>
       {#each app.state.tabs as item (item.id)}
         {@const title = titleOf(item, copy.untitled)}
         <li class="tab" data-active={item.id === app.state.activeId}>
@@ -82,7 +144,12 @@
             type="button"
             class="open"
             aria-current={item.id === app.state.activeId ? "page" : undefined}
+            aria-haspopup="menu"
+            aria-keyshortcuts="Shift+F10"
             onclick={() => void app.activate(item.id)}
+            onkeydown={listKeydown}
+            onpointerdown={(event) => pointerdown(event, item.id)}
+            oncontextmenu={(event) => contextmenu(event, item.id)}
           >
             <TabMark {item} isPrivate={item.private} />
             <span class="title">{title}</span>
@@ -137,6 +204,15 @@
       onclick={() => app.open("settings")}
     />
   </div>
+  {#if menu && menuTab}
+    <TabMenu
+      label={copy.tabActions(titleOf(menuTab, copy.untitled))}
+      items={items(menuTab)}
+      at={menu.at}
+      bounds={menu.bounds}
+      onclose={() => (menu = null)}
+    />
+  {/if}
 </aside>
 
 <style>

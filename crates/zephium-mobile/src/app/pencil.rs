@@ -238,14 +238,13 @@ fn has_pencil_interaction(view: &UIView) -> bool {
     })
 }
 
-/// Gives page view `web`, and once the window's root view that holds it,
-/// a pencil interaction. The views keep their interactions.
-pub(crate) fn attach(mtm: MainThreadMarker, app: &AppHandle, web: &UIView) {
+/// Gives page view `web`, and once the window's root view `root` that
+/// holds the chrome and the pages, a pencil interaction. The views keep
+/// their interactions.
+pub(crate) fn attach(mtm: MainThreadMarker, app: &AppHandle, web: &UIView, root: &UIView) {
     add_interaction(mtm, app, web);
-    if let Some(root) = web.superview() {
-        if !has_pencil_interaction(&root) {
-            add_interaction(mtm, app, &root);
-        }
+    if !has_pencil_interaction(root) {
+        add_interaction(mtm, app, root);
     }
 }
 

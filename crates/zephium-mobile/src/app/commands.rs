@@ -28,7 +28,10 @@ pub(crate) fn tab_open(
     url: Option<String>,
     private: Option<bool>,
 ) -> Reply<String> {
-    ops::open_tab(&app, url.as_deref(), private.unwrap_or(false))
+    let id = ops::open_tab(&app, url.as_deref(), private.unwrap_or(false))?;
+    // The page the person asked for takes the keyboard, as in Safari.
+    pages::focus_active(&app);
+    Ok(id)
 }
 
 #[tauri::command]
@@ -38,12 +41,14 @@ pub(crate) fn tab_close(app: AppHandle, id: String) -> Reply<()> {
 
 #[tauri::command]
 pub(crate) fn tab_activate(app: AppHandle, id: String) -> Reply<()> {
-    ops::activate(&app, &id)
+    ops::activate_and_focus(&app, &id)
 }
 
 #[tauri::command]
 pub(crate) fn tab_navigate(app: AppHandle, id: String, input: String) -> Reply<()> {
-    ops::navigate(&app, id, &input)
+    ops::navigate(&app, id, &input)?;
+    pages::focus_active(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -76,25 +81,18 @@ pub(crate) fn tab_find(app: AppHandle, id: String) -> Reply<()> {
     ops::find(&app, id)
 }
 
+/// The page area the chrome leaves free and what covers it; see
+/// `crate::layout::Layout`.
 #[tauri::command]
-pub(crate) fn chrome_set_layout(
-    app: AppHandle,
-    top: f64,
-    right: f64,
-    bottom: f64,
-    left: f64,
-    overlay: bool,
-) {
-    pages::set_layout(
-        &app,
-        Layout {
-            top,
-            right,
-            bottom,
-            left,
-            overlay,
-        },
-    );
+pub(crate) fn chrome_set_layout(app: AppHandle, layout: Layout) {
+    pages::set_layout(&app, layout);
+}
+
+/// Shows or puts away the navigation in the whole-screen layout, as the
+/// floating button does.
+#[tauri::command]
+pub(crate) fn chrome_navigation(app: AppHandle, shown: bool) {
+    ops::set_navigation(&app, shown);
 }
 
 #[tauri::command]
@@ -166,6 +164,12 @@ pub(crate) async fn mac_session(app: AppHandle) -> Reply<MacSession> {
 #[tauri::command]
 pub(crate) fn pencil_test_open(app: AppHandle) -> Reply<String> {
     ops::open_pencil_test(&app)
+}
+
+/// Opens the built-in keyboard and trackpad test page in a new tab.
+#[tauri::command]
+pub(crate) fn keyboard_test_open(app: AppHandle) -> Reply<String> {
+    ops::open_keyboard_test(&app)
 }
 
 #[tauri::command]

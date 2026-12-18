@@ -23,12 +23,15 @@ use wry::{
 };
 
 use super::observer::PageObserver;
+use super::page_host;
 use super::ui::{self, PageUiDelegate};
 use super::{emit_state, ops, Shared, MAIN_WINDOW};
 use super::{pencil, pencil_page};
-use crate::layout::Layout;
+use crate::layout::{Layout, PageRect, Placement};
 use crate::model::NEW_TAB_URL;
-use crate::pencil_event::{support_script, PENCIL_TEST_HTML, PENCIL_TEST_URL};
+use crate::pencil_event::support_script;
+use crate::shortcuts::{self, Shortcut};
+use crate::test_pages::{self, KEYBOARD_TEST_URL};
 
 struct Page {
     // Dropped first: it stops observing while the view is still alive.
@@ -36,6 +39,10 @@ struct Page {
     /// The view holds its UI delegate weakly; this keeps it alive.
     _ui: Retained<PageUiDelegate>,
     view: wry::WebView,
+    /// The parts of the view its mask shows now; `None`: no mask.
+    mask: Option<Vec<PageRect>>,
+    /// Page zoom set by the zoom shortcuts; 1 is actual size.
+    zoom: f64,
 }
 
 #[derive(Default)]
@@ -69,6 +76,11 @@ pub(crate) fn on_main(app: &AppHandle, work: impl FnOnce(&AppHandle) + Send + 's
 
 fn blank(url: &str) -> bool {
     url.is_empty() || url == NEW_TAB_URL
+}
+
+/// Whether a tab at `url` shows the chrome's start page, not a page view.
+pub(crate) fn is_blank(url: &str) -> bool {
+    blank(url)
 }
 
 /// Schemes a page view loads itself; any other goes to the system.
@@ -135,11 +147,16 @@ fn navigation_policy(
     false
 }
 
-/// A main-frame navigation to the test page's address. The app's own load
-/// passes. WebKit would fetch the address for a reload or a step through
-/// history, and it never resolves, so the app loads the page again instead.
-/// A page's link or form does not reach it.
-fn test_page_policy(app: &AppHandle, id: &str, action: &AppleNavigationAction) -> bool {
+/// A main-frame navigation to a built-in test page's address. The app's own
+/// load passes. WebKit would fetch the address for a reload or a step
+/// through history, and it never resolves, so the app loads the page again
+/// instead. A page's link or form does not reach it.
+fn test_page_policy(
+    app: &AppHandle,
+    id: &str,
+    url: String,
+    action: &AppleNavigationAction,
+) -> bool {
     match action.navigation_type {
         AppleNavigationType::Other => true,
         AppleNavigationType::Reload | AppleNavigationType::BackForward => {
@@ -147,7 +164,7 @@ fn test_page_policy(app: &AppHandle, id: &str, action: &AppleNavigationAction) -
             on_main(app, move |_| {
                 PAGES.with_borrow(|pages| {
                     if let Some(page) = pages.views.get(&id) {
-                        load(&page.view, &id, PENCIL_TEST_URL);
+                        load(&page.view, &id, &url);
                     }
                 });
             });
@@ -185,32 +202,47 @@ fn load_failed(app: &AppHandle, id: &str, failure: NavigationFailure) {
     }
 }
 
-/// The rect the active page takes in `root`, once the chrome reported one.
-fn slot(root: &objc2_ui_kit::UIView, layout: Option<Layout>) -> Option<CGRect> {
+/// Where the active page goes in `root`, once the chrome reported a layout.
+fn placement(root: &objc2_ui_kit::UIView, layout: Option<Layout>) -> Option<Placement> {
     let bounds = root.bounds();
-    let rect = layout?.page_rect(bounds.size.width, bounds.size.height)?;
-    Some(CGRect {
-        origin: CGPoint::new(rect.x, rect.y),
-        size: CGSize::new(rect.width, rect.height),
-    })
+    layout?.placement(bounds.size.width, bounds.size.height)
 }
 
-/// Loads `url` in tab `id`'s `view`. The Pencil test page comes from the app
+fn cg_rect(rect: PageRect) -> CGRect {
+    CGRect {
+        origin: CGPoint::new(rect.x, rect.y),
+        size: CGSize::new(rect.width, rect.height),
+    }
+}
+
+/// Puts page `page` where `placed` says and cuts it to its visible parts.
+fn show(page: &mut Page, placed: &Placement) {
+    let web = page.view.webview();
+    web.setFrame(cg_rect(placed.frame));
+    let parts = placed.visible_in_frame();
+    if parts != page.mask {
+        page_host::mask(&web, parts.as_deref());
+        page.mask = parts;
+    }
+    web.setHidden(false);
+}
+
+/// Loads `url` in tab `id`'s `view`. A built-in test page comes from the app
 /// itself, under its own address, so it reloads and restores like any page.
 /// An applet address loaded here is the app's own load, so its navigation
 /// is admitted (`applet_door::expect_load`).
 fn load(view: &wry::WebView, id: &str, url: &str) {
     super::applet_door::expect_load(id, url);
-    if url != PENCIL_TEST_URL {
+    let Some(html) = test_pages::builtin_html(url) else {
         if let Err(error) = view.load_url(url) {
             eprintln!("zephium-mobile: page not loaded: {error}");
         }
         return;
-    }
-    let Some(base) = NSURL::URLWithString(&NSString::from_str(PENCIL_TEST_URL)) else {
+    };
+    let Some(base) = NSURL::URLWithString(&NSString::from_str(url)) else {
         return;
     };
-    let html = NSString::from_str(PENCIL_TEST_HTML);
+    let html = NSString::from_str(html);
     let web = view.webview();
     // SAFETY: WKWebView `loadHTMLString:baseURL:` with a string and a URL,
     // on the main thread; the navigation it returns is not needed.
@@ -250,8 +282,9 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
         )
         .with_back_forward_navigation_gestures(true)
         .with_apple_navigation_action_handler(move |url, action| {
-            if url == PENCIL_TEST_URL && action.target_is_main_frame == Some(true) {
-                return test_page_policy(&policy_app, &policy_id, &action);
+            if test_pages::builtin_html(&url).is_some() && action.target_is_main_frame == Some(true)
+            {
+                return test_page_policy(&policy_app, &policy_id, url, &action);
             }
             navigation_policy(&policy_app, &policy_id, private, url, action)
         })
@@ -293,6 +326,13 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
     // turns; the chrome then reports the new insets.
     web.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight);
     web.setHidden(true);
+    // wry put the view in the window's root view; it moves into the page
+    // host, over the chrome and under the navigation button.
+    let Some(root) = web.superview() else {
+        eprintln!("zephium-mobile: a page view has no window");
+        return;
+    };
+    page_host::adopt(app, &root, &web);
     if pages.blocking {
         if let Some(rules) = &pages.rules {
             // SAFETY: a compiled rule list added to this view's controller,
@@ -302,11 +342,11 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
     }
     let ui = PageUiDelegate::install(mtm, app.clone(), id.to_owned(), private, &web);
     ui::enable_find(&web);
-    if let Some(frame) = web.superview().and_then(|root| slot(&root, pages.layout)) {
-        web.setFrame(frame);
+    if let Some(placed) = placement(&root, pages.layout) {
+        web.setFrame(cg_rect(placed.frame));
     }
     ui::enable_swipes(&web);
-    pencil::attach(mtm, app, &web);
+    pencil::attach(mtm, app, &web, &root);
     pencil_page::attach(mtm, id, &view);
     super::applet_door::attach(mtm, app, id, &view);
     let observer = PageObserver::new(mtm, app.clone(), id.to_owned(), private, restored, web);
@@ -317,6 +357,8 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
             observer,
             _ui: ui,
             view,
+            mask: None,
+            zoom: 1.0,
         },
     );
 }
@@ -338,17 +380,18 @@ fn place(app: &AppHandle, pages: &mut Pages) {
         }
     }
     let shown_id = shown.map(|(id, _, _, _)| id);
-    for (id, page) in &pages.views {
-        let web = page.view.webview();
-        let rect = web.superview().and_then(|root| slot(&root, pages.layout));
-        match rect {
-            Some(rect) if shown_id.as_deref() == Some(id.as_str()) => {
-                web.setFrame(rect);
-                web.setHidden(false);
+    let placed = page_host::prepare(app).and_then(|root| placement(&root, pages.layout));
+    let mut showing = None;
+    for (id, page) in &mut pages.views {
+        match &placed {
+            Some(placed) if shown_id.as_deref() == Some(id.as_str()) => {
+                show(page, placed);
+                showing = Some(placed.clone());
             }
-            _ => web.setHidden(true),
+            _ => page.view.webview().setHidden(true),
         }
     }
+    page_host::update(pages.layout, showing);
 }
 
 /// Removes the page view of tab `id` and shows the active tab.
@@ -410,6 +453,91 @@ pub(crate) fn act(app: &AppHandle, id: String, action: PageAction) {
     });
 }
 
+/// Gives the keyboard focus to the active tab's page, once it shows, so
+/// arrows and Space scroll it, as after a tab switch in Safari.
+pub(crate) fn focus_active(app: &AppHandle) {
+    on_main(app, |app| {
+        if !focus_shown(app) {
+            super::keys::ensure_focus(app);
+        }
+    });
+}
+
+/// Gives the keyboard focus to the page shown now; false when no page view
+/// shows. On the main thread.
+pub(crate) fn focus_shown(app: &AppHandle) -> bool {
+    let web = shown_view(app);
+    web.is_some_and(|web| {
+        // SAFETY: UIResponder `becomeFirstResponder`, on the main thread.
+        unsafe { msg_send![&*web, becomeFirstResponder] }
+    })
+}
+
+/// The active tab's page view while it shows. On the main thread.
+fn shown_view(app: &AppHandle) -> Option<Retained<WryWebView>> {
+    let id = app
+        .state::<Shared>()
+        .model()
+        .active_id()
+        .map(str::to_owned)?;
+    PAGES
+        .try_with(|pages| {
+            let pages = pages.try_borrow().ok()?;
+            let web = pages.views.get(&id)?.view.webview();
+            (!web.isHidden()).then_some(web)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Zooms tab `id`'s page in, out or back to actual size.
+pub(crate) fn zoom(app: &AppHandle, id: String, shortcut: Shortcut) {
+    on_main(app, move |_| {
+        let changed = PAGES.with_borrow_mut(|pages| {
+            let page = pages.views.get_mut(&id)?;
+            page.zoom = shortcuts::zoom_after(shortcut, page.zoom);
+            Some((page.view.webview(), page.zoom))
+        });
+        if let Some((web, zoom)) = changed {
+            // SAFETY: WKWebView `setPageZoom:` (iOS 14), on the main thread.
+            unsafe {
+                let () = msg_send![&*web, setPageZoom: zoom];
+            }
+            ui::announce(&format!("Zoom {:.0} percent", zoom * 100.0));
+        }
+    });
+}
+
+/// Tells the keyboard test page, when it is the shown page, that the app
+/// took `shortcut` on `keys`. No other page hears of it. On the main thread.
+pub(crate) fn tell_test_page(app: &AppHandle, shortcut: Shortcut, keys: Option<&(String, isize)>) {
+    let testing = {
+        let shared = app.state::<Shared>();
+        let model = shared.model();
+        model
+            .active_id()
+            .and_then(|id| model.tab(id))
+            .is_some_and(|tab| tab.url == KEYBOARD_TEST_URL)
+    };
+    if !testing {
+        return;
+    }
+    let (input, modifiers) =
+        keys.map_or((None, 0), |(input, flags)| (Some(input.as_str()), *flags));
+    let script = test_pages::shortcut_script(&shortcut.id(), shortcut.title(), input, modifiers);
+    run_in_active(app, |_| script);
+}
+
+/// Goes to the next or previous match of the find bar over tab `id`'s page.
+pub(crate) fn find_step(app: &AppHandle, id: String, forward: bool) {
+    on_main(app, move |_| {
+        let web = PAGES.with_borrow(|pages| pages.views.get(&id).map(|p| p.view.webview()));
+        if let Some(web) = web {
+            ui::find_step(&web, forward);
+        }
+    });
+}
+
 /// Opens the share sheet for tab `id`'s page.
 pub(crate) fn share(app: &AppHandle, id: String, url: String) {
     on_main(app, move |_| {
@@ -455,6 +583,46 @@ pub(crate) fn gestures(
         let web = PAGES.with_borrow(|pages| pages.views.get(&id).map(|p| p.view.webview()));
         done(web.map(|web| ui::gestures(&web)).unwrap_or_default());
     });
+}
+
+/// Tab `id`'s page zoom and its find bar; a development check.
+#[cfg(debug_assertions)]
+pub(crate) fn page_state(
+    app: &AppHandle,
+    id: String,
+    done: impl FnOnce(serde_json::Value) + Send + 'static,
+) {
+    on_main(app, move |_| {
+        let found = PAGES.with_borrow(|pages| {
+            pages.views.get(&id).map(|page| {
+                let web = page.view.webview();
+                // SAFETY: WKWebView `pageZoom` (iOS 14), on the main thread.
+                let zoom: f64 = unsafe { msg_send![&*web, pageZoom] };
+                let (find_visible, find_index, find_count) = ui::find_visible(&web);
+                serde_json::json!({
+                    "zoom": page.zoom,
+                    "pageZoom": zoom,
+                    "findVisible": find_visible,
+                    "findIndex": find_index,
+                    "findCount": find_count,
+                    "chainReachesHost": super::keys::chain_reaches_host(&web),
+                })
+            })
+        });
+        done(found.unwrap_or(serde_json::Value::Null));
+    });
+}
+
+/// The active tab's page view, when it has one; a development check. On
+/// the main thread.
+#[cfg(debug_assertions)]
+pub(crate) fn active_view(app: &AppHandle) -> Option<Retained<WryWebView>> {
+    let id = app
+        .state::<Shared>()
+        .model()
+        .active_id()
+        .map(str::to_owned)?;
+    PAGES.with_borrow(|pages| pages.views.get(&id).map(|p| p.view.webview()))
 }
 
 /// Runs the script `make` builds in the active tab's page, when that page is

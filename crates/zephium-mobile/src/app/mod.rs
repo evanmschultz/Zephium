@@ -7,8 +7,10 @@ mod blocking;
 mod commands;
 #[cfg(debug_assertions)]
 mod debug;
+mod keys;
 mod observer;
 mod ops;
+mod page_host;
 mod pages;
 mod pair_link;
 mod pencil;
@@ -70,6 +72,7 @@ impl Shared {
         Prefs {
             settings: model.settings,
             sync_enabled: model.sync.enabled,
+            button: model.button,
         }
     }
 
@@ -126,6 +129,7 @@ pub fn run() {
             commands::tab_share,
             commands::tab_find,
             commands::chrome_set_layout,
+            commands::chrome_navigation,
             commands::history_search,
             commands::history_page,
             commands::history_forget,
@@ -139,6 +143,7 @@ pub fn run() {
             commands::mac_session,
             commands::settings_set,
             commands::pencil_test_open,
+            commands::keyboard_test_open,
             applet_host::applets_list,
             applet_host::applet_pair,
             applet_host::applet_sync_now,
@@ -194,6 +199,7 @@ fn setup(app: &AppHandle) -> Result<(), String> {
     {
         let mut model = shared.model();
         model.settings = prefs.settings;
+        model.button = prefs.button;
         model.sync = backend::sync_status(link.as_ref(), prefs.sync_enabled, None, None);
         model.restore(saved.clone());
         if model.active_id().is_none() {
@@ -218,6 +224,13 @@ fn setup(app: &AppHandle) -> Result<(), String> {
         .map_err(|error| format!("history thread: {error}"))?;
 
     pages::set_blocking(app, prefs.settings.content_blocking);
+    // The shortcuts go in the menu bar, and the window host takes the
+    // chrome, before any page exists; the keyboard focus starts inside it.
+    pages::on_main(app, |app| {
+        keys::install_main_menu(true);
+        let _ = page_host::prepare(app);
+        keys::ensure_focus(app);
+    });
     blocking::start(app);
     #[cfg(debug_assertions)]
     debug::start(app);
@@ -261,6 +274,7 @@ fn on_event(app: &AppHandle, event: RunEvent) {
             shared.sync.trigger(Trigger::Foreground);
             pages::on_main(app, pair_link::ask_waiting);
             pages::on_main(app, applet_host::on_front);
+            pages::on_main(app, keys::ensure_focus);
         }
         WindowEvent::Focused(false) => {
             shared.sync.foreground(false);

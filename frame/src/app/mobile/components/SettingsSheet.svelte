@@ -7,7 +7,7 @@
   import Switch from "$shared/ui/Switch";
   import type { MobileController } from "../controller.svelte";
   import { copy } from "../copy";
-  import type { SearchEngine, Transport } from "../ipc";
+  import type { PageLayoutMode, SearchEngine, Transport } from "../ipc";
   import { relativeTime } from "../model/format";
   import { isPairingLink } from "../model/pairing";
   import AppletsGroup from "./AppletsGroup.svelte";
@@ -26,6 +26,10 @@
   const engines = (Object.keys(copy.engines) as SearchEngine[]).map((value) => ({
     value,
     label: copy.engines[value],
+  }));
+  const layouts = (Object.keys(copy.pageLayouts) as PageLayoutMode[]).map((value) => ({
+    value,
+    label: copy.pageLayouts[value],
   }));
   const status = $derived.by(() => {
     if (!sync.enabled) return copy.syncOff;
@@ -63,6 +67,18 @@
           value={app.state.settings.searchEngine}
           full
           onchange={(value) => void app.setSearchEngine(value as SearchEngine)}
+        />
+      </div>
+    </SettingsGroup>
+
+    <SettingsGroup title={copy.pageLayout} description={copy.pageLayoutHelp}>
+      <div class="row">
+        <SegmentedControl
+          label={copy.pageLayout}
+          options={layouts}
+          value={app.state.settings.pageLayout}
+          full
+          onchange={(value) => void app.setPageLayout(value as PageLayoutMode)}
         />
       </div>
     </SettingsGroup>
@@ -188,6 +204,14 @@
       <div class="row">
         <Button variant="secondary" onclick={() => void app.openPencilTest()}
           >{copy.pencilTest}</Button
+        >
+      </div>
+    </SettingsGroup>
+
+    <SettingsGroup title={copy.keyboard} description={copy.keyboardHelp}>
+      <div class="row">
+        <Button variant="secondary" onclick={() => void app.openKeyboardTest()}
+          >{copy.keyboardTest}</Button
         >
       </div>
     </SettingsGroup>

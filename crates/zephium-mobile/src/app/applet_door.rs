@@ -42,15 +42,16 @@ define_class!(
     /// One page view's applet door handler.
     pub(crate) struct DoorHandler;
 
-    impl DoorHandler {
+    unsafe impl NSObjectProtocol for DoorHandler {}
+
+    // The protocol's required method sits in its own block: a debug build
+    // checks it there when the class is registered, and aborts otherwise.
+    unsafe impl WKScriptMessageHandler for DoorHandler {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn did_receive(&self, _controller: &AnyObject, message: &AnyObject) {
             received(&self.ivars().app, &self.ivars().tab, message);
         }
     }
-
-    unsafe impl NSObjectProtocol for DoorHandler {}
-    unsafe impl WKScriptMessageHandler for DoorHandler {}
 );
 
 struct Door {

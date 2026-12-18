@@ -16,10 +16,13 @@ pub mod files;
 pub mod input;
 pub mod layout;
 pub mod model;
+pub mod nav_button;
 pub mod pairing;
 pub mod pencil_event;
 pub mod pencil_host;
 pub mod schedule;
+pub mod shortcuts;
+pub mod test_pages;
 
 #[cfg(target_os = "ios")]
 mod app;

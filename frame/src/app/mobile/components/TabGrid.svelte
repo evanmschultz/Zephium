@@ -5,16 +5,34 @@
   import type { MobileController } from "../controller.svelte";
   import { copy } from "../copy";
   import { hostOf, titleOf } from "../model/format";
+  import { arrowMove } from "../model/keyboard";
   import Sheet from "./Sheet.svelte";
   import TabMark from "./TabMark.svelte";
 
   let { app, wide }: { app: MobileController; wide: boolean } = $props();
   const tabs = $derived(app.state.tabs);
+  let grid: HTMLElement | undefined = $state();
+
+  /** The arrow keys, Home and End move between the cards, a row at a time for Up and Down. */
+  function keydown(event: KeyboardEvent) {
+    const cards = [...(grid?.querySelectorAll<HTMLElement>("button.open") ?? [])];
+    const index = cards.indexOf(event.target as HTMLElement);
+    if (index < 0) return;
+    const top = cards[0]?.getBoundingClientRect().top;
+    const columns = Math.max(
+      1,
+      cards.filter((card) => card.getBoundingClientRect().top === top).length,
+    );
+    const to = arrowMove(event.key, index, cards.length, columns);
+    if (to === null) return;
+    event.preventDefault();
+    cards[to]?.focus();
+  }
 </script>
 
 <Sheet title={`${copy.tabs} (${tabs.length})`} {wide} onclose={() => app.close()}>
   {#if tabs.length}
-    <ul class="grid" aria-label={copy.tabs}>
+    <ul class="grid" aria-label={copy.tabs} bind:this={grid}>
       {#each tabs as tab (tab.id)}
         {@const title = titleOf(tab, copy.untitled)}
         <li class="card" data-active={tab.id === app.state.activeId} data-private={tab.private}>
@@ -23,6 +41,7 @@
             class="open"
             aria-current={tab.id === app.state.activeId ? "page" : undefined}
             onclick={() => void app.activate(tab.id)}
+            onkeydown={keydown}
           >
             <span class="top">
               <TabMark item={tab} isPrivate={tab.private} />

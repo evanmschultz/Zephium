@@ -17,8 +17,8 @@ Apple team id is kept in the repository: signing takes it from
 ## Layout
 
 - `src/`: Rust. `contract.rs`, `input.rs`, `layout.rs`, `model.rs`,
-  `backend.rs`, `files.rs`, `pairing.rs`, `pencil_event.rs`, `schedule.rs`
-  build and test on any host.
+  `nav_button.rs`, `backend.rs`, `files.rs`, `pairing.rs`, `pencil_event.rs`,
+  `schedule.rs` build and test on any host.
   `src/app/` is iOS only.
 - `test-pages/`: pages built into the app for checks on a device.
 - `scripts/`: `build-chrome.sh`, `content-rules.sh`, `xcode-build-rust.sh`
@@ -70,6 +70,97 @@ Rust output from the app goes to the unified log, subsystem
 An unsigned device archive (a link check) is the same command with
 `-configuration release -sdk iphoneos -destination 'generic/platform=iOS'`,
 `-archivePath <path>` and `archive`.
+
+## Page layout
+
+Settings › Page layout: **Whole screen** (the default) or **Standard**.
+
+- Standard: the bars stay and the page view is resized to the room they
+  leave, the iPad sidebar too (`src/layout.rs`).
+- Whole screen: the page view fills the window, the status bar hides and the
+  home indicator fades. A small round button with the hamburger symbol
+  floats over the page, at first in the middle of the right edge
+  (`src/app/page_host.rs`, its places and fade in `src/nav_button.rs`). Tap it to show the bars over the page, tap it again
+  or tap or scroll the page to put them away; the page is never resized, so
+  a drawing canvas keeps its size. Drag it: it settles at the nearest corner
+  or edge middle, clear of the Dynamic Island, the home indicator, the
+  keyboard and the window's corners, and each kind of device keeps its
+  place. Apple Pencil never moves or presses it: a stroke that starts on it
+  goes to the page, and it fades while the Pencil draws or hovers near it.
+  A new tab, a page that did not load, a notice and any open sheet always
+  show the bars.
+- Keyboard: Option-Command-T shows or hides the bars (Safari on iPad gives
+  it no meaning; it is the Mac's usual Show/Hide Toolbar); Command-L shows
+  them and opens the address field. Both work while a page or the chrome
+  has focus. VoiceOver names the button "Show navigation" or "Hide
+  navigation"; Space or Return presses it when it has the keyboard focus.
+- A sheet that leaves part of the page free (the phone's menu, every iPad
+  panel) keeps the page visible around it, dimmed; a tap there closes the
+  sheet.
+
+The debug driver (`src/app/debug.rs`) drives it: `nav_press`, `nav_key`
+(`toggle` or `address`), `nav_drag` (`to`), `nav_page_touch`,
+`nav_pencil` (`down`, `hover`) and `nav_describe`.
+
+## Keyboard and trackpad
+
+Hardware keyboard shortcuts are UIKit key commands on a container view that
+holds the chrome and the pages (`src/app/keys.rs`, the table in
+`src/shortcuts.rs`), so they work whether the page or the chrome has the
+focus. On iPadOS 26 and later they are in the menu bar (File, Edit, View,
+History, Window, and Settings… in the app menu); before that the
+hold-Command overlay lists them. A shortcut that cannot act now (Back with
+no history, Find on the start page) is greyed out and its keys go on to the
+page. Plain keys, arrows, Tab, Escape and Command-C, V, X, Z and A always
+reach the page or the field.
+
+| Keys | Does |
+| --- | --- |
+| Command-T, Shift-Command-N | New tab, new private tab |
+| Command-L | Open the address field |
+| Command-W, Shift-Command-T | Close the tab, reopen the last closed tab |
+| Command-R | Reload |
+| Command-[ and Command-] | Back and forward |
+| Command-F, Command-G, Shift-Command-G | Find on the page, next, previous |
+| Command-plus (or =), Command-minus, Command-0 | Zoom in, out, actual size |
+| Control-Tab, Control-Shift-Tab, Shift-Command-] and [ | Next and previous tab |
+| Command-1 to 8, Command-9 | That tab, the last tab |
+| Shift-Command-L | Show or hide the sidebar (the tabs on a phone) |
+| Option-Command-T | Show or hide the navigation |
+| Shift-Command-\\ | Show all tabs |
+| Command-Y | History |
+| Command-comma | Settings |
+| Escape | Closes an open sheet (only while one is open) |
+
+The chrome works from the keyboard too: Tab and Shift-Tab move through its
+controls (WebKit on iOS tabs only between fields, so the chrome moves the
+focus itself), the arrows, Home and End move in the tab list, Return or
+Space presses, Escape closes a sheet and Shift-F10 or a secondary click on a
+sidebar tab opens its menu (Duplicate, Copy link, Close).
+
+A secondary click (or touch and hold) on a link offers Open in New Tab and
+Open in Background before WebKit's own Copy Link, Share and the rest.
+Pointer hover, two-finger scroll, pinch and the two-finger swipe back and
+forward reach the page as in Safari. The chrome does not pinch-zoom, like
+Safari's own bars: a zoomed chrome would no longer match the page's place,
+which native cuts by CSS px. Its text follows Dynamic Type instead (every
+size is in rem, and `boot.ts` sets the root to `-apple-system-body`), and
+iOS Zoom magnifies the whole screen.
+
+Settings › Keyboard and trackpad › Test opens a built-in test page
+(`test-pages/keyboard.html`) with a pass light for each signal: plain keys,
+arrows, Tab, Escape, editing keys, typing, a shortcut the browser took and
+that its keys did not also reach the page, hover, secondary click, the
+contextmenu event, wheel and pinch.
+
+The debug driver drives it: `{"op": "shortcut", "value": "zoom-in"}` runs a
+shortcut by id, `keys` reports the menu bar's commands, which shortcuts
+can act and where the focus is, `key_mode` (`menu` or `responder`)
+switches between the menu bar and the overlay, `focus` (`chrome`,
+`page` or anything else to let the app choose), `page_state` (zoom and
+the find bar), `link_menu` (`url`), `open_background` (`url`) and
+`keyboard_test`. Real key presses reach the simulator with
+`idb ui key --command <HID usage>`.
 
 ## Pencil events
 

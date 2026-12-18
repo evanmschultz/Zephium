@@ -56,6 +56,10 @@ export const copy = {
   searchEngine: "Search engine",
   searchEngineHelp: "Used when you type words instead of an address.",
   engines: { duckduckgo: "DuckDuckGo", google: "Google" },
+  pageLayout: "Page layout",
+  pageLayoutHelp:
+    "Whole screen gives the page all of it. Tap the ≡ button, drag it anywhere, or press Option-Command-T to show the bars. Command-L opens the address.",
+  pageLayouts: { whole: "Whole screen", standard: "Standard" },
   privacy: "Privacy",
   contentBlocking: "Block ads and trackers",
   contentBlockingHelp: "Uses Zephium's built-in lists.",
@@ -131,4 +135,10 @@ export const copy = {
   pencil: "Apple Pencil",
   pencilHelp: "Pages hear a double-tap or squeeze of Apple Pencil. Try it on a test page.",
   pencilTest: "Open Pencil test",
+  keyboard: "Keyboard and trackpad",
+  keyboardHelp:
+    "Hold Command to see every shortcut. Command-T opens a tab, Command-W closes it, Command-L the address, Control-Tab the next tab, Shift-Command-L the sidebar. Tab moves between controls and Escape closes a panel. Secondary-click a tab for more.",
+  keyboardTest: "Open keyboard and trackpad test",
+  tabActions: (title: string) => `Actions for ${title}`,
+  duplicateTab: "Duplicate tab",
 } as const;

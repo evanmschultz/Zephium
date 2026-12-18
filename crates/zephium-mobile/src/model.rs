@@ -3,12 +3,25 @@
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{Settings, State, SyncStatus, Tab};
+use crate::nav_button::ButtonPlaces;
 
 /// URL a new tab opens when none is given.
 pub const NEW_TAB_URL: &str = "about:blank";
 
 /// Most tabs kept at once; opening past it is refused.
 pub const MAX_TABS: usize = 500;
+
+/// Most closed tabs kept for Reopen Closed Tab.
+pub const MAX_CLOSED: usize = 20;
+
+/// A closed tab that Reopen Closed Tab can bring back where it was.
+#[derive(Debug, Clone, PartialEq)]
+struct ClosedTab {
+    url: String,
+    title: String,
+    private: bool,
+    index: usize,
+}
 
 #[derive(Debug, Default)]
 pub struct Model {
@@ -17,6 +30,12 @@ pub struct Model {
     next_id: u64,
     pub settings: Settings,
     pub sync: SyncStatus,
+    /// The person asked for the navigation in the whole-screen layout.
+    pub navigation: bool,
+    /// Where the floating navigation button rests; kept with the settings.
+    pub button: ButtonPlaces,
+    /// Closed tabs, newest last; never written to disk.
+    closed: Vec<ClosedTab>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +98,7 @@ impl Model {
             active_id: self.active_id.clone(),
             sync: self.sync.clone(),
             settings: self.settings,
+            navigation: self.navigation,
         }
     }
 
@@ -99,22 +119,57 @@ impl Model {
 
     /// Opens a tab after the active one and makes it active.
     pub fn open(&mut self, url: &str, private: bool) -> Result<String, ModelError> {
+        let at = self.active_index().map_or(self.tabs.len(), |i| i + 1);
+        let id = self.insert(at, url, String::new(), private)?;
+        self.active_id = Some(id.clone());
+        Ok(id)
+    }
+
+    /// Opens a tab after the active one and leaves the active tab as it is,
+    /// as a link opened in the background does. With no tab open, the new
+    /// one is active.
+    pub fn open_background(&mut self, url: &str, private: bool) -> Result<String, ModelError> {
+        let at = self.active_index().map_or(self.tabs.len(), |i| i + 1);
+        let id = self.insert(at, url, String::new(), private)?;
+        if self.active_id.is_none() {
+            self.active_id = Some(id.clone());
+        }
+        Ok(id)
+    }
+
+    /// Brings back the tab closed last, where it was, and makes it active.
+    /// `None` when no closed tab is kept.
+    pub fn reopen(&mut self) -> Result<Option<String>, ModelError> {
+        if self.tabs.len() >= MAX_TABS {
+            return Err(ModelError::TooManyTabs);
+        }
+        let Some(closed) = self.closed.pop() else {
+            return Ok(None);
+        };
+        let at = closed.index.min(self.tabs.len());
+        let id = self.insert(at, &closed.url, closed.title, closed.private)?;
+        self.active_id = Some(id.clone());
+        Ok(Some(id))
+    }
+
+    fn insert(
+        &mut self,
+        at: usize,
+        url: &str,
+        title: String,
+        private: bool,
+    ) -> Result<String, ModelError> {
         if self.tabs.len() >= MAX_TABS {
             return Err(ModelError::TooManyTabs);
         }
         self.next_id += 1;
         let id = format!("t{}", self.next_id);
-        let at = self
-            .active_id
-            .as_deref()
-            .and_then(|a| self.tabs.iter().position(|t| t.id == a))
-            .map_or(self.tabs.len(), |i| i + 1);
         self.tabs.insert(
-            at,
+            at.min(self.tabs.len()),
             Tab {
                 id: id.clone(),
                 url: url.to_owned(),
-                title: String::new(),
+                title,
                 loading: url != NEW_TAB_URL,
                 progress: 0.0,
                 can_go_back: false,
@@ -124,8 +179,27 @@ impl Model {
                 error: None,
             },
         );
-        self.active_id = Some(id.clone());
         Ok(id)
+    }
+
+    /// Where the active tab is in the list.
+    pub fn active_index(&self) -> Option<usize> {
+        let active = self.active_id.as_deref()?;
+        self.tabs.iter().position(|t| t.id == active)
+    }
+
+    /// Whether Reopen Closed Tab has a tab to bring back.
+    pub fn can_reopen(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// The id of the tab at `index`.
+    pub fn id_at(&self, index: usize) -> Option<&str> {
+        self.tabs.get(index).map(|t| t.id.as_str())
     }
 
     /// Closes a tab. When it was active, its right neighbour (else its left)
@@ -136,7 +210,18 @@ impl Model {
             .iter()
             .position(|t| t.id == id)
             .ok_or(ModelError::UnknownTab)?;
-        self.tabs.remove(index);
+        let tab = self.tabs.remove(index);
+        if tab.url != NEW_TAB_URL {
+            if self.closed.len() >= MAX_CLOSED {
+                self.closed.remove(0);
+            }
+            self.closed.push(ClosedTab {
+                url: tab.url,
+                title: tab.title,
+                private: tab.private,
+                index,
+            });
+        }
         if self.active_id.as_deref() == Some(id) {
             let next = self
                 .tabs
@@ -412,6 +497,131 @@ mod tests {
             model.tab(&id).unwrap().error.is_none(),
             "a new load clears it"
         );
+    }
+
+    #[test]
+    fn open_background_keeps_the_active_tab() {
+        let mut model = Model::default();
+        let first = model.open_background("https://a.test/", false).unwrap();
+        assert_eq!(
+            model.active_id(),
+            Some(first.as_str()),
+            "no tab: it is active"
+        );
+        let b = model.open("https://b.test/", false).unwrap();
+        let c = model.open("https://c.test/", false).unwrap();
+        model.activate(&b).unwrap();
+        let back = model.open_background("https://link.test/", true).unwrap();
+        assert_eq!(model.active_id(), Some(b.as_str()));
+        assert_eq!(
+            ids(&model),
+            [first.as_str(), b.as_str(), back.as_str(), c.as_str()]
+        );
+        let tab = model.tab(&back).unwrap();
+        assert!(tab.private && tab.loading);
+    }
+
+    #[test]
+    fn reopen_brings_back_the_last_closed_tab_where_it_was() {
+        let mut model = Model::default();
+        let a = model.open("https://a.test/", false).unwrap();
+        let b = model.open("https://b.test/", true).unwrap();
+        let c = model.open("https://c.test/", false).unwrap();
+        model.tab_mut(&b).unwrap().title = "B".into();
+        model.close(&b).unwrap();
+        let blank = model.open(NEW_TAB_URL, false).unwrap();
+        model.close(&blank).unwrap();
+        model.activate(&a).unwrap();
+
+        assert!(model.can_reopen());
+        let back = model.reopen().unwrap().expect("a closed tab");
+        assert_eq!(model.active_id(), Some(back.as_str()));
+        assert_eq!(ids(&model), [a.as_str(), back.as_str(), c.as_str()]);
+        let tab = model.tab(&back).unwrap();
+        assert_eq!(tab.url, "https://b.test/");
+        assert_eq!(tab.title, "B");
+        assert!(tab.private && tab.loading);
+        // A blank tab is not kept, so nothing is left.
+        assert!(!model.can_reopen());
+        assert_eq!(model.reopen(), Ok(None));
+    }
+
+    #[test]
+    fn reopen_cases() {
+        // (name, tabs opened, closed in this order, expected reopened urls in order)
+        let cases: [(&str, usize, Vec<usize>, Vec<&str>); 3] = [
+            (
+                "newest first",
+                3,
+                vec![0, 2],
+                vec!["https://2.test/", "https://0.test/"],
+            ),
+            (
+                "index past the end goes last",
+                2,
+                vec![1, 0],
+                vec!["https://0.test/", "https://1.test/"],
+            ),
+            ("nothing closed", 2, vec![], vec![]),
+        ];
+        for (name, count, close, expected) in cases {
+            let mut model = Model::default();
+            let opened: Vec<String> = (0..count)
+                .map(|i| model.open(&format!("https://{i}.test/"), false).unwrap())
+                .collect();
+            for index in close {
+                model.close(&opened[index]).unwrap();
+            }
+            let mut got = Vec::new();
+            while let Some(id) = model.reopen().unwrap() {
+                got.push(model.tab(&id).unwrap().url.clone());
+            }
+            assert_eq!(got, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn closed_tabs_are_bounded() {
+        let mut model = Model::default();
+        for i in 0..MAX_CLOSED + 5 {
+            let id = model.open(&format!("https://{i}.test/"), false).unwrap();
+            model.close(&id).unwrap();
+        }
+        let mut reopened = 0;
+        while model.reopen().unwrap().is_some() {
+            reopened += 1;
+        }
+        assert_eq!(reopened, MAX_CLOSED);
+        assert_eq!(model.tab_count(), MAX_CLOSED);
+        // The oldest five were dropped: the last reopened is tab 5.
+        assert_eq!(
+            model.tab(model.id_at(0).unwrap()).unwrap().url,
+            "https://5.test/"
+        );
+    }
+
+    #[test]
+    fn reopen_stops_at_the_cap() {
+        let mut model = Model::default();
+        let closing = model.open("https://gone.test/", false).unwrap();
+        model.close(&closing).unwrap();
+        for _ in 0..MAX_TABS {
+            model.open(NEW_TAB_URL, false).unwrap();
+        }
+        assert_eq!(model.reopen(), Err(ModelError::TooManyTabs));
+        assert_eq!(model.tab_count(), MAX_TABS);
+    }
+
+    #[test]
+    fn active_index_and_id_at() {
+        let mut model = Model::default();
+        assert_eq!(model.active_index(), None);
+        let a = model.open("https://a.test/", false).unwrap();
+        let b = model.open("https://b.test/", false).unwrap();
+        assert_eq!(model.active_index(), Some(1));
+        assert_eq!(model.id_at(0), Some(a.as_str()));
+        assert_eq!(model.id_at(1), Some(b.as_str()));
+        assert_eq!(model.id_at(2), None);
     }
 
     #[test]

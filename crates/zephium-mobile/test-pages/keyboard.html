@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Keyboard and trackpad test</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f7;
+    --panel: #ffffff;
+    --text: #1d1d1f;
+    --muted: #55555c;
+    --line: #c7c7cc;
+    --ok: #1a7f37;
+    --wait: #8a5a00;
+    --bad: #c4161c;
+    --accent: #0a62d0;
+    --hover: #dbeafe;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #000000;
+      --panel: #1c1c1e;
+      --text: #f5f5f7;
+      --muted: #b0b0b8;
+      --line: #48484a;
+      --ok: #4ac26b;
+      --wait: #f0b429;
+      --bad: #ff6b6b;
+      --accent: #5aa2ff;
+      --hover: #1e3a5f;
+    }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .light, #hover { transition: background-color 0.2s; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 32px max(16px, env(safe-area-inset-left));
+    background: var(--bg);
+    color: var(--text);
+    font: 17px/1.4 -apple-system, system-ui, sans-serif;
+  }
+  h1 { margin: 0 0 4px; font-size: 1.6rem; }
+  h2 { margin: 18px 0 6px; font-size: 1.1rem; }
+  p.hint { margin: 0 0 12px; color: var(--muted); }
+  .lights {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 0.9rem;
+  }
+  .light {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    min-height: 44px;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+  }
+  .dot {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 3px solid var(--wait);
+  }
+  .light.ok .dot { border-color: var(--ok); background: var(--ok); }
+  .light.bad .dot { border-color: var(--bad); background: var(--bad); }
+  .light .name { flex: 1; }
+  .light .state { color: var(--wait); font-size: 0.8rem; font-weight: 600; text-align: end; }
+  .light.ok .state { color: var(--ok); }
+  .light.bad .state { color: var(--bad); }
+  .areas {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+  }
+  .area {
+    min-height: 140px;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+  }
+  .area h3 { margin: 0 0 6px; font-size: 1rem; }
+  #hover { display: grid; place-items: center; text-align: center; cursor: pointer; }
+  #hover:hover { background: var(--hover); }
+  #scroller { height: 180px; overflow: auto; overscroll-behavior: contain; }
+  #scroller .tall { height: 900px; width: 160%; background: repeating-linear-gradient(135deg, transparent 0 18px, color-mix(in srgb, var(--line) 50%, transparent) 18px 20px); }
+  #pinch { touch-action: none; display: grid; place-items: center; text-align: center; }
+  a { color: var(--accent); }
+  img#picture { display: block; width: 160px; height: 100px; margin-top: 8px; border-radius: 8px; }
+  label.field { display: block; margin-top: 8px; font-weight: 600; }
+  input[type="text"], textarea {
+    display: block;
+    width: 100%;
+    min-height: 44px;
+    margin-top: 4px;
+    padding: 8px 12px;
+    border: 2px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+  }
+  textarea { min-height: 88px; }
+  button {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 16px;
+    border: 2px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-weight: 600;
+  }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .readouts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 6px;
+    margin: 0;
+  }
+  .readouts div {
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+  }
+  .readouts dt { color: var(--muted); font-size: 0.8rem; }
+  .readouts dd { margin: 0; font: 600 0.95rem/1.35 ui-monospace, Menlo, monospace; overflow-wrap: anywhere; }
+  #log {
+    margin: 0;
+    padding: 10px 12px;
+    min-height: 100px;
+    max-height: 30vh;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+    font: 0.8rem/1.45 ui-monospace, Menlo, monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<h1>Keyboard and trackpad test</h1>
+<p class="hint">With a hardware keyboard and a trackpad or mouse: type in the field, press arrows, Tab and Escape, try Command-C and Command-V, press browser shortcuts (hold Command to see them), hover and secondary-click the boxes, scroll with two fingers and pinch. Each check turns green when its signal reaches this page. A red check means a key reached both the browser and the page.</p>
+
+<h2 id="checks-title">Checks</h2>
+<ul class="lights" id="lights" aria-labelledby="checks-title"></ul>
+<div id="announce" class="sr-only" role="status" aria-live="polite"></div>
+
+<h2>Try here</h2>
+<div class="areas">
+  <section class="area" aria-labelledby="type-title">
+    <h3 id="type-title">Typing</h3>
+    <label class="field" for="field">Text field</label>
+    <input type="text" id="field" autocomplete="off" placeholder="Type, select, copy, paste, undo">
+    <label class="field" for="notes">Text area</label>
+    <textarea id="notes" placeholder="Tab moves focus out of here"></textarea>
+  </section>
+  <section class="area" id="hover" aria-labelledby="hover-title" tabindex="0">
+    <div>
+      <h3 id="hover-title">Hover and secondary click</h3>
+      <p id="hover-state">Move the pointer here, then click with two fingers.</p>
+    </div>
+  </section>
+  <section class="area" aria-labelledby="scroll-title">
+    <h3 id="scroll-title">Two-finger scroll</h3>
+    <div id="scroller" tabindex="0" role="region" aria-label="Scroll area"><div class="tall"></div></div>
+  </section>
+  <section class="area" id="pinch" aria-labelledby="pinch-title">
+    <div>
+      <h3 id="pinch-title">Pinch</h3>
+      <p id="pinch-state">Pinch on this box. The rest of the page zooms as any page does.</p>
+    </div>
+  </section>
+  <section class="area" aria-labelledby="menu-title">
+    <h3 id="menu-title">Context menus</h3>
+    <p>Secondary-click or touch and hold: <a id="link" href="https://example.com/">a link to example.com</a>. The browser's menu should offer Open in New Tab, Open in Background, Copy Link and Share.</p>
+    <img id="picture" alt="A test picture. Its menu should offer Save to Photos and Copy.">
+  </section>
+</div>
+
+<h2 id="live-title">Live</h2>
+<dl class="readouts" aria-labelledby="live-title">
+  <div><dt>Last key</dt><dd id="r-key">-</dd></div>
+  <div><dt>Browser took</dt><dd id="r-took">-</dd></div>
+  <div><dt>Pointer</dt><dd id="r-pointer">-</dd></div>
+  <div><dt>Wheel</dt><dd id="r-wheel">-</dd></div>
+  <div><dt>Pinch</dt><dd id="r-pinch">-</dd></div>
+  <div><dt>Context menu</dt><dd id="r-menu">-</dd></div>
+</dl>
+
+<h2 id="log-title">Event log</h2>
+<p><button type="button" id="reset">Reset checks</button></p>
+<pre id="log" role="log" aria-labelledby="log-title"></pre>
+
+<script>
+(() => {
+  "use strict";
+  const CHECKS = [
+    ["plain", "A plain key reached the page"],
+    ["arrow", "An arrow key reached the page"],
+    ["tab", "Tab reached the page"],
+    ["escape", "Escape reached the page"],
+    ["edit", "Command-C, V, X, Z or A reached the page"],
+    ["input", "Typing changed a field"],
+    ["took", "The browser took a shortcut"],
+    ["single", "Browser shortcuts did not reach the page too"],
+    ["hover", "Pointer hover (trackpad or mouse)"],
+    ["secondary", "Secondary click"],
+    ["menu", "contextmenu event"],
+    ["wheel", "Two-finger scroll (wheel)"],
+    ["pinch", "Pinch"],
+  ];
+  const lights = document.getElementById("lights");
+  const announce = document.getElementById("announce");
+  const state = new Map();
+  for (const [id, name] of CHECKS) {
+    const item = document.createElement("li");
+    item.className = "light";
+    item.dataset.check = id;
+    item.innerHTML = '<span class="dot" aria-hidden="true"></span><span class="name"></span><span class="state">waiting</span>';
+    item.querySelector(".name").textContent = name;
+    lights.append(item);
+    state.set(id, "wait");
+  }
+  function mark(id, result, note) {
+    if (state.get(id) === result) return;
+    // A failure stays until reset.
+    if (state.get(id) === "bad" && result === "ok") return;
+    state.set(id, result);
+    const item = lights.querySelector('[data-check="' + id + '"]');
+    item.classList.toggle("ok", result === "ok");
+    item.classList.toggle("bad", result === "bad");
+    item.querySelector(".state").textContent = result === "ok" ? "passed" : result === "bad" ? "failed" : "waiting";
+    const name = item.querySelector(".name").textContent;
+    announce.textContent = name + (result === "ok" ? ": passed" : ": failed") + (note ? ". " + note : "");
+  }
+  const logBox = document.getElementById("log");
+  const lines = [];
+  function log(text) {
+    const time = new Date().toISOString().slice(11, 23);
+    lines.unshift(time + " " + text);
+    lines.length = Math.min(lines.length, 120);
+    logBox.textContent = lines.join("\n");
+  }
+  const show = (id, text) => (document.getElementById(id).textContent = text);
+  const mods = (e) => ["metaKey:Cmd", "ctrlKey:Ctrl", "altKey:Opt", "shiftKey:Shift"]
+    .filter((pair) => e[pair.split(":")[0]])
+    .map((pair) => pair.split(":")[1]);
+  function combo(e) {
+    return [...mods(e), e.key === " " ? "Space" : e.key].join("-");
+  }
+
+  // Keys. Nothing here prevents a default: the page only watches.
+  const recentKeys = [];
+  const taken = [];
+  const WINDOW_MS = 600;
+  function doubled(took, key) {
+    const input = String(took.input || "").toLowerCase();
+    const pressed = key.key.length === 1 ? key.key.toLowerCase() : key.key === "Tab" ? "\t" : key.key;
+    const m = took.modifiers || 0;
+    return Math.abs(took.at - key.at) < WINDOW_MS && input === pressed &&
+      !!(m & (1 << 20)) === key.meta && !!(m & (1 << 18)) === key.ctrl &&
+      !!(m & (1 << 19)) === key.alt;
+  }
+  function checkDoubles() {
+    for (const took of taken) {
+      for (const key of recentKeys) {
+        if (doubled(took, key)) {
+          mark("single", "bad", took.title + " also reached the page");
+          log("DOUBLED " + took.title + " reached the page as " + key.combo);
+          return;
+        }
+      }
+    }
+    if (taken.length) mark("single", "ok");
+  }
+  window.addEventListener("keydown", (e) => {
+    const text = combo(e) + " code=" + e.code + (e.repeat ? " repeat" : "");
+    show("r-key", "down " + text);
+    log("keydown " + text + " on " + (e.target.id || e.target.tagName.toLowerCase()));
+    recentKeys.push({ key: e.key, combo: combo(e), meta: e.metaKey, ctrl: e.ctrlKey, alt: e.altKey, at: performance.now() });
+    if (recentKeys.length > 40) recentKeys.shift();
+    const plain = !e.metaKey && !e.ctrlKey && !e.altKey;
+    if (plain && e.key.length === 1) mark("plain", "ok");
+    if (e.key.startsWith("Arrow")) mark("arrow", "ok");
+    if (e.key === "Tab" && !e.metaKey && !e.ctrlKey) mark("tab", "ok");
+    if (e.key === "Escape") mark("escape", "ok");
+    if (e.metaKey && ["c", "v", "x", "z", "a"].includes(e.key.toLowerCase())) mark("edit", "ok");
+    setTimeout(checkDoubles, WINDOW_MS);
+  }, true);
+  window.addEventListener("keyup", (e) => {
+    show("r-key", "up " + combo(e) + " code=" + e.code);
+    log("keyup " + combo(e));
+  }, true);
+  for (const id of ["field", "notes"]) {
+    document.getElementById(id).addEventListener("input", () => mark("input", "ok"));
+  }
+
+  // What the browser took: the app sends this page alone the shortcut it
+  // ran, with the keys it was bound to.
+  window.addEventListener("zephium-shortcut", (e) => {
+    const detail = e.detail || {};
+    const took = { title: String(detail.title || detail.id), input: detail.input, modifiers: detail.modifiers, at: performance.now() };
+    taken.push(took);
+    if (taken.length > 40) taken.shift();
+    show("r-took", took.title);
+    log("browser took " + took.title + " (" + detail.id + ")");
+    mark("took", "ok");
+    setTimeout(checkDoubles, WINDOW_MS);
+  });
+
+  // Pointer and hover.
+  const hover = document.getElementById("hover");
+  window.addEventListener("pointermove", (e) => {
+    const hovering = e.buttons === 0;
+    show("r-pointer", e.pointerType + " " + Math.round(e.clientX) + "," + Math.round(e.clientY) +
+      " buttons=" + e.buttons + " pressure=" + e.pressure.toFixed(2) + (hovering ? " hover" : ""));
+    if (hovering && e.pointerType === "mouse" && hover.matches(":hover")) {
+      mark("hover", "ok");
+      document.getElementById("hover-state").textContent = "Hovering (:hover matches).";
+    }
+  }, { passive: true });
+  hover.addEventListener("pointerleave", () => {
+    document.getElementById("hover-state").textContent = "Move the pointer here, then click with two fingers.";
+  });
+  window.addEventListener("pointerdown", (e) => {
+    log("pointerdown " + e.pointerType + " button=" + e.button + " buttons=" + e.buttons);
+    if (e.button === 2) mark("secondary", "ok");
+  }, true);
+  window.addEventListener("contextmenu", (e) => {
+    const target = e.target.closest("a, img") || e.target;
+    const what = target.tagName.toLowerCase() + (target.id ? "#" + target.id : "");
+    show("r-menu", what + " button=" + e.button);
+    log("contextmenu on " + what);
+    mark("menu", "ok");
+    if (e.button === 2) mark("secondary", "ok");
+  }, true);
+
+  // Wheel: a trackpad's two-finger scroll or a mouse wheel.
+  window.addEventListener("wheel", (e) => {
+    show("r-wheel", "dx=" + e.deltaX.toFixed(1) + " dy=" + e.deltaY.toFixed(1) + " mode=" + e.deltaMode + (e.ctrlKey ? " ctrl" : ""));
+    mark("wheel", "ok");
+    if (e.ctrlKey) mark("pinch", "ok");
+  }, { passive: true });
+
+  // Pinch: WebKit's gesture events on iPadOS, a zoomed visual viewport, or
+  // a Control-wheel as other engines send it.
+  const pinchState = document.getElementById("pinch-state");
+  for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
+    window.addEventListener(type, (e) => {
+      const scale = typeof e.scale === "number" ? e.scale.toFixed(2) : "?";
+      show("r-pinch", type + " scale=" + scale);
+      if (type === "gesturechange") {
+        mark("pinch", "ok");
+        pinchState.textContent = "Pinch scale " + scale + ".";
+      }
+    });
+  }
+  window.visualViewport?.addEventListener("resize", () => {
+    const scale = window.visualViewport.scale;
+    show("r-pinch", "viewport scale=" + scale.toFixed(2));
+    if (Math.abs(scale - 1) > 0.05) mark("pinch", "ok");
+  });
+
+  // A picture for the image menu, drawn here so the page loads nothing.
+  const canvas = document.createElement("canvas");
+  canvas.width = 320;
+  canvas.height = 200;
+  const g = canvas.getContext("2d");
+  if (g) {
+    const fill = g.createLinearGradient(0, 0, 320, 200);
+    fill.addColorStop(0, "#0a62d0");
+    fill.addColorStop(1, "#1a7f37");
+    g.fillStyle = fill;
+    g.fillRect(0, 0, 320, 200);
+    g.fillStyle = "#ffffff";
+    g.font = "bold 36px -apple-system, sans-serif";
+    g.fillText("Zephium", 70, 112);
+    document.getElementById("picture").src = canvas.toDataURL("image/png");
+  }
+
+  document.getElementById("reset").addEventListener("click", () => {
+    for (const [id] of CHECKS) {
+      state.set(id, "wait");
+      const item = lights.querySelector('[data-check="' + id + '"]');
+      item.classList.remove("ok", "bad");
+      item.querySelector(".state").textContent = "waiting";
+    }
+    taken.length = 0;
+    recentKeys.length = 0;
+    lines.length = 0;
+    logBox.textContent = "";
+    announce.textContent = "Checks reset.";
+  });
+
+  // For the app's own checks: what this page has seen so far.
+  Object.defineProperty(window, "zephiumKeyboardTest", {
+    value: Object.freeze({ checks: () => Object.fromEntries(state), log: () => lines.slice() }),
+  });
+})();
+</script>
+</body>
+</html>

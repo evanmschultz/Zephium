@@ -1,6 +1,6 @@
 //! What a page asks of the person, and the native sheets a tab opens: script
 //! dialogs, camera and microphone prompts, pages that open or close windows,
-//! the share sheet and find in page.
+//! a link's context menu, the share sheet and find in page.
 //!
 //! wry's own UI delegate on iOS answers none of the script dialogs and denies
 //! camera and microphone, so every page view gets this delegate instead.
@@ -159,6 +159,35 @@ define_class!(
             }
             // The page gets no window object back; the new tab loads by itself.
             null_mut()
+        }
+
+        /// A link's menu: a secondary click, or touch and hold.
+        #[unsafe(method(webView:contextMenuConfigurationForElement:completionHandler:))]
+        fn context_menu(
+            &self,
+            _web: &AnyObject,
+            element: &AnyObject,
+            done: &Block<dyn Fn(*mut AnyObject)>,
+        ) {
+            let ivars = self.ivars();
+            // Not a web link: WebKit's own menu, or none.
+            let configuration =
+                link_of(element).and_then(|url| link_configuration(&ivars.app, ivars.private, url));
+            let pointer = configuration
+                .as_deref()
+                .map_or(null_mut(), |c| std::ptr::from_ref(c).cast_mut());
+            done.call((pointer,));
+        }
+
+        /// A tap on the link's preview opens it here, as Safari does.
+        #[unsafe(method(webView:contextMenuForElement:willCommitWithAnimator:))]
+        fn context_menu_commit(&self, _web: &AnyObject, element: &AnyObject, _animator: &AnyObject) {
+            if let Some(url) = link_of(element) {
+                let ivars = self.ivars();
+                if let Err(error) = ops::navigate(&ivars.app, ivars.tab.clone(), &url) {
+                    eprintln!("zephium-mobile: link not opened: {error}");
+                }
+            }
         }
 
         #[unsafe(method(webViewDidClose:))]
@@ -506,6 +535,231 @@ pub(crate) fn find(web: &AnyObject) {
             let () = msg_send![&*interaction, presentFindNavigatorShowingReplace: false];
         }
     }
+}
+
+/// Goes to the next (`forward`) or the previous match of the find bar over
+/// `web`; shows the bar when it is not open, as Safari does.
+pub(crate) fn find_step(web: &AnyObject, forward: bool) {
+    // SAFETY: WKWebView `findInteraction` (iOS 16) and UIFindInteraction
+    // `isFindNavigatorVisible`, `findNext`, `findPrevious` and
+    // `presentFindNavigatorShowingReplace:`, on the main thread.
+    unsafe {
+        let interaction: Option<Retained<AnyObject>> = msg_send![web, findInteraction];
+        let Some(interaction) = interaction else {
+            return;
+        };
+        let visible: bool = msg_send![&*interaction, isFindNavigatorVisible];
+        if !visible {
+            let () = msg_send![&*interaction, presentFindNavigatorShowingReplace: false];
+        } else if forward {
+            let () = msg_send![&*interaction, findNext];
+        } else {
+            let () = msg_send![&*interaction, findPrevious];
+        }
+    }
+}
+
+/// Whether the find bar shows over `web`, and its highlighted result and
+/// result count; a development check.
+#[cfg(debug_assertions)]
+pub(crate) fn find_visible(web: &AnyObject) -> (bool, isize, isize) {
+    // SAFETY: as in [`find_step`], and UIFindInteraction `activeFindSession`
+    // (nullable) with UIFindSession `highlightedResultIndex` and
+    // `resultCount` (iOS 16).
+    unsafe {
+        let interaction: Option<Retained<AnyObject>> = msg_send![web, findInteraction];
+        let Some(interaction) = interaction else {
+            return (false, 0, 0);
+        };
+        let visible: bool = msg_send![&*interaction, isFindNavigatorVisible];
+        let session: Option<Retained<AnyObject>> = msg_send![&*interaction, activeFindSession];
+        let (index, count) = session.map_or((0, 0), |session| {
+            (
+                msg_send![&*session, highlightedResultIndex],
+                msg_send![&*session, resultCount],
+            )
+        });
+        (visible, index, count)
+    }
+}
+
+/// VoiceOver says `text`, when it is on.
+pub(crate) fn announce(text: &str) {
+    let text = NSString::from_str(text);
+    // SAFETY: UIAccessibilityPostNotification with the announcement
+    // notification and a string, on the main thread.
+    unsafe {
+        objc2_ui_kit::UIAccessibilityPostNotification(
+            objc2_ui_kit::UIAccessibilityAnnouncementNotification,
+            Some(&text),
+        );
+    }
+}
+
+/// A UIMenu titled `title` of `children` (UIMenuElements); `inline` shows
+/// them in their parent, set off by a line.
+pub(crate) fn menu(
+    title: &str,
+    identifier: Option<&NSString>,
+    inline: bool,
+    children: &[Retained<AnyObject>],
+) -> Option<Retained<AnyObject>> {
+    let menu_class = class(c"UIMenu")?;
+    let title = NSString::from_str(title);
+    let children = objc2_foundation::NSArray::from_retained_slice(children);
+    // SAFETY: UIMenu `menuWithTitle:image:identifier:options:children:`
+    // (iOS 13) with no image; `UIMenuOptionsDisplayInline` is 1 << 0.
+    unsafe {
+        msg_send![
+            menu_class,
+            menuWithTitle: &*title,
+            image: null_mut::<AnyObject>(),
+            identifier: identifier,
+            options: usize::from(inline),
+            children: &*children
+        ]
+    }
+}
+
+/// A UIAction titled `title` with SF Symbol `symbol` that runs `act`.
+fn action(title: &str, symbol: &str, act: impl Fn() + 'static) -> Option<Retained<AnyObject>> {
+    let (Some(action_class), Some(image_class)) = (class(c"UIAction"), class(c"UIImage")) else {
+        return None;
+    };
+    let title = NSString::from_str(title);
+    let symbol = NSString::from_str(symbol);
+    let handler = RcBlock::new(move |_action: NonNull<AnyObject>| act());
+    // SAFETY: UIImage `systemImageNamed:` (nil for an unknown name) and
+    // UIAction `actionWithTitle:image:identifier:handler:` (iOS 13), on the
+    // main thread.
+    unsafe {
+        let image: Option<Retained<AnyObject>> = msg_send![image_class, systemImageNamed: &*symbol];
+        msg_send![
+            action_class,
+            actionWithTitle: &*title,
+            image: image.as_deref(),
+            identifier: null_mut::<AnyObject>(),
+            handler: &*handler
+        ]
+    }
+}
+
+/// The web address of the link a context menu is for, if it has one.
+fn link_of(element: &AnyObject) -> Option<String> {
+    // SAFETY: WKContextMenuElementInfo `linkURL` (iOS 13, nullable), on the
+    // main thread.
+    let url: Option<Retained<NSURL>> = unsafe { msg_send![element, linkURL] };
+    let url = url?.absoluteString()?.to_string();
+    let scheme = url.split_once(':')?.0.to_ascii_lowercase();
+    matches!(scheme.as_str(), "http" | "https").then_some(url)
+}
+
+/// The longest link shown as a menu's title, in characters.
+const MAX_MENU_TITLE_CHARS: usize = 120;
+
+/// The app's own items for a link: a new tab, a background tab.
+fn link_items(app: &AppHandle, private: bool, url: &str) -> Vec<Retained<AnyObject>> {
+    let (new_app, new_url) = (app.clone(), url.to_owned());
+    let (back_app, back_url) = (app.clone(), url.to_owned());
+    [
+        action("Open in New Tab", "plus.square.on.square", move || {
+            if let Err(error) = ops::open_tab(&new_app, Some(&new_url), private) {
+                eprintln!("zephium-mobile: link not opened: {error}");
+            }
+        }),
+        action(
+            "Open in Background",
+            "square.on.square",
+            move || match ops::open_background(&back_app, &back_url, private) {
+                Ok(_) => announce("Opened in a background tab"),
+                Err(error) => eprintln!("zephium-mobile: link not opened: {error}"),
+            },
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The context menu of a link: the app's items, then WebKit's own
+/// (`suggested`: Open, Copy Link, Share and, for a linked picture, Save to
+/// Photos).
+fn link_menu(
+    app: &AppHandle,
+    private: bool,
+    url: &str,
+    suggested: Option<&AnyObject>,
+) -> Option<Retained<AnyObject>> {
+    let mut children = vec![menu("", None, true, &link_items(app, private, url))?];
+    if let Some(suggested) = suggested {
+        // SAFETY: NSArray `count` and `objectAtIndex:` of the UIMenuElement
+        // array UIKit passes, on the main thread.
+        let elements: Vec<Retained<AnyObject>> = unsafe {
+            let count: usize = msg_send![suggested, count];
+            (0..count)
+                .map(|index| msg_send![suggested, objectAtIndex: index])
+                .collect()
+        };
+        if let Some(theirs) = menu("", None, true, &elements).filter(|_| !elements.is_empty()) {
+            children.push(theirs);
+        }
+    }
+    let title: String = url.chars().take(MAX_MENU_TITLE_CHARS).collect();
+    menu(&title, None, false, &children)
+}
+
+/// The context menu configuration of a link in a page of tab `private`.
+fn link_configuration(app: &AppHandle, private: bool, url: String) -> Option<Retained<AnyObject>> {
+    let config_class = class(c"UIContextMenuConfiguration")?;
+    let app = app.clone();
+    let provider = RcBlock::new(move |suggested: NonNull<AnyObject>| -> *mut AnyObject {
+        // SAFETY: UIKit passes a live NSArray for the call.
+        let suggested = unsafe { suggested.as_ref() };
+        link_menu(&app, private, &url, Some(suggested))
+            .map_or(null_mut(), Retained::autorelease_return)
+    });
+    // SAFETY: UIContextMenuConfiguration
+    // `configurationWithIdentifier:previewProvider:actionProvider:` (iOS 13)
+    // with no identifier, WebKit's own preview and this action provider.
+    unsafe {
+        msg_send![
+            config_class,
+            configurationWithIdentifier: null_mut::<AnyObject>(),
+            previewProvider: std::ptr::null::<Block<dyn Fn() -> *mut AnyObject>>(),
+            actionProvider: &*provider
+        ]
+    }
+}
+
+/// The titles of a link's context menu, as UIKit gets it, with no WebKit
+/// items; a development check.
+#[cfg(debug_assertions)]
+pub(crate) fn link_menu_titles(app: &AppHandle, url: &str) -> Vec<String> {
+    fn titles(element: &AnyObject, out: &mut Vec<String>) {
+        // SAFETY: UIMenuElement `title`, and UIMenu `children` after
+        // `isKindOfClass:`, on the main thread.
+        unsafe {
+            let title: Retained<NSString> = msg_send![element, title];
+            out.push(title.to_string());
+            let Some(menu_class) = class(c"UIMenu") else {
+                return;
+            };
+            let is_menu: bool = msg_send![element, isKindOfClass: menu_class];
+            if is_menu {
+                let children: Retained<AnyObject> = msg_send![element, children];
+                let count: usize = msg_send![&*children, count];
+                for index in 0..count {
+                    let child: Retained<AnyObject> = msg_send![&*children, objectAtIndex: index];
+                    titles(&child, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(menu) = link_menu(app, false, url, None) {
+        titles(&menu, &mut out);
+    }
+    out
 }
 
 /// Views whose gesture recognizers can see a touch on the page: the page

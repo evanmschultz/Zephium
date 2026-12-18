@@ -21,8 +21,9 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use super::pages::{self, on_main, PageAction};
-use super::{ops, pencil, pencil_page, scene, ui, Shared, MAIN_WINDOW};
+use super::{keys, ops, page_host, pencil, pencil_page, scene, ui, Shared, MAIN_WINDOW};
 use crate::pencil_event::{Kind, Phase};
+use crate::shortcuts::Shortcut;
 
 const IN_FILE: &str = "debug-in.json";
 const OUT_FILE: &str = "debug-out.jsonl";
@@ -254,6 +255,117 @@ fn run_step(app: &AppHandle, dir: &Path, step: &Value) -> Value {
             });
             json!("queued")
         }
+        // The floating navigation button and the page host. Each acts as the
+        // person would: a press of the button (tap, Space, VoiceOver), a
+        // page shortcut sent through the host's key command action, a drag
+        // that ends at `to`, a touch on the page, Apple Pencil down or
+        // hovering at `hover`.
+        "nav_press" => {
+            on_main(app, page_host::fake_press);
+            json!("pressed")
+        }
+        "nav_key" => {
+            let shortcut = if text(step, "value") == Some("address") {
+                Shortcut::OpenAddress
+            } else {
+                Shortcut::ToggleNavigation
+            };
+            on_main(app, move |app| keys::perform(app, shortcut, None));
+            json!("sent")
+        }
+        "nav_drag" => {
+            let Some(to) = step.get("to").and_then(point) else {
+                return json!({"error": "no point"});
+            };
+            on_main(app, move |app| page_host::fake_drag(app, to));
+            json!("dragged")
+        }
+        "nav_page_touch" => {
+            on_main(app, page_host::fake_page_touch);
+            json!("touched")
+        }
+        "nav_pencil" => {
+            let down = step.get("down").and_then(Value::as_bool).unwrap_or(false);
+            let hover = step.get("hover").and_then(point);
+            on_main(app, move |_| page_host::fake_pencil(down, hover));
+            json!("set")
+        }
+        "nav_describe" => {
+            let out = dir.to_owned();
+            let label = step.clone();
+            on_main(app, move |app| {
+                let mut found = page_host::describe();
+                let chain = pages::active_view(app).map(|web| keys::chain_reaches_host(&web));
+                if let Some(object) = found.as_object_mut() {
+                    object.insert("pageChainReachesHost".into(), json!(chain));
+                }
+                write_out(&out, &json!({"step": label, "async": found}));
+            });
+            json!("queued")
+        }
+        // Keyboard shortcuts as their action runs them, bypassing UIKit's
+        // key handling (the real keys go through `idb ui key`).
+        "shortcut" => {
+            let Some(shortcut) = text(step, "value").and_then(Shortcut::from_id) else {
+                return json!({"error": "unknown shortcut"});
+            };
+            on_main(app, move |app| keys::perform(app, shortcut, None));
+            std::thread::sleep(Duration::from_millis(300));
+            json!("performed")
+        }
+        // The key commands, the menu mode, what can act and where the focus is.
+        "keys" => {
+            let out = dir.to_owned();
+            let label = step.clone();
+            on_main(app, move |app| {
+                write_out(&out, &json!({"step": label, "async": keys::describe(app)}));
+            });
+            json!("queued")
+        }
+        // "menu": the shortcuts in the main menu (iPadOS 26 and later);
+        // "responder": the host's key commands, as before iPadOS 26.
+        "key_mode" => {
+            let ours = text(step, "value") != Some("responder");
+            on_main(app, move |_| keys::install_main_menu(ours));
+            json!("set")
+        }
+        "focus" => {
+            match text(step, "value") {
+                Some("chrome") => on_main(app, |_| keys::focus_chrome()),
+                Some("page") => pages::focus_active(app),
+                _ => on_main(app, keys::ensure_focus),
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            json!("focused")
+        }
+        "page_state" => {
+            let out = dir.to_owned();
+            let label = step.clone();
+            pages::page_state(app, id(), move |found| {
+                write_out(&out, &json!({"step": label, "async": found}));
+            });
+            json!("queued")
+        }
+        "link_menu" => {
+            let url = text(step, "url")
+                .unwrap_or("https://example.com/")
+                .to_owned();
+            let out = dir.to_owned();
+            let label = step.clone();
+            on_main(app, move |app| {
+                write_out(
+                    &out,
+                    &json!({"step": label, "async": ui::link_menu_titles(app, &url)}),
+                );
+            });
+            json!("queued")
+        }
+        "open_background" => reply(ops::open_background(
+            app,
+            text(step, "url").unwrap_or("https://example.com/"),
+            false,
+        )),
+        "keyboard_test" => reply(ops::open_keyboard_test(app)),
         "zoom" => {
             let scale = step.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
             on_main(app, move |app| pencil_page::zoom(app, scale));
@@ -375,6 +487,11 @@ fn rotate(landscape: bool) {
     };
     // UIInterfaceOrientationMask: portrait 1 << 1, landscape (1 << 3) | (1 << 4).
     let mask: usize = if landscape { 24 } else { 2 };
+    // The error reported is this request's, not an older one's.
+    ROTATE_ERROR
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
     // SAFETY: documented UIKit calls with their documented argument types,
     // on the main thread.
     unsafe {

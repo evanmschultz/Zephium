@@ -228,27 +228,187 @@ describe("MobileController", () => {
     await app.setSearchEngine("google");
     expect(transport.calls.at(-1)).toEqual({
       command: "settings_set",
-      args: { settings: { searchEngine: "google", contentBlocking: true } },
+      args: { settings: { searchEngine: "google", contentBlocking: true, pageLayout: "whole" } },
     });
     await app.setContentBlocking(false);
-    expect(app.state.settings).toEqual({ searchEngine: "google", contentBlocking: false });
+    expect(app.state.settings).toEqual({
+      searchEngine: "google",
+      contentBlocking: false,
+      pageLayout: "whole",
+    });
   });
 
-  it("reports the page rect with the sheet's overlay, once per change", async () => {
+  it("reports the page rect with the sheet's area, once per change", async () => {
     const layouts: unknown[] = [];
     const { app } = await started({ onLayout: (layout) => layouts.push(layout) });
     const insets = { top: 59, right: 0, bottom: 84, left: 0 };
-    app.reportLayout(insets);
+    const none = { overlay: false, cover: null };
+    const portrait = { width: 393, height: 852 };
+    const landscape = { width: 852, height: 393 };
+    app.reportLayout(insets, portrait, none);
     await settle();
-    app.reportLayout(insets);
+    app.reportLayout(insets, portrait, none);
+    await settle();
+    // Turned, with the same insets: native must place the page again.
+    app.reportLayout(insets, landscape, none);
     await settle();
     app.open("tabs");
-    app.reportLayout(insets);
+    app.reportLayout(insets, landscape, { overlay: true, cover: null });
+    await settle();
+    const cover = { x: 0, y: 400, width: 393, height: 452 };
+    app.open("menu");
+    app.reportLayout(insets, landscape, { overlay: false, cover });
     await settle();
     expect(layouts).toEqual([
-      { ...insets, overlay: false },
-      { ...insets, overlay: true },
+      { ...insets, ...none, ...portrait, whole: true, navigation: false },
+      { ...insets, ...none, ...landscape, whole: true, navigation: false },
+      { ...insets, overlay: true, cover: null, ...landscape, whole: true, navigation: true },
+      { ...insets, overlay: false, cover, ...landscape, whole: true, navigation: true },
     ]);
+  });
+
+  it("whole screen: the bars show when asked, or when the page cannot stand alone", async () => {
+    const { app, transport } = await started();
+    expect(app.whole).toBe(true);
+    expect(app.navigationShown).toBe(false);
+    await app.toggleNavigation();
+    expect(transport.calls.at(-1)).toEqual({
+      command: "chrome_navigation",
+      args: { shown: true },
+    });
+    expect(app.navigationShown).toBe(true);
+    await app.toggleNavigation();
+    expect(app.navigationShown).toBe(false);
+    app.open("menu");
+    expect(app.navigationShown).toBe(true);
+    app.close();
+    app.say("Link copied");
+    expect(app.navigationShown).toBe(true);
+    app.dismissNotice();
+    expect(app.navigationShown).toBe(false);
+    app.startNewTab();
+    app.close();
+    await app.activate(app.state.tabs[0]!.id);
+    await transport.invoke("tab_open", { url: null, private: false });
+    expect(app.blank).toBe(true);
+    expect(app.navigationShown).toBe(true);
+  });
+
+  it("standard keeps the bars and ignores the toggle", async () => {
+    const { app, transport } = await started();
+    await app.setPageLayout("standard");
+    expect(app.state.settings.pageLayout).toBe("standard");
+    expect(app.navigationShown).toBe(true);
+    const before = transport.calls.length;
+    await app.toggleNavigation();
+    expect(transport.calls).toHaveLength(before);
+  });
+
+  it("a new page layout starts with the navigation put away", async () => {
+    const { app } = await started();
+    await app.setNavigation(true);
+    expect(app.state.navigation).toBe(true);
+    await app.setPageLayout("standard");
+    await app.setPageLayout("whole");
+    expect(app.state.navigation).toBe(false);
+  });
+
+  it("answers the shortcuts while the chrome has focus", async () => {
+    const { app, transport } = await started();
+    const key = (code: string, extra: Partial<KeyboardEvent> = {}) => ({
+      code,
+      metaKey: true,
+      altKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      ...extra,
+    });
+    expect(app.shortcut(key("KeyT"))).toBe(false);
+    expect(app.shortcut(key("KeyT", { altKey: true }))).toBe(true);
+    await settle();
+    expect(transport.calls.at(-1)?.command).toBe("chrome_navigation");
+    expect(app.shortcut(key("KeyL"))).toBe(true);
+    expect(app.sheet).toBe("search");
+    expect(app.target).toEqual({ kind: "active" });
+  });
+
+  it("does what native asks when a keyboard shortcut runs", async () => {
+    const { app, transport } = await started();
+    // (command, the sheet it opens, the address target)
+    const cases = [
+      ["newTab", "search", { kind: "new", private: false }],
+      ["newPrivateTab", "search", { kind: "new", private: true }],
+      ["address", "search", { kind: "active" }],
+      ["tabs", "tabs", null],
+      ["history", "history", null],
+      ["settings", "settings", null],
+    ] as const;
+    for (const [command, sheet, target] of cases) {
+      app.close();
+      transport.command(command);
+      expect(app.sheet, command).toBe(sheet);
+      if (target) expect(app.target, command).toEqual(target);
+      // Escape while a sheet is open: native asks the chrome to close it.
+      transport.command("closeSheet");
+      expect(app.sheet, command).toBe(null);
+    }
+    // Native ran the shortcut; the chrome sent nothing for it.
+    expect(commands(transport)).toEqual(["mobile_bootstrap"]);
+  });
+
+  it("toggles the sidebar on an iPad and shows the tabs on a phone", async () => {
+    const { app, transport } = await started();
+    app.wide = true;
+    await app.setNavigation(true);
+    expect(app.sidebar).toBe(true);
+    transport.command("toggleSidebar");
+    await settle();
+    expect(app.sidebar).toBe(false);
+    transport.command("toggleSidebar");
+    await settle();
+    expect(app.sidebar).toBe(true);
+    // Whole screen with the bars away: they come back with the sidebar.
+    await app.setNavigation(false);
+    app.sidebar = false;
+    transport.command("toggleSidebar");
+    await settle();
+    expect(app.sidebar).toBe(true);
+    expect(app.state.navigation).toBe(true);
+    app.wide = false;
+    transport.command("toggleSidebar");
+    expect(app.sheet).toBe("tabs");
+  });
+
+  it("duplicates a tab, private as it was, and skips a new tab", async () => {
+    const { app, transport } = await started();
+    const first = app.state.tabs[0]!;
+    await app.duplicate(first.id);
+    expect(transport.calls.at(-1)).toEqual({
+      command: "tab_open",
+      args: { url: first.url, private: first.private },
+    });
+    expect(app.state.tabs).toHaveLength(5);
+    const before = transport.calls.length;
+    await app.duplicate("no-such-tab");
+    await transport.invoke("tab_open", { url: null, private: false });
+    await app.duplicate(app.state.activeId!);
+    expect(transport.calls).toHaveLength(before + 1);
+  });
+
+  it("opens the keyboard and trackpad test page", async () => {
+    const { app, transport } = await started();
+    app.open("settings");
+    await app.openKeyboardTest();
+    expect(app.sheet).toBeNull();
+    expect(transport.calls.at(-1)?.command).toBe("keyboard_test_open");
+    expect(app.activeTab?.url).toBe("https://keyboard-test.zephium.invalid/");
+  });
+
+  it("opens the address field when native asks, as for Command-L on a page", async () => {
+    const { app, transport } = await started({ empty: true });
+    transport.command("address");
+    expect(app.sheet).toBe("search");
+    expect(app.target).toEqual({ kind: "new", private: false });
   });
 
   it("stops projecting after it is disposed", async () => {

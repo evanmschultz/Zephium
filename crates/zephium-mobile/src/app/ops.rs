@@ -4,14 +4,21 @@
 
 use tauri::{AppHandle, Manager};
 
+use tauri::Emitter;
+
 use super::pages::{self, PageAction};
 use super::{approval, emit_state, sync, Shared};
 use crate::backend;
-use crate::contract::{HistoryEntry, MacSession, Settings, SyncStatus};
+use crate::contract::{
+    ChromeCommand, HistoryEntry, MacSession, Settings, SyncStatus, COMMAND_EVENT,
+};
 use crate::input;
 use crate::model::NEW_TAB_URL;
+use crate::nav_button::{Anchor, DeviceClass};
 use crate::pencil_event::PENCIL_TEST_URL;
 use crate::schedule::Trigger;
+use crate::shortcuts::{self, Shortcut};
+use crate::test_pages::KEYBOARD_TEST_URL;
 
 type Reply<T> = Result<T, String>;
 
@@ -33,17 +40,137 @@ pub(crate) fn open_tab(app: &AppHandle, input: Option<&str>, private: bool) -> R
     Ok(id)
 }
 
-/// Opens the built-in Pencil test page in a new tab; the page view loads it
-/// from the app, never from the network.
-pub(crate) fn open_pencil_test(app: &AppHandle) -> Reply<String> {
+/// Opens a link in a new tab after the active one and leaves the active tab
+/// shown, as Open in Background does.
+pub(crate) fn open_background(app: &AppHandle, url: &str, private: bool) -> Reply<String> {
     let id = app
         .state::<Shared>()
         .model()
-        .open(PENCIL_TEST_URL, false)
+        .open_background(url, private)
         .map_err(|e| e.to_string())?;
     pages::refresh(app);
     emit_state(app);
     Ok(id)
+}
+
+/// Opens a built-in test page in a new tab; the page view loads it from the
+/// app, never from the network.
+fn open_builtin(app: &AppHandle, url: &str) -> Reply<String> {
+    let id = app
+        .state::<Shared>()
+        .model()
+        .open(url, false)
+        .map_err(|e| e.to_string())?;
+    pages::refresh(app);
+    emit_state(app);
+    pages::focus_active(app);
+    Ok(id)
+}
+
+/// Opens the built-in Apple Pencil test page in a new tab.
+pub(crate) fn open_pencil_test(app: &AppHandle) -> Reply<String> {
+    open_builtin(app, PENCIL_TEST_URL)
+}
+
+/// Opens the built-in keyboard and trackpad test page in a new tab.
+pub(crate) fn open_keyboard_test(app: &AppHandle) -> Reply<String> {
+    open_builtin(app, KEYBOARD_TEST_URL)
+}
+
+/// The active tab's id, or a refusal a shortcut reports.
+fn active(app: &AppHandle) -> Reply<String> {
+    app.state::<Shared>()
+        .model()
+        .active_id()
+        .map(str::to_owned)
+        .ok_or_else(|| "no tab is open".to_owned())
+}
+
+/// Closes the active tab, as Command-W does; the page shown next takes the
+/// keyboard focus.
+pub(crate) fn close_active(app: &AppHandle) -> Reply<()> {
+    close_tab(app, active(app)?)?;
+    pages::focus_active(app);
+    Ok(())
+}
+
+/// Brings back the tab closed last, where it was.
+pub(crate) fn reopen_tab(app: &AppHandle) -> Reply<()> {
+    let reopened = app
+        .state::<Shared>()
+        .model()
+        .reopen()
+        .map_err(|e| e.to_string())?;
+    if reopened.is_none() {
+        return Err("no closed tab to reopen".into());
+    }
+    pages::refresh(app);
+    emit_state(app);
+    pages::focus_active(app);
+    Ok(())
+}
+
+/// Shows the next or the previous tab, wrapping around.
+pub(crate) fn step_tab(app: &AppHandle, forward: bool) -> Reply<()> {
+    let id = {
+        let shared = app.state::<Shared>();
+        let model = shared.model();
+        shortcuts::step_tab(model.tab_count(), model.active_index(), forward)
+            .and_then(|index| model.id_at(index))
+            .map(str::to_owned)
+    };
+    show(app, id)
+}
+
+/// Shows tab `number` (1 to 8), or the last tab for 9.
+pub(crate) fn show_tab(app: &AppHandle, number: u8) -> Reply<()> {
+    let id = {
+        let shared = app.state::<Shared>();
+        let model = shared.model();
+        shortcuts::numbered_tab(model.tab_count(), number)
+            .and_then(|index| model.id_at(index))
+            .map(str::to_owned)
+    };
+    show(app, id)
+}
+
+fn show(app: &AppHandle, id: Option<String>) -> Reply<()> {
+    let id = id.ok_or("no such tab")?;
+    activate(app, &id)?;
+    pages::focus_active(app);
+    Ok(())
+}
+
+/// A step the active tab's page takes, as the bar's buttons do.
+pub(crate) fn active_page_action(app: &AppHandle, action: PageAction) -> Reply<()> {
+    page_action(app, active(app)?, action)
+}
+
+/// Shows the find bar over the active page (`None`), or goes to its next
+/// or previous match.
+pub(crate) fn find_active(app: &AppHandle, forward: Option<bool>) -> Reply<()> {
+    let id = active(app)?;
+    match forward {
+        None => find(app, id),
+        Some(forward) => {
+            pages::find_step(app, id, forward);
+            Ok(())
+        }
+    }
+}
+
+/// Zooms the active page with a zoom shortcut.
+pub(crate) fn zoom_active(app: &AppHandle, shortcut: Shortcut) -> Reply<()> {
+    pages::zoom(app, active(app)?, shortcut);
+    Ok(())
+}
+
+/// Asks the chrome to act, as a shortcut does: open a sheet, start a tab,
+/// show or hide the sidebar.
+pub(crate) fn chrome_command(app: &AppHandle, command: ChromeCommand) {
+    if let Err(error) = app.emit(COMMAND_EVENT, command) {
+        eprintln!("zephium-mobile: chrome command not sent: {error}");
+    }
 }
 
 pub(crate) fn close_tab(app: &AppHandle, id: String) -> Reply<()> {
@@ -63,6 +190,14 @@ pub(crate) fn activate(app: &AppHandle, id: &str) -> Reply<()> {
         .map_err(|e| e.to_string())?;
     pages::refresh(app);
     emit_state(app);
+    Ok(())
+}
+
+/// Activates tab `id` from the chrome (a tap on it, or Return on it): its
+/// page takes the keyboard focus, as in Safari.
+pub(crate) fn activate_and_focus(app: &AppHandle, id: &str) -> Reply<()> {
+    activate(app, id)?;
+    pages::focus_active(app);
     Ok(())
 }
 
@@ -143,6 +278,11 @@ pub(crate) fn set_settings(app: &AppHandle, settings: Settings) {
         let shared = app.state::<Shared>();
         let mut model = shared.model();
         let changed = model.settings.content_blocking != settings.content_blocking;
+        // A new page layout starts with the navigation put away, so closing
+        // Settings shows what it does.
+        if model.settings.page_layout != settings.page_layout {
+            model.navigation = false;
+        }
         model.settings = settings;
         changed
     };
@@ -151,6 +291,33 @@ pub(crate) fn set_settings(app: &AppHandle, settings: Settings) {
     }
     save_prefs(app);
     emit_state(app);
+}
+
+/// Shows or puts away the navigation in the whole-screen layout.
+pub(crate) fn set_navigation(app: &AppHandle, shown: bool) {
+    let changed = {
+        let shared = app.state::<Shared>();
+        let mut model = shared.model();
+        let changed = model.navigation != shown;
+        model.navigation = shown;
+        changed
+    };
+    if changed {
+        emit_state(app);
+    }
+}
+
+/// Shows the navigation and asks the chrome to open its address field, as
+/// Command-L does.
+pub(crate) fn show_address(app: &AppHandle) {
+    set_navigation(app, true);
+    chrome_command(app, ChromeCommand::Address);
+}
+
+/// Keeps where the floating navigation button rests on this kind of device.
+pub(crate) fn set_button_anchor(app: &AppHandle, class: DeviceClass, anchor: Anchor) {
+    app.state::<Shared>().model().button.set(class, anchor);
+    save_prefs(app);
 }
 
 pub(crate) fn set_sync_enabled(app: &AppHandle, enabled: bool) {

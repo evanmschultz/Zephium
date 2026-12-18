@@ -11,7 +11,16 @@ import {
   startOfDay,
   titleOf,
 } from "../model/format";
-import { LayoutReporter, pageInsets, sameLayout } from "../model/layout";
+import {
+  coverOf,
+  LayoutReporter,
+  pageInsets,
+  sameLayout,
+  sheetArea,
+  shortcutOf,
+  showsNavigation,
+} from "../model/layout";
+import { arrowMove, nextInOrder, opensContextMenu } from "../model/keyboard";
 import { isPairingLink } from "../model/pairing";
 import { buildSuggestions, suggestionKey } from "../model/suggestions";
 
@@ -193,10 +202,100 @@ describe("layout", () => {
   });
 
   it("compares layouts field by field", () => {
-    const a = { top: 1, right: 2, bottom: 3, left: 4, overlay: false };
+    const a = {
+      top: 1,
+      right: 2,
+      bottom: 3,
+      left: 4,
+      overlay: false,
+      whole: true,
+      navigation: false,
+      cover: null,
+      width: 402,
+      height: 874,
+    };
+    const cover = { x: 1, y: 2, width: 3, height: 4 };
     expect(sameLayout(null, a)).toBe(false);
     expect(sameLayout(a, { ...a })).toBe(true);
     expect(sameLayout(a, { ...a, overlay: true })).toBe(false);
+    expect(sameLayout(a, { ...a, whole: false })).toBe(false);
+    expect(sameLayout(a, { ...a, navigation: true })).toBe(false);
+    expect(sameLayout(a, { ...a, cover })).toBe(false);
+    expect(sameLayout({ ...a, cover }, { ...a, cover: { ...cover } })).toBe(true);
+    expect(sameLayout({ ...a, cover }, { ...a, cover: { ...cover, height: 5 } })).toBe(false);
+    // Whole screen with the bars away has no insets in either orientation:
+    // only the size tells a turn, and native must place the page again.
+    expect(sameLayout(a, { ...a, width: 874, height: 402 }), "turned").toBe(false);
+    expect(sameLayout(a, { ...a, width: 500 }), "window narrowed").toBe(false);
+    expect(sameLayout(a, { ...a, height: 500 }), "window shortened").toBe(false);
+  });
+
+  it("shows the bars when they are needed", () => {
+    const calm = { blank: false, failed: false, sheet: false, notice: false };
+    const cases: Array<[string, "whole" | "standard", boolean, Partial<typeof calm>, boolean]> = [
+      ["standard always", "standard", false, {}, true],
+      ["whole, put away", "whole", false, {}, false],
+      ["whole, asked", "whole", true, {}, true],
+      ["new tab", "whole", false, { blank: true }, true],
+      ["failed load", "whole", false, { failed: true }, true],
+      ["sheet open", "whole", false, { sheet: true }, true],
+      ["notice", "whole", false, { notice: true }, true],
+    ];
+    for (const [name, mode, asked, forced, shown] of cases)
+      expect(showsNavigation(mode, asked, { ...calm, ...forced }), name).toBe(shown);
+  });
+
+  it("tells what an open sheet does to the page", () => {
+    const panel = { top: 400.4, right: 393, bottom: 852, left: 0 };
+    expect(sheetArea(false, null)).toEqual({ overlay: false, cover: null });
+    expect(sheetArea(true, null), "unmeasured").toEqual({ overlay: true, cover: null });
+    expect(sheetArea(true, { full: true, panel }), "phone full").toEqual({
+      overlay: true,
+      cover: null,
+    });
+    expect(sheetArea(true, { full: false, panel: null })).toEqual({ overlay: true, cover: null });
+    expect(sheetArea(true, { full: false, panel })).toEqual({
+      overlay: false,
+      cover: { x: 0, y: 400, width: 393, height: 452 },
+    });
+  });
+
+  it("grows a cover to whole px", () => {
+    expect(coverOf({ top: 10.6, right: 20.2, bottom: 30.1, left: 0.9 })).toEqual({
+      x: 0,
+      y: 10,
+      width: 21,
+      height: 21,
+    });
+    expect(coverOf({ top: 5, right: 1, bottom: 2, left: 4 })).toEqual({
+      x: 4,
+      y: 5,
+      width: 0,
+      height: 0,
+    });
+  });
+
+  it("reads the two shortcuts and nothing else", () => {
+    const key = (
+      code: string,
+      mods: Partial<Record<"meta" | "alt" | "ctrl" | "shift", boolean>>,
+    ) => ({
+      code,
+      metaKey: !!mods.meta,
+      altKey: !!mods.alt,
+      ctrlKey: !!mods.ctrl,
+      shiftKey: !!mods.shift,
+    });
+    const cases: Array<[string, ReturnType<typeof key>, "toggle" | "address" | null]> = [
+      ["option-command-t", key("KeyT", { meta: true, alt: true }), "toggle"],
+      ["command-t is a new tab elsewhere", key("KeyT", { meta: true }), null],
+      ["command-l", key("KeyL", { meta: true }), "address"],
+      ["option-command-l", key("KeyL", { meta: true, alt: true }), null],
+      ["shift-command-l", key("KeyL", { meta: true, shift: true }), null],
+      ["control-option-command-t", key("KeyT", { meta: true, alt: true, ctrl: true }), null],
+      ["plain l", key("KeyL", {}), null],
+    ];
+    for (const [name, pressed, expected] of cases) expect(shortcutOf(pressed), name).toBe(expected);
   });
 
   it("sends a changed rect once, and ends on the newest", async () => {
@@ -209,7 +308,18 @@ describe("layout", () => {
       },
       () => undefined,
     );
-    const at = (top: number) => ({ top, right: 0, bottom: 0, left: 0, overlay: false });
+    const at = (top: number) => ({
+      top,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      overlay: false,
+      whole: false,
+      navigation: true,
+      cover: null,
+      width: 402,
+      height: 874,
+    });
     reporter.report(at(1));
     reporter.report(at(2));
     reporter.report(at(3));
@@ -231,7 +341,18 @@ describe("layout", () => {
       },
       (error) => failures.push(error),
     );
-    const layout = { top: 1, right: 0, bottom: 0, left: 0, overlay: false };
+    const layout = {
+      top: 1,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      overlay: false,
+      whole: false,
+      navigation: true,
+      cover: null,
+      width: 402,
+      height: 874,
+    };
     reporter.report(layout);
     await new Promise((resolve) => setTimeout(resolve, 0));
     reporter.report(layout);
@@ -253,5 +374,57 @@ describe("pairing link", () => {
       [`zephium-sync://pair?host=x&secret=${"a".repeat(5000)}`, false],
     ];
     for (const [link, ok] of cases) expect(isPairingLink(link), link.slice(0, 40)).toBe(ok);
+  });
+});
+
+describe("keyboard movement", () => {
+  it("Tab goes round the controls in order", () => {
+    const order = ["a", "b", "c"];
+    // (name, current, backward, expected)
+    const cases: [string, string | null, boolean, string | null][] = [
+      ["next", "a", false, "b"],
+      ["wraps forward", "c", false, "a"],
+      ["previous", "b", true, "a"],
+      ["wraps back", "a", true, "c"],
+      ["from outside, forward", null, false, "a"],
+      ["from outside, back", null, true, "c"],
+      ["from a stranger", "z", false, "a"],
+    ];
+    for (const [name, current, backward, expected] of cases) {
+      expect(nextInOrder(order, current, backward), name).toBe(expected);
+    }
+    expect(nextInOrder([], "a", false)).toBeNull();
+    expect(nextInOrder(["only"], "only", false)).toBe("only");
+  });
+
+  it("arrow keys, Home and End move in a list and a grid", () => {
+    // (name, key, index, length, columns, expected)
+    const cases: [string, string, number, number, number, number | null][] = [
+      ["down a list", "ArrowDown", 0, 3, 1, 1],
+      ["up a list", "ArrowUp", 2, 3, 1, 1],
+      ["down past the end", "ArrowDown", 2, 3, 1, null],
+      ["up past the start", "ArrowUp", 0, 3, 1, null],
+      ["right in a list is not a move", "ArrowRight", 0, 3, 1, null],
+      ["home", "Home", 2, 3, 1, 0],
+      ["end", "End", 0, 3, 1, 2],
+      ["home at home", "Home", 0, 3, 1, null],
+      ["right in a grid", "ArrowRight", 0, 6, 2, 1],
+      ["left in a grid", "ArrowLeft", 1, 6, 2, 0],
+      ["down a grid row", "ArrowDown", 1, 6, 2, 3],
+      ["up a grid row", "ArrowUp", 4, 6, 2, 2],
+      ["down off a short last row", "ArrowDown", 3, 5, 3, null],
+      ["another key", "a", 0, 3, 1, null],
+      ["empty", "ArrowDown", 0, 0, 1, null],
+    ];
+    for (const [name, key, index, length, columns, expected] of cases) {
+      expect(arrowMove(key, index, length, columns), name).toBe(expected);
+    }
+  });
+
+  it("the menu key and Shift-F10 open a context menu", () => {
+    expect(opensContextMenu({ key: "ContextMenu", shiftKey: false })).toBe(true);
+    expect(opensContextMenu({ key: "F10", shiftKey: true })).toBe(true);
+    expect(opensContextMenu({ key: "F10", shiftKey: false })).toBe(false);
+    expect(opensContextMenu({ key: "Enter", shiftKey: true })).toBe(false);
   });
 });

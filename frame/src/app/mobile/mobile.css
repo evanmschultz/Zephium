@@ -43,7 +43,8 @@ body {
   -webkit-touch-callout: none;
   -webkit-tap-highlight-color: transparent;
 
-  /* No double-tap zoom on the chrome; pinch zoom stays for the person. */
+  /* No double-tap zoom on the chrome. Pinch zoom is off too (mobile.html):
+     Dynamic Type sizes the text, and iOS Zoom magnifies the screen. */
   touch-action: manipulation;
 }
 
@@ -58,7 +59,15 @@ textarea {
   user-select: text;
 }
 
-:where(button, [role="button"], a):focus-visible {
+/* A trackpad or mouse on an iPad: WebKit shapes the pointer by the cursor,
+   so what can be pressed says so. */
+@media (any-pointer: fine) {
+  :where(button:not(:disabled), [role="button"], [role="menuitem"], a[href], summary) {
+    cursor: pointer;
+  }
+}
+
+:where(button, [role="button"], [role="menuitem"], a):focus-visible {
   outline: 2px solid var(--color-ring);
   outline-offset: 2px;
 }

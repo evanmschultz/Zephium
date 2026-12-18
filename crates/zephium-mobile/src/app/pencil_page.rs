@@ -78,12 +78,6 @@ define_class!(
 
     // Plain methods: UIKit and WebKit ask `respondsToSelector:` for each.
     impl PageControl {
-        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
-        fn did_receive(&self, _controller: &AnyObject, message: &AnyObject) {
-            let call = read_message(message);
-            apply(&self.ivars().id, call);
-        }
-
         #[unsafe(method(hover:))]
         fn hover(&self, recognizer: &UIHoverGestureRecognizer) {
             self.hovered(recognizer);
@@ -101,7 +95,16 @@ define_class!(
     }
 
     unsafe impl NSObjectProtocol for PageControl {}
-    unsafe impl WKScriptMessageHandler for PageControl {}
+
+    // The protocol's required method sits in its own block: a debug build
+    // checks it there when the class is registered, and aborts otherwise.
+    unsafe impl WKScriptMessageHandler for PageControl {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn did_receive(&self, _controller: &AnyObject, message: &AnyObject) {
+            let call = read_message(message);
+            apply(&self.ivars().id, call);
+        }
+    }
     unsafe impl UIGestureRecognizerDelegate for PageControl {}
     unsafe impl UIScribbleInteractionDelegate for PageControl {}
 );

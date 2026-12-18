@@ -1,6 +1,7 @@
 import type {
   AppletInfo,
   Args,
+  ChromeCommand,
   Command,
   HistoryEntry,
   MacSession,
@@ -42,6 +43,8 @@ export type MockTransport = Transport & {
   approve(): void;
   /** The pairing that waits ends unapproved, with native's words. */
   endPairing(message: string): void;
+  /** Sends a request as native would, as for Command-L on a page. */
+  command(command: ChromeCommand): void;
   snapshot(): State;
 };
 
@@ -104,6 +107,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
   const loadMs = options.loadMs ?? 0;
   const listeners = new Set<(state: State) => void>();
   const noticeListeners = new Set<(message: string) => void>();
+  const commandListeners = new Set<(command: ChromeCommand) => void>();
   const calls: MockTransport["calls"] = [];
   const failing = new Set<Command>();
   const applets: AppletInfo[] = options.paired ? [{ ...APPLET }] : [];
@@ -128,7 +132,8 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     sync: options.paired
       ? { paired: true, enabled: true, lastSyncAt: now() - 240, macName: "MacBook Pro" }
       : { paired: false, enabled: false },
-    settings: { searchEngine: "duckduckgo", contentBlocking: true },
+    settings: { searchEngine: "duckduckgo", contentBlocking: true, pageLayout: "whole" },
+    navigation: false,
   };
   state.activeId = state.tabs[0]?.id ?? null;
   const history: HistoryEntry[] = options.empty
@@ -240,7 +245,11 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     },
     tab_share: ({ id }) => void find(id),
     tab_find: ({ id }) => void find(id),
-    chrome_set_layout: (layout) => options.onLayout?.(layout),
+    chrome_set_layout: ({ layout }) => options.onLayout?.(layout),
+    chrome_navigation: ({ shown }) => {
+      state.navigation = shown;
+      emit();
+    },
     history_search: ({ query, limit }) => {
       const needle = query.toLowerCase();
       return history
@@ -301,6 +310,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       return copyOf(MAC);
     },
     settings_set: ({ settings }) => {
+      if (settings.pageLayout !== state.settings.pageLayout) state.navigation = false;
       state.settings = { ...settings };
       emit();
     },
@@ -330,6 +340,13 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     },
     pencil_test_open: () => {
       const opened = tab("https://pencil-test.zephium.invalid/", "Pencil test");
+      state.tabs.push(opened);
+      state.activeId = opened.id;
+      emit();
+      return opened.id;
+    },
+    keyboard_test_open: () => {
+      const opened = tab("https://keyboard-test.zephium.invalid/", "Keyboard and trackpad test");
       state.tabs.push(opened);
       state.activeId = opened.id;
       emit();
@@ -370,6 +387,13 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       noticeListeners.add(handler);
       return () => void noticeListeners.delete(handler);
     },
+    command(command) {
+      for (const listener of commandListeners) listener(command);
+    },
+    async onCommand(handler) {
+      commandListeners.add(handler);
+      return () => void commandListeners.delete(handler);
+    },
   };
 }
 
@@ -395,17 +419,36 @@ export function previewTransport(): Transport {
     font: "16px/1.5 -apple-system, system-ui, sans-serif",
   });
   document.body.append(page);
+  // Native's floating button, which brings the bars back in the
+  // whole-screen layout.
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "≡";
+  Object.assign(button.style, {
+    position: "fixed",
+    zIndex: "51",
+    top: "12px",
+    right: "12px",
+    width: "36px",
+    height: "36px",
+    borderRadius: "18px",
+    display: "none",
+  });
+  document.body.append(button);
   let active: Tab | null = null;
   let layout: PageLayout | null = null;
   const paint = () => {
     const shown = !!layout && !layout.overlay && !!active?.url;
     page.style.display = shown ? "block" : "none";
+    button.style.display = shown && layout?.whole && !layout.cover ? "block" : "none";
     if (!layout || !active) return;
+    button.setAttribute("aria-label", layout.navigation ? "Hide navigation" : "Show navigation");
     Object.assign(page.style, {
       top: `${layout.top}px`,
       right: `${layout.right}px`,
       bottom: `${layout.bottom}px`,
       left: `${layout.left}px`,
+      opacity: layout.cover ? "0.5" : "1",
     });
     const lines = Array.from(
       { length: 14 },
@@ -428,6 +471,9 @@ export function previewTransport(): Transport {
   void transport.onState((state) => {
     active = state.tabs.find((item) => item.id === state.activeId) ?? null;
     paint();
+  });
+  button.addEventListener("click", () => {
+    void transport.invoke("chrome_navigation", { shown: !layout?.navigation });
   });
   const snapshot = transport.snapshot();
   active = snapshot.tabs.find((item) => item.id === snapshot.activeId) ?? null;

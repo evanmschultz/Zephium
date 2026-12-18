@@ -57,9 +57,12 @@ objc2-ui-kit = { version = "=0.3.2", default-features = false, features = [
   "std",
   "block2",
   "objc2-core-foundation",
+  "UIAccessibility",
+  "UIAccessibilityConstants",
   "UIApplication",
   "UIControl",
   "UIEvent",
+  "UIGeometry",
   "UIGestureRecognizer",
   "UIHoverGestureRecognizer",
   "UIInteraction",
@@ -69,6 +72,7 @@ objc2-ui-kit = { version = "=0.3.2", default-features = false, features = [
   "UIScribbleInteraction",
   "UIScrollView",
   "UIView",
+  "UIWindow",
 ] }
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = [
   "std",

@@ -19,6 +19,7 @@ use crate::approval::PendingPairing;
 use crate::contract::{HistoryEntry, Link, MacSession, MacSpace, Settings, SyncStatus};
 use crate::files;
 use crate::model::SavedTabs;
+use crate::nav_button::ButtonPlaces;
 
 const TABS_FILE: &str = "tabs.json";
 const PREFS_FILE: &str = "settings.json";
@@ -54,6 +55,9 @@ pub struct Prefs {
     /// Sync runs once paired unless the person turns it off.
     #[serde(default = "default_true")]
     pub sync_enabled: bool,
+    /// Where the floating navigation button rests, per kind of device.
+    #[serde(default)]
+    pub button: ButtonPlaces,
 }
 
 fn default_true() -> bool {
@@ -65,6 +69,7 @@ impl Default for Prefs {
         Self {
             settings: Settings::default(),
             sync_enabled: true,
+            button: ButtonPlaces::default(),
         }
     }
 }
@@ -482,8 +487,13 @@ mod tests {
             settings: Settings {
                 search_engine: crate::contract::SearchEngine::Google,
                 content_blocking: false,
+                page_layout: crate::contract::PageLayout::Standard,
             },
             sync_enabled: false,
+            button: ButtonPlaces {
+                phone: crate::nav_button::Anchor::Bottom,
+                pad: crate::nav_button::Anchor::Left,
+            },
         };
         backend.save_prefs(&prefs).unwrap();
         assert_eq!(backend.load_prefs(), prefs);
@@ -496,6 +506,27 @@ mod tests {
         };
         backend.save_tabs(&tabs).unwrap();
         assert_eq!(backend.load_tabs(), tabs);
+    }
+
+    #[test]
+    fn settings_kept_before_the_page_layout_keep_their_values() {
+        let (dir, backend) = files();
+        std::fs::write(
+            dir.path().join(PREFS_FILE),
+            r#"{"searchEngine":"google","contentBlocking":false,"syncEnabled":false}"#,
+        )
+        .unwrap();
+        let prefs = backend.load_prefs();
+        assert_eq!(
+            prefs.settings.search_engine,
+            crate::contract::SearchEngine::Google
+        );
+        assert!(!prefs.settings.content_blocking && !prefs.sync_enabled);
+        assert_eq!(
+            prefs.settings.page_layout,
+            crate::contract::PageLayout::Whole
+        );
+        assert_eq!(prefs.button, ButtonPlaces::default());
     }
 
     fn mode(path: &Path) -> u32 {

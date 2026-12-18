@@ -371,7 +371,7 @@ impl Shell {
         (effects, blank)
     }
 
-    fn delete_space(
+    pub(super) fn delete_space(
         &mut self,
         profile: ProfileId,
         current: SpaceId,

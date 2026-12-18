@@ -36,8 +36,11 @@ use std::time::{Duration, Instant};
 use crate::auth::{self, ReplayGuard};
 use crate::http::{self, Head, HttpError};
 use crate::hub::{self, HubError};
+use crate::library::LibraryHost;
 use crate::sidecar::{AskOutcome, LinkState, Sidecar};
-use crate::wire::{self, LinkRequest, NotApproved, SyncRequest, MAX_BODY_BYTES, MAX_ID_CHARS};
+use crate::wire::{
+    self, LinkRequest, NotApproved, StateRequest, SyncRequest, MAX_BODY_BYTES, MAX_ID_CHARS,
+};
 use crate::{tailnet, SharedStore, DEFAULT_PORT, SIDECAR_FILE};
 
 /// How often the supervisor re-reads the sidecar and the addresses.
@@ -86,7 +89,18 @@ fn wait_for_rescan(timeout: Duration) {
 /// Starts the supervisor thread for `data_dir`, the folder that holds the
 /// store and `sync.sqlite`. Returns at once; the thread runs until exit.
 pub fn start(store: SharedStore, data_dir: &Path) {
-    let shared = Arc::new(Shared::new(store, data_dir.to_path_buf()));
+    start_with_library(store, data_dir, None);
+}
+
+/// [`start`], also answering the library and presence exchange
+/// ([`wire::STATE_PATH`]) through `library`. Without one, that path answers
+/// 404 as a Mac from before it does, and phones go on with history alone.
+pub fn start_with_library(
+    store: SharedStore,
+    data_dir: &Path,
+    library: Option<Arc<dyn LibraryHost>>,
+) {
+    let shared = Arc::new(Shared::new(store, data_dir.to_path_buf(), library));
     let spawned = std::thread::Builder::new()
         .name("zephium-sync".into())
         .spawn(move || supervise(&shared));
@@ -123,13 +137,23 @@ pub fn serve_fixed(
     data_dir: &Path,
     addr: SocketAddr,
 ) -> std::io::Result<FixedServer> {
+    serve_fixed_with_library(store, data_dir, addr, None)
+}
+
+/// [`serve_fixed`] with a library host, as [`start_with_library`].
+pub fn serve_fixed_with_library(
+    store: SharedStore,
+    data_dir: &Path,
+    addr: SocketAddr,
+    library: Option<Arc<dyn LibraryHost>>,
+) -> std::io::Result<FixedServer> {
     if !addr.ip().is_loopback() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "a fixed test address must be loopback",
         ));
     }
-    let shared = Arc::new(Shared::new(store, data_dir.to_path_buf()));
+    let shared = Arc::new(Shared::new(store, data_dir.to_path_buf(), library));
     let listener = Listener::bind(addr, shared)?;
     Ok(FixedServer {
         addr: listener.addr,
@@ -140,6 +164,8 @@ pub fn serve_fixed(
 struct Shared {
     store: SharedStore,
     data_dir: PathBuf,
+    /// The browser's live library, when this Mac serves it.
+    library: Option<Arc<dyn LibraryHost>>,
     /// One sync exchange at a time, so two never interleave their writes.
     sync_lock: Mutex<()>,
     replay: Mutex<ReplayGuard>,
@@ -155,10 +181,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    fn new(store: SharedStore, data_dir: PathBuf) -> Self {
+    fn new(store: SharedStore, data_dir: PathBuf, library: Option<Arc<dyn LibraryHost>>) -> Self {
         Self {
             store,
             data_dir,
+            library,
             sync_lock: Mutex::new(()),
             replay: Mutex::new(ReplayGuard::default()),
             session: Mutex::new(None),
@@ -578,7 +605,7 @@ fn respond<R: Read>(
         ("GET", "/v1/hello") => sidecar
             .record_contact(claim.device, now, None)
             .map_err(HubError::from)
-            .and_then(|()| hub::hello(shared.store.as_ref(), &sidecar))
+            .and_then(|()| hub::hello(shared.store.as_ref(), &sidecar, shared.library.is_some()))
             .and_then(|hello| encode(&hello)),
         ("POST", "/v1/sync") => wire::decode::<SyncRequest>(&body)
             .map_err(HubError::from)
@@ -588,7 +615,18 @@ fn respond<R: Read>(
             })
             .and_then(|response| encode(&response)),
         ("GET", "/v1/session") => session(shared),
-        (_, "/v1/hello" | "/v1/sync" | "/v1/session") => {
+        // A Mac without a library answers as one from before it.
+        ("POST", wire::STATE_PATH) => match shared.library.as_deref() {
+            Some(host) => wire::decode::<StateRequest>(&body)
+                .map_err(HubError::from)
+                .and_then(|request| {
+                    let _one_at_a_time = lock(&shared.sync_lock);
+                    hub::handle_state(host, &sidecar, claim.device, request, now)
+                })
+                .and_then(|exchange| encode(&exchange.response)),
+            None => return Some(signed(404, br#"{"error":"not_found"}"#.to_vec())),
+        },
+        (_, "/v1/hello" | "/v1/sync" | "/v1/session" | wire::STATE_PATH) => {
             return Some(signed(405, br#"{"error":"method"}"#.to_vec()))
         }
         _ => return Some(signed(404, br#"{"error":"not_found"}"#.to_vec())),
@@ -754,6 +792,124 @@ mod tests {
         let session = client::fetch_mac_session(&fx.link).unwrap();
         assert_eq!(session.spaces.len(), 1);
         assert_eq!(session.spaces[0].name, "Space");
+    }
+
+    #[test]
+    fn a_phone_exchanges_the_library_over_loopback() {
+        use crate::library::tests::{id, library};
+        use crate::library::{Op, PhoneLibrary, Section};
+        use crate::presence::{Presence, PresenceTab};
+        let dir = tempfile::tempdir().unwrap();
+        let (mac_store, _) = store_with_profile();
+        let sidecar = Sidecar::open(dir.path()).unwrap();
+        let device = sidecar.add_device("iPad", 1).unwrap();
+        let host = Arc::new(crate::test_support::MemoryHost::new(library(), Vec::new()));
+        let server = serve_fixed_with_library(
+            Arc::clone(&mac_store),
+            dir.path(),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(Arc::clone(&host) as Arc<dyn LibraryHost>),
+        )
+        .unwrap();
+        let link = PairingLink::new(
+            sidecar.mac_id().unwrap(),
+            device.id,
+            None,
+            vec![server.local_addr().ip()],
+            server.local_addr().port(),
+            &device.secret,
+        )
+        .unwrap();
+        assert_eq!(
+            client::hello(&link).unwrap().features,
+            [wire::FEATURE_STATE]
+        );
+
+        let mut lib = PhoneLibrary::default();
+        let presence = Presence::bounded([PresenceTab {
+            url: "https://reading.example/".into(),
+            title: "Reading".into(),
+            space: Some(id(2)),
+            active: true,
+        }]);
+        let outcome = client::sync_state(&link, &mut lib, Some(presence), Some("iPad")).unwrap();
+        let client::StateSync::Synced { devices, .. } = outcome else {
+            panic!("this Mac serves the library");
+        };
+        assert_eq!(devices.len(), 1, "only the Mac: the asker is not listed");
+        assert_eq!(lib.view().spaces, host.library().spaces);
+        assert_eq!(host.changes(), 1, "its open tabs are new");
+
+        let added = lib.edit(Op::ItemAdd {
+            id: id(40),
+            space: id(2),
+            section: Section::Essentials,
+            url: "https://pad.example/".into(),
+            title: "Pad".into(),
+            before: None,
+        });
+        assert_eq!(added, Ok(crate::library::Outcome::Applied));
+        client::sync_state(&link, &mut lib, None, None).unwrap();
+        assert!(lib.queue.is_empty());
+        assert_eq!(host.library().spaces[1].essentials.len(), 2);
+        assert_eq!(lib.view().spaces, host.library().spaces);
+        assert_eq!(host.changes(), 2);
+        // Nothing changed: no document comes back.
+        let version = lib.version.clone();
+        client::sync_state(&link, &mut lib, None, None).unwrap();
+        assert_eq!(lib.version, version);
+    }
+
+    #[test]
+    fn an_old_mac_answers_not_found_and_history_still_syncs() {
+        let fx = fixture();
+        let (phone_store, _) = store_with_profile();
+        let phone_dir = tempfile::tempdir().unwrap();
+        assert!(client::hello(&fx.link).unwrap().features.is_empty());
+        let mut lib = crate::library::PhoneLibrary::default();
+        assert_eq!(
+            client::sync_state(&fx.link, &mut lib, None, None).unwrap(),
+            client::StateSync::Unsupported
+        );
+        let report = client::sync_once(phone_store, phone_dir.path(), &fx.link).unwrap();
+        assert!(report.complete);
+    }
+
+    #[test]
+    fn a_device_waiting_for_approval_gets_no_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mac_store, _) = store_with_profile();
+        let sidecar = Sidecar::open(dir.path()).unwrap();
+        let waiting = sidecar
+            .add_pending_device("iPad", auth::now_unix())
+            .unwrap();
+        let host = Arc::new(crate::test_support::MemoryHost::new(
+            crate::library::tests::library(),
+            Vec::new(),
+        ));
+        let server = serve_fixed_with_library(
+            mac_store,
+            dir.path(),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(Arc::clone(&host) as Arc<dyn LibraryHost>),
+        )
+        .unwrap();
+        let link = PairingLink::new(
+            sidecar.mac_id().unwrap(),
+            waiting.id,
+            None,
+            vec![server.local_addr().ip()],
+            server.local_addr().port(),
+            &waiting.secret,
+        )
+        .unwrap();
+        let mut lib = crate::library::PhoneLibrary::default();
+        assert!(matches!(
+            client::sync_state(&link, &mut lib, None, None),
+            Err(SyncError::NotApproved { .. })
+        ));
+        assert_eq!(lib.version, None);
+        assert_eq!(host.changes(), 0);
     }
 
     #[test]
@@ -1256,7 +1412,7 @@ mod tests {
     fn nothing_listens_until_a_device_is_paired_and_sync_is_on() {
         let (store, _) = store_with_profile();
         let dir = tempfile::tempdir().unwrap();
-        let shared = Shared::new(store, dir.path().to_path_buf());
+        let shared = Shared::new(store, dir.path().to_path_buf(), None);
         assert!(!shared.should_listen(1), "no sidecar");
         let sidecar = Sidecar::open(dir.path()).unwrap();
         assert!(!shared.should_listen(1), "no device");
@@ -1277,7 +1433,7 @@ mod tests {
     fn one_peer_cannot_take_every_connection_slot() {
         let (store, _) = store_with_profile();
         let dir = tempfile::tempdir().unwrap();
-        let shared = Shared::new(store, dir.path().to_path_buf());
+        let shared = Shared::new(store, dir.path().to_path_buf(), None);
         let first: IpAddr = "100.64.0.1".parse().unwrap();
         for _ in 0..MAX_CONNECTIONS_PER_PEER {
             assert!(shared.admit(first));

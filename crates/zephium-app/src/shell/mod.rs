@@ -209,6 +209,7 @@ impl AgentLifecycleOwner {
 mod browser_pages;
 mod kept_sites;
 mod spaces;
+pub mod sync_library;
 mod work_pane;
 
 /// Pages a run may queue for a seat in its page group at once.
@@ -1478,6 +1479,7 @@ impl Shell {
             Command::WindowTabs { profile, reply } => {
                 let _ = reply.send(self.window_tabs(profile));
             }
+            Command::SyncLibrary(request) => self.sync_library(*request),
             Command::OpenBackgroundTab {
                 profile,
                 space,

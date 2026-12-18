@@ -21,6 +21,9 @@ export const syncCopy = {
   checkAgain: "Check again",
   syncTitle: "Sync history",
   syncHelp: "Linked devices send and receive history while Zephium runs.",
+  carefulTitle: "Keep what other devices remove",
+  carefulHelp:
+    "Off: removing an Essential, a kept tab or a space on any device removes it on all of them, and any device can bring it back for 30 days. On: what another device removes stays here as an open tab, and a space goes only when it is empty. Every device uses this setting.",
   devicesGroup: "Linked devices",
   devicesNote: "A linked device syncs until you remove it.",
   noDevices: "No device is linked yet.",

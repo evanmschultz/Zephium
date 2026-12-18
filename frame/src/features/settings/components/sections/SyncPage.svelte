@@ -23,6 +23,7 @@
   let status = $state.raw<SyncStatus | null>(null);
   let checking = $state(false);
   let switching = $state(false);
+  let carefulSwitching = $state(false);
   let linking = $state(false);
   let removing = $state.raw<SyncDevice | null>(null);
   let removePending = $state(false);
@@ -53,6 +54,19 @@
       // The switch shows what the Mac holds, so it springs back.
     } finally {
       switching = false;
+    }
+  }
+
+  async function setCareful(careful: boolean) {
+    carefulSwitching = true;
+    const at = ++epoch;
+    try {
+      const next = await commands.syncSetCarefulDeletes(careful);
+      if (at === epoch) status = next;
+    } catch {
+      // The switch shows what the Mac holds, so it springs back.
+    } finally {
+      carefulSwitching = false;
     }
   }
 
@@ -142,6 +156,19 @@
         checked={status?.enabled ?? false}
         disabled={!status || switching}
         onchange={(value) => void setEnabled(value)}
+      />
+    </SettingsRow>
+    <SettingsRow
+      settingId="sync.careful-deletes"
+      title={copy.carefulTitle}
+      description={copy.carefulHelp}
+    >
+      <Switch
+        label={copy.carefulTitle}
+        labelHidden
+        checked={status?.careful_deletes ?? false}
+        disabled={!status || carefulSwitching}
+        onchange={(value) => void setCareful(value)}
       />
     </SettingsRow>
   </SettingsGroup>

@@ -18,14 +18,16 @@ use zephium_sync::tailnet::{self, Presence};
 /// build runs no hub, so every command answers that sync is unavailable.
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Starts the sync hub for `data_dir` and serves its Settings.
+/// Starts the sync hub for `data_dir` and serves its Settings. Linked
+/// devices share the browser's spaces through `app`'s shell.
 #[cfg(target_os = "macos")]
-pub(crate) fn start(store: zephium_sync::SharedStore, data_dir: &Path) {
+pub(crate) fn start(app: tauri::AppHandle, store: zephium_sync::SharedStore, data_dir: &Path) {
     let _ = DATA_DIR.set(data_dir.to_path_buf());
-    zephium_sync::server::start(store, data_dir);
+    let library = sync_library::ShellLibrary::install(app);
+    zephium_sync::server::start_with_library(store, data_dir, Some(library));
 }
 
-fn sidecar() -> Option<Sidecar> {
+pub(crate) fn sidecar() -> Option<Sidecar> {
     DATA_DIR
         .get()
         .map(PathBuf::as_path)
@@ -101,6 +103,10 @@ pub(crate) struct SyncStatus {
     pub(crate) suggested_name: String,
     /// Every device slot is taken.
     pub(crate) full: bool,
+    /// The careful mode for deletes, shared by every device: a removal on
+    /// another device becomes an unloaded open tab here, and a space goes
+    /// only when it is empty. Off by default: deletes sync.
+    pub(crate) careful_deletes: bool,
 }
 
 impl SyncStatus {
@@ -114,6 +120,7 @@ impl SyncStatus {
             requests: Vec::new(),
             suggested_name: String::new(),
             full: false,
+            careful_deletes: false,
         }
     }
 }
@@ -161,6 +168,7 @@ fn view(enabled: bool, devices: &[Device], tailscale: &tailnet::Status) -> SyncS
             .collect(),
         suggested_name: zephium_sync::link::suggest_name(names),
         full: devices.len() >= zephium_sync::sidecar::MAX_DEVICES,
+        careful_deletes: false,
     }
 }
 
@@ -172,7 +180,10 @@ fn status_now() -> SyncStatus {
     let (Ok(enabled), Ok(devices)) = (sidecar.enabled(), sidecar.devices()) else {
         return SyncStatus::unavailable();
     };
-    view(enabled, &devices, &tailnet::status())
+    SyncStatus {
+        careful_deletes: sidecar.careful_deletes().unwrap_or(false),
+        ..view(enabled, &devices, &tailnet::status())
+    }
 }
 
 /// Reads sync's state and Tailscale's. Asking Tailscale can take a moment.
@@ -198,6 +209,24 @@ pub(crate) async fn sync_set_enabled(caller: WebviewWindow, enabled: bool) -> Sy
         if let Some(sidecar) = sidecar() {
             let _ = sidecar.set_enabled(enabled);
             rescan();
+        }
+        status_now()
+    })
+    .await
+    .unwrap_or_else(|_| SyncStatus::unavailable())
+}
+
+/// Turns the careful mode for deletes on or off for every linked device,
+/// then reports what the sidecar holds. Devices take it at their next sync.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn sync_set_careful_deletes(caller: WebviewWindow, careful: bool) -> SyncStatus {
+    if !authorize(&caller, CallerPolicy::Main, "sync_set_careful_deletes") {
+        return SyncStatus::unavailable();
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(sidecar) = sidecar() {
+            let _ = sidecar.set_careful_deletes(careful);
         }
         status_now()
     })

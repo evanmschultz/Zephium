@@ -47,6 +47,7 @@ function status(overrides: Partial<SyncStatus> = {}): SyncStatus {
     requests: [],
     suggested_name: "iPad",
     full: false,
+    careful_deletes: false,
     ...overrides,
   };
 }

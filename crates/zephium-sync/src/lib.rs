@@ -10,10 +10,17 @@
 //! - [`auth`]: the HMAC signature every request and reply carries.
 //! - [`sidecar`]: paired devices, cursors, tombstones and the on/off flag.
 //! - [`hub`]: what the Mac does with one request, with no networking.
+//! - [`library`]: the spaces and Essentials every device shares, the edits
+//!   sent for them, the Mac's [`LibraryHost`](library::LibraryHost) and the
+//!   phone's merge.
+//! - [`presence`]: each device's open tabs.
 //! - [`client`]: the phone side: pairing links, one sync run, deletions.
 //! - [`link`]: linking a new device by a code that waits for it.
 //! - [`qr`]: the QR code a link is shown as, drawn here with no network.
 //! - `server` (macOS): the listener on the Mac's tailnet addresses.
+//!
+//! The library merges through the Mac, which orders every edit; presence is
+//! never merged (see [`library`] and [`presence`]).
 //!
 //! History merges as a union keyed by `(url, visited_at)`; the store's import
 //! skips a visit it already has, so a visit echoed back to its sender is
@@ -31,7 +38,9 @@ pub mod client;
 mod history;
 mod http;
 pub mod hub;
+pub mod library;
 pub mod link;
+pub mod presence;
 pub mod qr;
 pub mod sidecar;
 pub mod tailnet;

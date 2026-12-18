@@ -73,50 +73,84 @@ An unsigned device archive (a link check) is the same command with
 
 ## Pencil events
 
-Every page view hears Apple Pencil's double-tap and squeeze (iPad only).
-`src/pencil_event.rs` is the contract and its tests; `src/app/pencil.rs`
-reads UIKit.
+Every page view hears Apple Pencil (iPad only). `src/pencil_event.rs` is the
+event contract, `src/pencil_host.rs` the page's calls, each with its tests;
+`src/app/pencil.rs` reads double-tap and squeeze and `src/app/pencil_page.rs`
+does hover, touch samples, haptics and the ink surface.
 
 - At document start, in the main frame of every page (private tabs too),
-  `window.appletHost` is `{name: "zephium", version: 1, pencil: true}`:
-  frozen, not writable, not configurable. It carries no function and no IPC; a page tests it to know
-  the events will come.
-- Each pencil event is dispatched on `window` of the active tab's page, and
-  only while that page is shown:
+  `window.appletHost` is frozen, not writable, not configurable:
+  `{name: "zephium", version: 1, pencil, pencilStream, pencilFeedback, inkSurface}`.
+- `pencil` is a frozen object (truthy, as before)
+  `{model, hover, squeeze, roll, haptics}`. UIKit names no Pencil model, so
+  `model` is `"pro"` once a squeeze or a non-zero roll has been seen, else
+  `"unknown"`; each flag turns true when an event shows it (`haptics` with
+  `"pro"`). A new document starts from what the app saw in this run.
+- Every event is dispatched on `window` as `applet-pencil`:
 
   ```js
   window.addEventListener("applet-pencil", (event) => {
-    const { v, kind, phase, preferred, hover, time } = event.detail;
+    const { v, kind, phase, preferred, hover, x, y, roll, time } = event.detail;
   });
   ```
 
   | Field | Value |
   | --- | --- |
   | `v` | `1` |
-  | `kind` | `"tap"` or `"squeeze"` |
+  | `kind` | `"tap"`, `"squeeze"`, `"hover"` or `"sample"` |
   | `phase` | `"began"`, `"changed"`, `"ended"` or `"cancelled"`; a tap is always `"ended"` |
-  | `preferred` | The person's choice in Settings for that gesture: `"ignore"`, `"switch-eraser"`, `"switch-previous"`, `"show-color-palette"`, `"show-ink-attributes"`, `"show-contextual-palette"`, `"run-shortcut"` or `"unknown"` |
-  | `hover` | Absent when there is none, or `{x, y, altitude, azimuth}` when the pencil hovered (iOS 17.5 and later): `x` and `y` in viewport CSS px (exact when the page is not pinch-zoomed), angles in radians |
-  | `time` | Unix milliseconds of the event, comparable with `Date.now()` |
+  | `preferred` | Taps and squeezes: the person's choice in Settings: `"ignore"`, `"switch-eraser"`, `"switch-previous"`, `"show-color-palette"`, `"show-ink-attributes"`, `"show-contextual-palette"`, `"run-shortcut"` or `"unknown"` |
+  | `hover` | Taps and squeezes when the pencil hovered (iOS 17.5 and later), and every hover event: `{x, y, altitude, azimuth, roll, z}`; `z` is 0 at the glass to 1 at the edge of range, `roll` is 0 from a pencil without roll |
+  | `x`, `y`, `roll` | Samples only: the tip; `roll` absent before iOS 17.5 |
+  | `time` | Unix milliseconds of the event itself (three decimals), comparable with `Date.now()` and `performance.timeOrigin + event.timeStamp` |
 
+  Coordinates are CSS px in the layout viewport, like `clientX`/`clientY`:
+  the app turns UIKit's point into a document point (through the scroll
+  view and its zoom scale) and the dispatching script subtracts the layout
+  viewport's origin (`visualViewport.pageLeft - offsetLeft`).
+- Taps and squeezes go to the active tab's page while it is shown.
+- `appletHost.pencilStream({hover, samples})` turns this page view's hover
+  events (Apple Pencil only, at most one `changed` per display frame) and
+  touch samples (each Apple Pencil touch UIKit reports, coalesced ones
+  included) on or off. Off by default, and off again when the main-frame
+  document changes or the tab closes.
+- `appletHost.pencilFeedback("snap", {x, y})` plays
+  `UICanvasFeedbackGenerator`'s alignment haptic at that viewport point
+  (iOS 17.5; a Pencil Pro plays it, other hardware nothing).
+- `appletHost.inkSurface(on)` turns off, for this page view, Scribble (a
+  `UIScribbleInteraction` that refuses to begin, on the page view and
+  WebKit's text input view), link previews, drag interactions, and the
+  long-press callout and text selection outside text fields (a style sheet
+  added from the app's own content world). Off, or a new document, puts all
+  of it back.
+- The calls post a short JSON string to this page view's own script message
+  handler, `zephiumApplet`. It takes only main-frame messages, at most 256
+  bytes, that parse as exactly one of the three calls, at most 20 at once
+  and 60 a second. It reaches nothing else: page views have no Tauri or wry
+  IPC.
 - The names `appletHost` and `applet-pencil` are working names.
-- Squeeze needs iOS 17.5 and a pencil that has it. Before 17.5 only the tap
-  arrives, without `hover`. The app does not perform `preferred`;
-  the page decides.
-- The window's root view and each page view carry a `UIPencilInteraction`;
-  one event seen by both is sent once.
 - Pages own their strokes: a canvas with `touch-action: none` keeps a Pencil
   stroke from scrolling and from pull-to-refresh. The back and forward edge
-  swipes do not take Pencil touches.
+  swipes do not take Pencil touches (their recognizers allow touch types
+  direct, indirect and pointer only). The hover and sample recognizers
+  cancel and delay no touch, recognize alongside every other recognizer and
+  never leave the possible state.
 
 Settings > Apple Pencil > Open Pencil test opens a page built into the app
 (`test-pages/pencil.html`, at `https://pencil-test.zephium.invalid/`,
-never fetched and never kept in history). It shows the flag, counts taps and
-squeezes, logs each event's detail, draws with pointer events, and switches
-between pen and eraser on each tap. In debug builds the development driver's
-`{"op": "pencil_test"}` opens it and
-`{"op": "pencil", "kind": "tap" | "squeeze", "phase": "ended", "hover": [x, y]}`
-sends a made-up event through the same path as UIKit's.
+never fetched and never kept in history): a drawing pad, every pointer and
+host value live, both streams (on at load), ink surface, snap, a Scribble
+text field, and a check per signal that turns green when the signal arrives
+with a plausible value, including the median position and clock offset of
+host samples against pointer events over a stroke.
+
+In debug builds the development driver's `{"op": "pencil_test"}` opens it;
+`{"op": "pencil", "kind": "tap" | "squeeze", "phase": "ended", "hover": [x, y], "z": 0.3, "roll": 0}`,
+`{"op": "pencil", "kind": "hover", "phase": "began", "point": [x, y], "z": 0.4}` and
+`{"op": "pencil", "kind": "sample", "phase": "changed", "points": [[x, y]], "roll": 0.2}`
+send made-up events (points in the page view) through the same paths as
+UIKit's; `{"op": "pencil_page"}` reports the active page view's Pencil
+state and `{"op": "zoom", "scale": 2}` zooms it.
 
 ## Pair with the Mac and sync
 

@@ -15,6 +15,7 @@ pub mod layout;
 pub mod model;
 pub mod pairing;
 pub mod pencil_event;
+pub mod pencil_host;
 pub mod schedule;
 
 #[cfg(target_os = "ios")]

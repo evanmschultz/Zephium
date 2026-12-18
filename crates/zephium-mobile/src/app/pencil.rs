@@ -9,8 +9,12 @@
 //! ever keeps the event to its own view. Whichever fires first is sent; the
 //! same event seen by a second interaction is dropped by its timestamp.
 //! Only the active tab's page receives the event, and only while it is shown.
+//!
+//! Hover and touch samples, the page's calls and the ink surface live in
+//! `pencil_page.rs`; this file also holds what both share: the clocks, the
+//! coordinate conversion and what the app has learned of the pencil.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
@@ -23,11 +27,12 @@ use objc2_ui_kit::{
     UIPencilInteractionSqueeze, UIPencilInteractionTap, UIScrollView, UIView,
 };
 use tauri::AppHandle;
+use wry::WryWebView;
 
 use super::pages;
 use crate::pencil_event::{
-    event_unix_ms, script, Dedup, Detail, Hover, Kind, Phase, PreferredAction, SAME_EVENT_SECONDS,
-    SAME_TAP_SECONDS,
+    document_point, event_unix_ms, script, Capabilities, Dedup, Detail, Hover, Kind, Phase,
+    PreferredAction, SAME_EVENT_SECONDS, SAME_TAP_SECONDS,
 };
 
 pub(crate) struct PencilIvars {
@@ -110,6 +115,8 @@ struct Pose {
     point: CGPoint,
     altitude: f64,
     azimuth: f64,
+    roll: f64,
+    z: f64,
 }
 
 impl Pose {
@@ -123,6 +130,10 @@ impl Pose {
             point: pose.location(),
             altitude: pose.altitudeAngle(),
             azimuth: pose.azimuthAngle(),
+            // UIPencilHoverPose (iOS 17.5, like the pose itself): 0 for a
+            // pencil without roll; z 0 at the glass to 1 at the range's edge.
+            roll: pose.rollAngle(),
+            z: pose.zOffset(),
         })
     }
 }
@@ -131,10 +142,53 @@ thread_local! {
     /// The one delegate of every interaction; interactions hold it weakly.
     static DELEGATE: RefCell<Option<Retained<PencilDelegate>>> = const { RefCell::new(None) };
     static DEDUP: RefCell<Dedup> = RefCell::new(Dedup::default());
+    /// What the app has seen the pencil do in this run; each new page view
+    /// starts its `appletHost.pencil` from it.
+    static CAPABILITIES: Cell<Capabilities> = Cell::new(Capabilities::default());
+}
+
+/// What the app has seen the pencil do so far.
+pub(crate) fn capabilities() -> Capabilities {
+    CAPABILITIES.get()
+}
+
+/// Learns from events sent to a page; what is new seeds every page view's
+/// next documents.
+pub(crate) fn learn(details: &[Detail]) {
+    let mut caps = CAPABILITIES.get();
+    let mut changed = false;
+    for detail in details {
+        changed |= caps.learn(detail);
+    }
+    if changed {
+        CAPABILITIES.set(caps);
+        super::pencil_page::reseed(caps);
+    }
+}
+
+/// The scroll view of page view `web`.
+pub(crate) fn scroll_view(web: &WryWebView) -> Retained<UIScrollView> {
+    // SAFETY: `scrollView` of a live WKWebView, nonnull per WKWebView.h, on
+    // the main thread.
+    unsafe { msg_send![web, scrollView] }
+}
+
+/// The document point (CSS px) of `point` in `from`, a view in the same
+/// window as page view `web`: through the scroll view, whose own
+/// coordinates include the scroll offset and the content insets, then
+/// divided by its zoom scale.
+pub(crate) fn document_point_of(
+    web: &WryWebView,
+    from: &UIView,
+    point: CGPoint,
+) -> Option<(f64, f64)> {
+    let scroll = scroll_view(web);
+    let in_scroll = from.convertPoint_toView(point, Some(&scroll));
+    document_point(in_scroll.x, in_scroll.y, scroll.zoomScale())
 }
 
 /// Seconds since boot, on UIKit's event clock.
-fn uptime() -> f64 {
+pub(crate) fn uptime() -> f64 {
     let Some(class) = AnyClass::get(c"NSProcessInfo") else {
         return 0.0;
     };
@@ -146,7 +200,7 @@ fn uptime() -> f64 {
     }
 }
 
-fn now_unix_ms() -> f64 {
+pub(crate) fn now_unix_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |since| since.as_secs_f64() * 1000.0)
@@ -205,48 +259,43 @@ fn deliver(app: &AppHandle, mtm: MainThreadMarker, input: Input) {
     let raw = match input.kind {
         Kind::Tap => UIPencilInteraction::preferredTapAction(mtm),
         Kind::Squeeze => UIPencilInteraction::preferredSqueezeAction(mtm),
+        // Hover and samples come from `pencil_page`, never from here.
+        Kind::Hover | Kind::Sample => return,
     };
     let preferred = PreferredAction::from_raw(raw.0);
     let time = event_unix_ms(now_unix_ms(), uptime(), input.uptime);
     pages::run_in_active(app, move |web| {
         let hover = input.hover.and_then(|pose| {
             let page: &UIView = web;
-            let point = match &pose.view {
-                Some(from) => from.convertPoint_toView(pose.point, Some(page)),
-                None => pose.point,
-            };
-            // SAFETY: `scrollView` of a live WKWebView, on the main thread.
-            let scroll: Retained<UIScrollView> = unsafe { msg_send![web, scrollView] };
-            Hover::from_view(
-                point.x,
-                point.y,
-                scroll.zoomScale(),
+            let from = pose.view.as_deref().unwrap_or(page);
+            Hover::new(
+                document_point_of(web, from, pose.point)?,
                 pose.altitude,
                 pose.azimuth,
+                Some(pose.roll),
+                Some(pose.z),
             )
         });
-        script(&Detail::new(
-            input.kind,
-            input.phase,
-            preferred,
-            hover,
-            time,
-        ))
+        let detail = Detail::new(input.kind, input.phase, preferred, hover, time);
+        learn(&[detail]);
+        script(&[detail])
     });
 }
 
 /// Sends a made-up pencil event through the same path as UIKit's; a
 /// development check. `hover` is a point in the page view.
 #[cfg(debug_assertions)]
-pub(crate) fn fake(app: &AppHandle, kind: Kind, phase: Phase, hover: Option<(f64, f64)>) {
+pub(crate) fn fake(app: &AppHandle, kind: Kind, phase: Phase, hover: Option<FakePose>) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let hover = hover.map(|(x, y)| Pose {
+    let hover = hover.map(|pose| Pose {
         view: None,
-        point: CGPoint::new(x, y),
+        point: CGPoint::new(pose.x, pose.y),
         altitude: 0.8,
         azimuth: 0.5,
+        roll: pose.roll,
+        z: pose.z,
     });
     deliver(
         app,
@@ -259,4 +308,15 @@ pub(crate) fn fake(app: &AppHandle, kind: Kind, phase: Phase, hover: Option<(f64
             hover,
         },
     );
+}
+
+/// A made-up pencil pose for the development driver: a point in the page
+/// view, a roll in radians and a z from 0 to 1.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FakePose {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) roll: f64,
+    pub(crate) z: f64,
 }

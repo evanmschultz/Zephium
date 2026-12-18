@@ -23,12 +23,12 @@ use wry::{
 };
 
 use super::observer::PageObserver;
-use super::pencil;
 use super::ui::{self, PageUiDelegate};
 use super::{emit_state, ops, Shared, MAIN_WINDOW};
+use super::{pencil, pencil_page};
 use crate::layout::Layout;
 use crate::model::NEW_TAB_URL;
-use crate::pencil_event::{PENCIL_TEST_HTML, PENCIL_TEST_URL, SUPPORT_SCRIPT};
+use crate::pencil_event::{support_script, PENCIL_TEST_HTML, PENCIL_TEST_URL};
 
 struct Page {
     // Dropped first: it stops observing while the view is still alive.
@@ -227,11 +227,14 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
     let policy_id = id.to_owned();
     let failed_app = app.clone();
     let failed_id = id.to_owned();
+    // What the app has learned of the pencil so far seeds the page's
+    // `appletHost.pencil`.
+    let support = support_script(pencil::capabilities());
     // No address yet: the view first takes its place and gets its delegates,
     // so the first load already shows in the right rect and can open dialogs.
     let built = WebViewBuilder::new()
         .with_incognito(private)
-        .with_initialization_script_for_main_only(SUPPORT_SCRIPT, true)
+        .with_initialization_script_for_main_only(&support, true)
         .with_back_forward_navigation_gestures(true)
         .with_apple_navigation_action_handler(move |url, action| {
             if url == PENCIL_TEST_URL && action.target_is_main_frame == Some(true) {
@@ -243,6 +246,11 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
             load_failed(&failed_app, &failed_id, failure);
         })
         .with_on_page_load_handler(move |event, url| {
+            // wry reports `Started` at WebKit's commit of a new main-frame
+            // document: what the old page asked of the pencil ends.
+            if matches!(event, PageLoadEvent::Started) {
+                pencil_page::document_changed(&load_id);
+            }
             if matches!(event, PageLoadEvent::Finished) {
                 let observer = PAGES
                     .try_with(|pages| {
@@ -285,6 +293,7 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
     }
     ui::enable_swipes(&web);
     pencil::attach(mtm, app, &web);
+    pencil_page::attach(mtm, id, &view);
     let observer = PageObserver::new(mtm, app.clone(), id.to_owned(), private, restored, web);
     load(&view, url);
     pages.views.insert(
@@ -331,6 +340,7 @@ fn place(app: &AppHandle, pages: &mut Pages) {
 pub(crate) fn close(app: &AppHandle, id: String) {
     on_main(app, move |app| {
         PAGES.with_borrow_mut(|pages| {
+            pencil_page::detach(&id);
             pages.views.remove(&id);
             place(app, pages);
         });

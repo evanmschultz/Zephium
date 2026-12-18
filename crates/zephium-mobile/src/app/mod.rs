@@ -9,6 +9,7 @@ mod ops;
 mod pages;
 mod pair_link;
 mod pencil;
+mod pencil_page;
 mod scene;
 mod sync;
 mod ui;

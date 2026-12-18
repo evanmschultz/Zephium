@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use super::pages::{self, on_main, PageAction};
-use super::{ops, pencil, scene, ui, Shared, MAIN_WINDOW};
+use super::{ops, pencil, pencil_page, scene, ui, Shared, MAIN_WINDOW};
 use crate::pencil_event::{Kind, Phase};
 
 const IN_FILE: &str = "debug-in.json";
@@ -193,25 +193,74 @@ fn run_step(app: &AppHandle, dir: &Path, step: &Value) -> Value {
         "blocking" => json!(super::blocking::status()),
         "pencil_test" => reply(ops::open_pencil_test(app)),
         "pencil" => {
-            let kind = match text(step, "kind") {
-                Some("squeeze") => Kind::Squeeze,
-                _ => Kind::Tap,
-            };
             let phase = match text(step, "phase") {
                 Some("began") => Phase::Began,
                 Some("changed") => Phase::Changed,
                 Some("cancelled") => Phase::Cancelled,
                 _ => Phase::Ended,
             };
-            let hover = step
-                .get("hover")
-                .and_then(Value::as_array)
-                .and_then(|point| Some((point.first()?.as_f64()?, point.get(1)?.as_f64()?)));
-            on_main(app, move |app| pencil::fake(app, kind, phase, hover));
+            let number =
+                |key: &str, default: f64| step.get(key).and_then(Value::as_f64).unwrap_or(default);
+            let (roll, z) = (number("roll", 0.0), number("z", 0.3));
+            let pose =
+                |key: &str| point(step.get(key)?).map(|(x, y)| pencil::FakePose { x, y, roll, z });
+            match text(step, "kind") {
+                Some("hover") => {
+                    let Some(pose) = pose("point") else {
+                        return json!({"error": "no point"});
+                    };
+                    let altitude = number("altitude", 0.8);
+                    on_main(app, move |app| {
+                        pencil_page::fake_hover(app, phase, pose, altitude)
+                    });
+                }
+                Some("sample") => {
+                    let points: Vec<(f64, f64)> = step
+                        .get("points")
+                        .and_then(Value::as_array)
+                        .map(|list| list.iter().filter_map(point).collect())
+                        .unwrap_or_default();
+                    let age = number("age", 0.0);
+                    on_main(app, move |app| {
+                        pencil_page::fake_samples(app, phase, &points, roll, age)
+                    });
+                }
+                kind => {
+                    let kind = if kind == Some("squeeze") {
+                        Kind::Squeeze
+                    } else {
+                        Kind::Tap
+                    };
+                    let hover = pose("hover");
+                    on_main(app, move |app| pencil::fake(app, kind, phase, hover));
+                }
+            }
             json!("sent")
+        }
+        "pencil_page" => {
+            let out = dir.to_owned();
+            let label = step.clone();
+            on_main(app, move |app| {
+                write_out(
+                    &out,
+                    &json!({"step": label, "async": pencil_page::describe(app)}),
+                );
+            });
+            json!("queued")
+        }
+        "zoom" => {
+            let scale = step.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+            on_main(app, move |app| pencil_page::zoom(app, scale));
+            json!("set")
         }
         other => json!({"error": format!("unknown op {other}")}),
     }
+}
+
+/// `[x, y]` as two numbers.
+fn point(value: &Value) -> Option<(f64, f64)> {
+    let pair = value.as_array()?;
+    Some((pair.first()?.as_f64()?, pair.get(1)?.as_f64()?))
 }
 
 fn list(dir: &Path) -> Vec<String> {

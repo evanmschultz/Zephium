@@ -45,6 +45,7 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
   "NSObject",
   "NSString",
   "NSURL",
+  "NSValue",
 ] }
 objc2-ui-kit = { version = "=0.3.2", default-features = false, features = [
   "std",
@@ -53,10 +54,13 @@ objc2-ui-kit = { version = "=0.3.2", default-features = false, features = [
   "UIApplication",
   "UIControl",
   "UIEvent",
+  "UIGestureRecognizer",
+  "UIHoverGestureRecognizer",
   "UIInteraction",
   "UIPencilInteraction",
   "UIRefreshControl",
   "UIResponder",
+  "UIScribbleInteraction",
   "UIScrollView",
   "UIView",
 ] }
@@ -65,5 +69,7 @@ objc2-web-kit = { version = "=0.3.2", default-features = false, features = [
   "block2",
   "WKContentRuleList",
   "WKContentRuleListStore",
+  "WKScriptMessage",
+  "WKScriptMessageHandler",
   "WKUserContentController",
 ] }

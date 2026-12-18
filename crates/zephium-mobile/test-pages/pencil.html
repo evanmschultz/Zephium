@@ -11,176 +11,338 @@
     --bg: #f5f5f7;
     --panel: #ffffff;
     --text: #1d1d1f;
-    --muted: #5f5f66;
-    --line: #d2d2d7;
+    --muted: #55555c;
+    --line: #c7c7cc;
     --ok: #1a7f37;
-    --bad: #b3261e;
+    --wait: #8a5a00;
     --ink: #1d1d1f;
     --paper: #ffffff;
     --accent: #0a62d0;
+    --on: #0a62d0;
+    --on-text: #ffffff;
+    --host: #c2410c;
+    --pointer: #0a62d0;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #000000;
       --panel: #1c1c1e;
       --text: #f5f5f7;
-      --muted: #a1a1a8;
-      --line: #3a3a3c;
+      --muted: #b0b0b8;
+      --line: #48484a;
       --ok: #4ac26b;
-      --bad: #ff7b72;
+      --wait: #f0b429;
       --ink: #f5f5f7;
       --paper: #111113;
       --accent: #5aa2ff;
+      --on: #5aa2ff;
+      --on-text: #000000;
+      --host: #fb923c;
+      --pointer: #5aa2ff;
     }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .light { transition: background-color 0.2s; }
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 16px;
+    padding: 16px max(16px, env(safe-area-inset-right)) 32px max(16px, env(safe-area-inset-left));
     background: var(--bg);
     color: var(--text);
     font: 17px/1.4 -apple-system, system-ui, sans-serif;
   }
-  h1 { margin: 0 0 12px; font-size: 1.6rem; }
-  .status {
+  h1 { margin: 0 0 4px; font-size: 1.6rem; }
+  h2 { margin: 16px 0 6px; font-size: 1.1rem; }
+  p.hint { margin: 0 0 12px; color: var(--muted); }
+  .lights {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-    gap: 8px;
-    margin-bottom: 12px;
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    gap: 6px;
+    margin: 0;
+    font-size: 0.9rem;
+    padding: 0;
+    list-style: none;
   }
-  .card {
-    padding: 10px 12px;
+  .light {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    min-height: 44px;
+    padding: 6px 10px;
     border: 1px solid var(--line);
-    border-radius: 12px;
+    border-radius: 10px;
     background: var(--panel);
   }
-  .card .label { color: var(--muted); font-size: 0.85rem; }
-  .card .value { font-size: 1.5rem; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .ok { color: var(--ok); }
-  .bad { color: var(--bad); }
-  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .dot {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 3px solid var(--wait);
+  }
+  .light.ok .dot { border-color: var(--ok); background: var(--ok); }
+  .light .name { flex: 1; }
+  .light .state { color: var(--wait); font-size: 0.8rem; font-weight: 600; text-align: end; }
+  .light.ok .state { color: var(--ok); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0 8px; }
   button {
     min-height: 44px;
-    padding: 0 18px;
-    border: 1px solid var(--line);
+    min-width: 44px;
+    padding: 0 16px;
+    border: 2px solid var(--line);
     border-radius: 10px;
     background: var(--panel);
     color: var(--text);
     font: inherit;
     font-weight: 600;
   }
-  button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-  #tool { color: var(--accent); }
-  canvas {
+  button[aria-pressed="true"] { background: var(--on); border-color: var(--on); color: var(--on-text); }
+  button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  canvas#pad {
     display: block;
     width: 100%;
-    height: 45vh;
-    min-height: 260px;
+    height: 40vh;
+    min-height: 240px;
     border: 1px solid var(--line);
     border-radius: 12px;
     background: var(--paper);
     touch-action: none;
   }
-  .live {
-    margin: 8px 0 12px;
-    color: var(--muted);
-    font: 0.95rem/1.4 ui-monospace, Menlo, monospace;
-    overflow-wrap: anywhere;
+  canvas#marks {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    pointer-events: none;
+    z-index: 10;
   }
+  .readouts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 6px;
+    margin: 8px 0 0;
+  }
+  .readouts div {
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+  }
+  .readouts dt { color: var(--muted); font-size: 0.8rem; }
+  .readouts dd { margin: 0; font: 600 0.95rem/1.35 ui-monospace, Menlo, monospace; overflow-wrap: anywhere; }
+  label.field { display: block; margin-top: 8px; font-weight: 600; }
+  input[type="text"] {
+    display: block;
+    width: 100%;
+    min-height: 56px;
+    margin-top: 4px;
+    padding: 8px 12px;
+    border: 2px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 1.3rem;
+  }
+  .key { color: var(--muted); font-size: 0.9rem; }
+  .key b.host { color: var(--host); }
+  .key b.pointer { color: var(--pointer); }
   #log {
     margin: 0;
     padding: 10px 12px;
-    min-height: 120px;
+    min-height: 100px;
     max-height: 30vh;
     overflow: auto;
     border: 1px solid var(--line);
     border-radius: 12px;
     background: var(--panel);
-    font: 0.85rem/1.45 ui-monospace, Menlo, monospace;
+    font: 0.8rem/1.45 ui-monospace, Menlo, monospace;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
   }
 </style>
 </head>
 <body>
 <h1>Pencil test</h1>
-<div class="status">
-  <div class="card"><div class="label">window.appletHost</div><div class="value" id="flag">checking</div></div>
-  <div class="card"><div class="label">name, version, pencil</div><div class="value" id="host">checking</div></div>
-  <div class="card"><div class="label">Double-taps</div><div class="value" id="taps">0</div></div>
-  <div class="card"><div class="label">Squeezes</div><div class="value" id="squeezes">0</div></div>
-  <div class="card"><div class="label">Tool (a tap switches)</div><div class="value" id="tool">Pen</div></div>
-</div>
-<div class="toolbar">
+<p class="hint">One pass: hover over the pad, draw a few strokes with tilt and twist, double-tap, squeeze, try Snap, write in the text field with Ink surface off and on. Each check turns green when its signal arrives with a plausible value.</p>
+
+<div class="toolbar" role="group" aria-label="Pencil controls">
+  <button type="button" id="hover-stream" aria-pressed="false">Hover stream</button>
+  <button type="button" id="sample-stream" aria-pressed="false">Sample stream</button>
+  <button type="button" id="ink" aria-pressed="false">Ink surface</button>
+  <button type="button" id="snap">Snap at last point</button>
+  <button type="button" id="switch">Tool: <span id="tool">Pen</span></button>
   <button type="button" id="clear">Clear</button>
-  <button type="button" id="switch">Switch tool</button>
 </div>
-<canvas id="pad" aria-label="Drawing area"></canvas>
-<div class="live" id="live" role="status">Draw with Apple Pencil or a finger.</div>
-<h2 style="font-size:1.1rem;margin:0 0 6px">applet-pencil events</h2>
-<pre id="log" aria-live="polite">No events yet. Double-tap or squeeze Apple Pencil.</pre>
+<canvas id="pad" role="img" aria-label="Drawing pad. Line width follows pressure."></canvas>
+<p class="key"><b class="pointer">Blue cross</b>: pointer events. <b class="host">Orange ring</b>: host hover and samples. They should sit on each other.</p>
+
+<h2 id="checks-title">Checks</h2>
+<ul class="lights" id="lights" aria-labelledby="checks-title"></ul>
+<div id="announce" class="sr-only" role="status" aria-live="polite"></div>
+
+<label class="field" for="scribble">Scribble field: write here with Apple Pencil. With Ink surface on, Scribble should not start.</label>
+<input type="text" id="scribble" autocomplete="off" placeholder="Write with Apple Pencil">
+
+<h2 id="live-title">Live values</h2>
+<dl class="readouts" aria-labelledby="live-title">
+  <div><dt>pointerType</dt><dd id="r-type">—</dd></div>
+  <div><dt>pressure</dt><dd id="r-pressure">—</dd></div>
+  <div><dt>tiltX / tiltY</dt><dd id="r-tilt">—</dd></div>
+  <div><dt>altitudeAngle / azimuthAngle</dt><dd id="r-angles">—</dd></div>
+  <div><dt>twist (WebKit)</dt><dd id="r-twist">—</dd></div>
+  <div><dt>coalesced / predicted per move</dt><dd id="r-counts">—</dd></div>
+  <div><dt>pointer hover (clientX, clientY)</dt><dd id="r-phover">—</dd></div>
+  <div><dt>host hover (x, y)</dt><dd id="r-hhover">—</dd></div>
+  <div><dt>host hover z / roll</dt><dd id="r-hz">—</dd></div>
+  <div><dt>host sample (x, y) / roll</dt><dd id="r-sample">—</dd></div>
+  <div><dt>last tap / squeeze</dt><dd id="r-gesture">—</dd></div>
+  <div><dt>appletHost.pencil</dt><dd id="r-pencil">—</dd></div>
+  <div><dt>sample − pointer position, median</dt><dd id="r-position">draw a stroke with samples on</dd></div>
+  <div><dt>host time − (timeOrigin + timeStamp), median</dt><dd id="r-clock">draw a stroke with samples on</dd></div>
+</dl>
+
+<h2 id="log-title">applet-pencil events</h2>
+<pre id="log" aria-labelledby="log-title">No events yet.</pre>
+
+<canvas id="marks" aria-hidden="true"></canvas>
 <script>
 (() => {
   "use strict";
   const byId = (id) => document.getElementById(id);
-  const flag = byId("flag");
-  const support = window.appletHost;
-  const present = !!support && typeof support === "object" && support.pencil === true;
-  flag.textContent = present ? "present" : "missing";
-  byId("host").textContent = present
-    ? "name " + support.name + ", version " + support.version + ", pencil " + support.pencil
-    : "missing";
-  flag.className = "value " + (present ? "ok" : "bad");
+  const finite = (n) => typeof n === "number" && Number.isFinite(n);
+  const fmt = (n, digits = 3) => (finite(n) ? n.toFixed(digits) : "—");
+  const median = (list) => {
+    if (!list.length) return NaN;
+    const sorted = [...list].sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  };
 
+  // ---- Checks ----
+  const LIGHTS = [
+    ["host", "appletHost with pencil and functions"],
+    ["pen", "pointerType pen"],
+    ["pressure", "Pressure varies"],
+    ["tilt", "tiltX / tiltY"],
+    ["angles", "altitudeAngle / azimuthAngle"],
+    ["twist", "twist from WebKit (Pro)"],
+    ["coalesced", "Coalesced events"],
+    ["predicted", "Predicted events"],
+    ["phover", "Hover pointer events"],
+    ["hhover", "Host hover with z"],
+    ["hroll", "Host roll (Pro)"],
+    ["samples", "Host samples"],
+    ["position", "Sample position within 2 px"],
+    ["clock", "Sample clock within 30 ms"],
+    ["tap", "Double-tap"],
+    ["squeeze", "Squeeze (Pro)"],
+    ["pose", "Tap or squeeze hover pose"],
+    ["ink", "Ink surface style on and off"],
+    ["snap", "Snap sent (felt on Pro)"],
+  ];
+  const lights = new Map();
+  const list = byId("lights");
+  for (const [key, name] of LIGHTS) {
+    const item = document.createElement("li");
+    item.className = "light";
+    item.id = "light-" + key;
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    dot.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.className = "name";
+    label.textContent = name;
+    const state = document.createElement("span");
+    state.className = "state";
+    state.textContent = "not yet";
+    item.append(dot, label, state);
+    list.append(item);
+    lights.set(key, { item, state, name, ok: false });
+  }
+  const announce = byId("announce");
+  function pass(key, note) {
+    const light = lights.get(key);
+    if (!light) return;
+    light.state.textContent = note ? "seen: " + note : "seen";
+    if (light.ok) return;
+    light.ok = true;
+    light.item.classList.add("ok");
+    announce.textContent = light.name + " seen";
+  }
+
+  // ---- The host object ----
+  const host = window.appletHost;
+  const hasHost = !!host && typeof host === "object";
+  const pencil = hasHost ? host.pencil : undefined;
+  const callable = hasHost && ["pencilStream", "pencilFeedback", "inkSurface"]
+    .every((name) => typeof host[name] === "function");
+  function showPencil() {
+    byId("r-pencil").textContent = pencil && typeof pencil === "object"
+      ? JSON.stringify(pencil) + (Object.isFrozen(pencil) ? " frozen" : " NOT frozen")
+      : String(pencil);
+  }
+  showPencil();
+  if (hasHost && Object.isFrozen(host) && pencil && Object.isFrozen(pencil) && callable) {
+    pass("host", host.name + " v" + host.version);
+  }
+
+  // ---- Drawing ----
   const pad = byId("pad");
   const context = pad.getContext("2d");
-  const live = byId("live");
-  const log = byId("log");
-  const tool = byId("tool");
+  const marks = byId("marks");
+  const markContext = marks.getContext("2d");
   let erasing = false;
-  let taps = 0;
-  let squeezes = 0;
-  let events = 0;
-  const strokes = new Map();
 
-  function setTool(next) {
-    erasing = next;
-    tool.textContent = erasing ? "Eraser" : "Pen";
-  }
-
-  function resize() {
+  function fit(canvas, cssWidth, cssHeight, keep) {
     const ratio = window.devicePixelRatio || 1;
-    const width = Math.round(pad.clientWidth * ratio);
-    const height = Math.round(pad.clientHeight * ratio);
-    if (pad.width === width && pad.height === height) return;
-    const kept = document.createElement("canvas");
-    kept.width = pad.width;
-    kept.height = pad.height;
-    if (kept.width && kept.height) kept.getContext("2d").drawImage(pad, 0, 0);
-    pad.width = width;
-    pad.height = height;
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    if (kept.width && kept.height) context.drawImage(kept, 0, 0);
-    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    const width = Math.round(cssWidth * ratio);
+    const height = Math.round(cssHeight * ratio);
+    if (canvas.width === width && canvas.height === height) return;
+    const ctx = canvas.getContext("2d");
+    let kept = null;
+    if (keep && canvas.width && canvas.height) {
+      kept = document.createElement("canvas");
+      kept.width = canvas.width;
+      kept.height = canvas.height;
+      kept.getContext("2d").drawImage(canvas, 0, 0);
+    }
+    canvas.width = width;
+    canvas.height = height;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (kept) ctx.drawImage(kept, 0, 0);
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   }
-
-  function point(event) {
+  function resize() {
+    fit(pad, pad.clientWidth, pad.clientHeight, true);
+    // The overlay is fixed to the layout viewport; its CSS size, not the
+    // visual viewport's, is what its pixels must cover.
+    fit(marks, marks.clientWidth, marks.clientHeight, false);
+  }
+  function local(x, y) {
     const box = pad.getBoundingClientRect();
-    return { x: event.clientX - box.left, y: event.clientY - box.top };
+    return { x: x - box.left, y: y - box.top };
   }
-
-  function width(event) {
-    const pressure = event.pointerType === "mouse" ? 0.5 : event.pressure || 0.5;
-    return erasing ? 28 : 1 + pressure * 7;
+  function color(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   }
-
   function segment(from, event) {
-    const to = point(event);
+    const to = local(event.clientX, event.clientY);
+    const pressure = event.pointerType === "mouse" ? 0.5 : event.pressure || 0.5;
     context.globalCompositeOperation = erasing ? "destination-out" : "source-over";
-    context.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--ink");
+    context.strokeStyle = color("--ink");
     context.lineCap = "round";
     context.lineJoin = "round";
-    context.lineWidth = width(event);
+    context.lineWidth = erasing ? 28 : 1 + pressure * 9;
     context.beginPath();
     context.moveTo(from.x, from.y);
     context.lineTo(to.x, to.y);
@@ -188,66 +350,288 @@
     return to;
   }
 
-  function show(event) {
-    const coalesced = typeof event.getCoalescedEvents === "function";
-    const predicted = typeof event.getPredictedEvents === "function";
-    live.textContent =
-      "pointerType " + event.pointerType +
-      " · pressure " + event.pressure.toFixed(3) +
-      " · tiltX " + event.tiltX +
-      " · tiltY " + event.tiltY +
-      " · twist " + event.twist +
-      " · coalesced " + (coalesced ? "yes (" + event.getCoalescedEvents().length + ")" : "no") +
-      " · predicted " + (predicted ? "yes (" + event.getPredictedEvents().length + ")" : "no");
+  // Markers in viewport px on a fixed overlay: what a pointer event and the
+  // host report for the same spot.
+  const markers = { pointer: null, host: null };
+  let markFrame = 0;
+  function drawMarks() {
+    markFrame = 0;
+    markContext.clearRect(0, 0, marks.width, marks.height);
+    markContext.lineWidth = 2;
+    if (markers.pointer) {
+      const { x, y } = markers.pointer;
+      markContext.strokeStyle = color("--pointer");
+      markContext.beginPath();
+      markContext.moveTo(x - 10, y);
+      markContext.lineTo(x + 10, y);
+      markContext.moveTo(x, y - 10);
+      markContext.lineTo(x, y + 10);
+      markContext.stroke();
+    }
+    if (markers.host) {
+      const { x, y } = markers.host;
+      markContext.strokeStyle = color("--host");
+      markContext.beginPath();
+      markContext.arc(x, y, 7, 0, Math.PI * 2);
+      markContext.stroke();
+    }
+  }
+  function mark(which, x, y) {
+    markers[which] = { x, y };
+    if (!markFrame) markFrame = requestAnimationFrame(drawMarks);
+  }
+
+  // ---- Live values, written once per frame ----
+  const pending = new Map();
+  let liveFrame = 0;
+  function live(id, text) {
+    pending.set(id, text);
+    if (!liveFrame) {
+      liveFrame = requestAnimationFrame(() => {
+        liveFrame = 0;
+        for (const [key, value] of pending) byId(key).textContent = value;
+        pending.clear();
+      });
+    }
+  }
+
+  // ---- Pointer events ----
+  const strokes = new Map();
+  let stroke = null;
+  let last = null;
+  function showPointer(event, coalesced, predicted) {
+    live("r-type", event.pointerType + (event.buttons ? " (down)" : " (hover)"));
+    live("r-pressure", fmt(event.pressure));
+    live("r-tilt", event.tiltX + " / " + event.tiltY);
+    live("r-angles", fmt(event.altitudeAngle) + " / " + fmt(event.azimuthAngle));
+    live("r-twist", String(event.twist));
+    live("r-counts", coalesced + " / " + predicted);
+  }
+  function judge(event) {
+    if (event.pointerType !== "pen") return;
+    pass("pen");
+    if (event.tiltX || event.tiltY) pass("tilt", event.tiltX + ", " + event.tiltY);
+    if (finite(event.altitudeAngle) && finite(event.azimuthAngle) &&
+        Math.abs(event.altitudeAngle - Math.PI / 2) > 0.01) {
+      pass("angles", fmt(event.altitudeAngle, 2) + ", " + fmt(event.azimuthAngle, 2));
+    }
+    if (event.twist) pass("twist", event.twist + "°");
+  }
+  function counts(event) {
+    const coalesced = typeof event.getCoalescedEvents === "function" ? event.getCoalescedEvents() : [];
+    const predicted = typeof event.getPredictedEvents === "function" ? event.getPredictedEvents() : [];
+    if (event.pointerType === "pen" && coalesced.length > 1) pass("coalesced", String(coalesced.length));
+    if (event.pointerType === "pen" && predicted.length > 0) pass("predicted", String(predicted.length));
+    return { coalesced, predicted };
+  }
+  function record(event) {
+    if (!stroke || event.pointerType !== "pen") return;
+    stroke.points.push({ x: event.clientX, y: event.clientY, t: performance.timeOrigin + event.timeStamp });
+    if (finite(event.pressure) && event.pressure > 0) {
+      stroke.low = Math.min(stroke.low, event.pressure);
+      stroke.high = Math.max(stroke.high, event.pressure);
+      if (stroke.high - stroke.low > 0.05) pass("pressure", fmt(stroke.low, 2) + "–" + fmt(stroke.high, 2));
+    }
   }
 
   pad.addEventListener("pointerdown", (event) => {
     event.preventDefault();
-    pad.setPointerCapture(event.pointerId);
-    strokes.set(event.pointerId, point(event));
-    show(event);
+    try {
+      pad.setPointerCapture(event.pointerId);
+    } catch (_) {
+      // A pointer that is no longer active cannot be captured.
+    }
+    const at = local(event.clientX, event.clientY);
+    strokes.set(event.pointerId, at);
+    if (event.pointerType === "pen") {
+      stroke = { points: [], samples: [], low: Infinity, high: -Infinity };
+      record(event);
+    }
+    judge(event);
+    showPointer(event, 1, 0);
+    last = { x: event.clientX, y: event.clientY };
+    mark("pointer", event.clientX, event.clientY);
   });
-  pad.addEventListener("pointermove", (event) => {
-    show(event);
-    let last = strokes.get(event.pointerId);
-    if (!last) return;
-    const steps = typeof event.getCoalescedEvents === "function" ? event.getCoalescedEvents() : [];
-    for (const step of steps.length ? steps : [event]) last = segment(last, step);
-    strokes.set(event.pointerId, last);
+  window.addEventListener("pointermove", (event) => {
+    const { coalesced, predicted } = counts(event);
+    showPointer(event, coalesced.length, predicted.length);
+    judge(event);
+    mark("pointer", event.clientX, event.clientY);
+    if (event.pointerType === "pen" && event.buttons === 0) {
+      pass("phover");
+      live("r-phover", fmt(event.clientX, 1) + ", " + fmt(event.clientY, 1));
+      return;
+    }
+    let from = strokes.get(event.pointerId);
+    if (!from) return;
+    for (const step of coalesced.length ? coalesced : [event]) {
+      record(step);
+      from = segment(from, step);
+    }
+    strokes.set(event.pointerId, from);
+    last = { x: event.clientX, y: event.clientY };
   });
-  const end = (event) => {
+  function end(event) {
+    if (!strokes.has(event.pointerId)) return;
     strokes.delete(event.pointerId);
-  };
+    if (event.pointerType === "pen" && stroke) {
+      record(event);
+      const done = stroke;
+      // Samples may arrive just after the pointer events.
+      setTimeout(() => analyse(done), 300);
+    }
+  }
   pad.addEventListener("pointerup", end);
   pad.addEventListener("pointercancel", end);
 
+  // Each host sample against the nearest pointer event of the same stroke.
+  function analyse(done) {
+    if (done.samples.length < 3 || done.points.length < 3) return;
+    const distances = [];
+    const offsets = [];
+    for (const sample of done.samples) {
+      let best = null;
+      let bestDistance = Infinity;
+      for (const point of done.points) {
+        const distance = Math.hypot(point.x - sample.x, point.y - sample.y);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = point;
+        }
+      }
+      if (!best) continue;
+      distances.push(bestDistance);
+      offsets.push(sample.time - best.t);
+    }
+    const distance = median(distances);
+    const offset = median(offsets);
+    byId("r-position").textContent = fmt(distance, 2) + " px over " + distances.length + " samples";
+    byId("r-clock").textContent = (offset >= 0 ? "+" : "") + fmt(offset, 2) + " ms over " + offsets.length + " samples";
+    if (distance <= 2) pass("position", fmt(distance, 2) + " px");
+    if (Math.abs(offset) <= 30) pass("clock", (offset >= 0 ? "+" : "") + fmt(offset, 1) + " ms");
+  }
+
+  // ---- Host events ----
+  const log = byId("log");
+  const lines = [];
+  function note(text) {
+    lines.unshift(text);
+    if (lines.length > 60) lines.length = 60;
+    log.textContent = lines.join("\n");
+  }
+  const toolName = byId("tool");
+  function setTool(next) {
+    erasing = next;
+    toolName.textContent = erasing ? "Eraser" : "Pen";
+  }
+  let hostStroke = [];
+  window.addEventListener("applet-pencil", (event) => {
+    const detail = event.detail || {};
+    const hover = detail.hover;
+    const poseOk = hover && finite(hover.x) && finite(hover.y) && finite(hover.z) &&
+      hover.z >= 0 && hover.z <= 1 && finite(hover.roll);
+    switch (detail.kind) {
+      case "tap":
+      case "squeeze": {
+        if (detail.kind === "tap") {
+          pass("tap", detail.preferred);
+          setTool(!erasing);
+        } else if (detail.phase === "ended") {
+          pass("squeeze", detail.preferred);
+        }
+        if (poseOk) pass("pose", "z " + fmt(hover.z, 2) + ", roll " + fmt(hover.roll, 2));
+        byId("r-gesture").textContent = detail.kind + " " + detail.phase + ", preferred " + detail.preferred +
+          (hover ? ", hover (" + hover.x + ", " + hover.y + ") z " + fmt(hover.z, 2) + " roll " + fmt(hover.roll, 2) : ", no hover");
+        note(new Date(detail.time).toLocaleTimeString() + " " + JSON.stringify(detail));
+        break;
+      }
+      case "hover": {
+        if (!hover) break;
+        if (finite(hover.z) && hover.z >= 0 && hover.z <= 1 && finite(hover.x)) {
+          pass("hhover", "z " + fmt(hover.z, 2));
+        }
+        if (finite(hover.roll) && hover.roll !== 0) pass("hroll", fmt(hover.roll, 2) + " rad");
+        live("r-hhover", fmt(hover.x, 1) + ", " + fmt(hover.y, 1) + " (" + detail.phase + ")");
+        live("r-hz", fmt(hover.z) + " / " + fmt(hover.roll));
+        mark("host", hover.x, hover.y);
+        if (detail.phase !== "changed") note("hover " + detail.phase + " " + JSON.stringify(detail));
+        break;
+      }
+      case "sample": {
+        if (!finite(detail.x) || !finite(detail.y)) break;
+        pass("samples");
+        if (finite(detail.roll) && detail.roll !== 0) pass("hroll", fmt(detail.roll, 2) + " rad");
+        if (detail.phase === "began") hostStroke = [];
+        hostStroke.push(detail);
+        if (stroke) stroke.samples.push(detail);
+        live("r-sample", fmt(detail.x, 1) + ", " + fmt(detail.y, 1) + " / " + fmt(detail.roll));
+        mark("host", detail.x, detail.y);
+        last = { x: detail.x, y: detail.y };
+        if (detail.phase !== "changed") note("sample " + detail.phase + " " + JSON.stringify(detail));
+        break;
+      }
+      default:
+        note("unknown " + JSON.stringify(detail));
+    }
+    showPencil();
+  });
+
+  // ---- Controls ----
+  const streams = { hover: false, samples: false };
+  const hoverButton = byId("hover-stream");
+  const sampleButton = byId("sample-stream");
+  const inkButton = byId("ink");
+  function setStreams(next) {
+    Object.assign(streams, next);
+    if (callable) host.pencilStream({ hover: streams.hover, samples: streams.samples });
+    hoverButton.setAttribute("aria-pressed", String(streams.hover));
+    sampleButton.setAttribute("aria-pressed", String(streams.samples));
+  }
+  hoverButton.addEventListener("click", () => setStreams({ hover: !streams.hover }));
+  sampleButton.addEventListener("click", () => setStreams({ samples: !streams.samples }));
+
+  let inkOn = false;
+  let inkSeenOn = false;
+  function inkStyleOn() {
+    const style = getComputedStyle(document.body);
+    return (style.webkitUserSelect || style.userSelect) === "none";
+  }
+  inkButton.addEventListener("click", () => {
+    inkOn = !inkOn;
+    if (callable) host.inkSurface(inkOn);
+    inkButton.setAttribute("aria-pressed", String(inkOn));
+    // The host adds or removes its style sheet asynchronously.
+    setTimeout(() => {
+      const applied = inkStyleOn();
+      if (inkOn && applied) inkSeenOn = true;
+      if (!inkOn && inkSeenOn && !applied) pass("ink", "on, then off");
+      note("ink surface " + (inkOn ? "on" : "off") + ": page style user-select " + (applied ? "none" : "normal"));
+    }, 400);
+  });
+
+  byId("snap").addEventListener("click", () => {
+    const at = last || { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    if (callable) host.pencilFeedback("snap", { x: at.x, y: at.y });
+    mark("host", at.x, at.y);
+    pass("snap", fmt(at.x, 0) + ", " + fmt(at.y, 0));
+    note("snap sent at " + fmt(at.x, 1) + ", " + fmt(at.y, 1));
+  });
+  byId("switch").addEventListener("click", () => setTool(!erasing));
   byId("clear").addEventListener("click", () => {
     context.save();
     context.setTransform(1, 0, 0, 1, 0, 0);
     context.clearRect(0, 0, pad.width, pad.height);
     context.restore();
-  });
-  byId("switch").addEventListener("click", () => setTool(!erasing));
-
-  window.addEventListener("applet-pencil", (event) => {
-    const detail = event.detail || {};
-    events += 1;
-    if (detail.kind === "tap") {
-      taps += 1;
-      setTool(!erasing);
-    } else if (detail.kind === "squeeze" && detail.phase === "ended") {
-      squeezes += 1;
-    }
-    byId("taps").textContent = String(taps);
-    byId("squeezes").textContent = String(squeezes);
-    const hover = detail.hover ? "(" + detail.hover.x + ", " + detail.hover.y + ")" : "none";
-    const line = "#" + events + " " + new Date(detail.time).toLocaleTimeString() + " preferred " +
-      detail.preferred + " hover " + hover + " " + JSON.stringify(detail);
-    log.textContent = events === 1 ? line : line + "\n" + log.textContent;
+    markers.pointer = null;
+    markers.host = null;
+    drawMarks();
   });
 
   window.addEventListener("resize", resize);
+  if (window.visualViewport) window.visualViewport.addEventListener("resize", resize);
   resize();
+  // Both streams start on so one pass sees everything; the buttons turn them off.
+  setStreams({ hover: true, samples: true });
 })();
 </script>
 </body>

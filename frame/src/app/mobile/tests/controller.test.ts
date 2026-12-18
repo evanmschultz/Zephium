@@ -176,6 +176,16 @@ describe("MobileController", () => {
     expect(app.mac.status).toBe("idle");
   });
 
+  it("shows a notice native sends, and hears none once disposed", async () => {
+    const { app, transport } = await started();
+    transport.notify("Paired with mac.tail1234.ts.net. Syncing history now.");
+    expect(app.notice).toBe("Paired with mac.tail1234.ts.net. Syncing history now.");
+    app.dismissNotice();
+    app.dispose();
+    transport.notify("late");
+    expect(app.notice).toBeNull();
+  });
+
   it("says the Mac is unreachable when a sync fails", async () => {
     const { app } = await started();
     await app.syncNow();

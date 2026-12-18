@@ -9,16 +9,19 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use std::ptr::NonNull;
+
+use block2::Block;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{msg_send, MainThreadMarker};
-use objc2_foundation::NSError;
+use objc2_foundation::{NSError, NSString};
 use objc2_ui_kit::UIApplication;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use super::pages::{self, on_main, PageAction};
-use super::{ops, pencil, Shared, MAIN_WINDOW};
+use super::{ops, pencil, scene, ui, Shared, MAIN_WINDOW};
 use crate::pencil_event::{Kind, Phase};
 
 const IN_FILE: &str = "debug-in.json";
@@ -106,6 +109,24 @@ fn run_step(app: &AppHandle, dir: &Path, step: &Value) -> Value {
             None => ops::history_page(app, None, 50),
         }),
         "pair" => reply(ops::pair(app, text(step, "link").unwrap_or_default())),
+        // Has the app ask iOS to open `link`, as another app would.
+        "open_url" => {
+            let link = text(step, "link").unwrap_or_default().to_owned();
+            on_main(app, move |_| pages::open_external(&link));
+            json!("opened")
+        }
+        "alert_tap" => {
+            let title = text(step, "title").unwrap_or_default().to_owned();
+            let out = dir.to_owned();
+            let label = step.clone();
+            on_main(app, move |app| {
+                write_out(
+                    &out,
+                    &json!({"step": label, "async": tap_alert(app, &title)}),
+                );
+            });
+            json!("queued")
+        }
         "sync" => reply(ops::sync_now(app)),
         "mac" => reply(ops::mac_session(app)),
         "settings" => match step.get("settings").cloned().map(serde_json::from_value) {
@@ -207,6 +228,54 @@ fn list(dir: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Taps the button titled `title` of the app alert on top, as a person
+/// would, and returns the alert's title and message; null when no alert or
+/// no such button shows.
+fn tap_alert(app: &AppHandle, title: &str) -> Value {
+    let Some(top) = scene::front_window(app).and_then(|window| ui::window_presenter(&window))
+    else {
+        return Value::Null;
+    };
+    let Some(alerts) = AnyClass::get(c"UIAlertController") else {
+        return Value::Null;
+    };
+    // SAFETY: documented UIAlertController and UIAlertAction calls, and
+    // UIAlertAction's `handler` getter, which returns the block it was made
+    // with; on the main thread.
+    unsafe {
+        let is_alert: bool = msg_send![&*top, isKindOfClass: alerts];
+        if !is_alert {
+            return Value::Null;
+        }
+        let alert_title: Option<Retained<NSString>> = msg_send![&*top, title];
+        let message: Option<Retained<NSString>> = msg_send![&*top, message];
+        let shown = json!({
+            "title": alert_title.map(|text| text.to_string()),
+            "message": message.map(|text| text.to_string()),
+        });
+        let actions: Retained<AnyObject> = msg_send![&*top, actions];
+        let count: usize = msg_send![&*actions, count];
+        for index in 0..count {
+            let action: Retained<AnyObject> = msg_send![&*actions, objectAtIndex: index];
+            let label: Option<Retained<NSString>> = msg_send![&*action, title];
+            if label.is_none_or(|label| label.to_string() != title) {
+                continue;
+            }
+            let handler: *mut Block<dyn Fn(NonNull<AnyObject>)> = msg_send![&*action, handler];
+            let () = msg_send![
+                &*top,
+                dismissViewControllerAnimated: false,
+                completion: std::ptr::null::<Block<dyn Fn()>>()
+            ];
+            if let Some(handler) = handler.as_ref() {
+                handler.call((NonNull::from(&*action),));
+            }
+            return shown;
+        }
+        Value::Null
+    }
 }
 
 /// Dismisses whatever is presented over the window, as the system may.

@@ -1,7 +1,7 @@
 // Copyright 2021-2025 Tauri Programme within The Commons Conservancy
 // SPDX-License-Identifier: Apache-2.0
 
-use objc2::{define_class, rc::Retained, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, rc::Retained, MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{
   NSBundle, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSSet, NSString,
   NSUserActivity,
@@ -47,6 +47,29 @@ pub unsafe fn multiple_scenes_enabled() -> bool {
   (*num).as_bool()
 }
 
+// Sends the URLs of `url_contexts` to the app as `Event::Opened`. A URL is
+// never logged: a custom-scheme link can carry a secret.
+unsafe fn open_url_contexts(url_contexts: &NSSet<UIOpenURLContext>) {
+  let urls: Vec<url::Url> = url_contexts
+    .iter()
+    .filter_map(|ctx| {
+      ctx.URL().absoluteString().and_then(|url| {
+        url
+          .to_string()
+          .parse()
+          .map_err(|e| {
+            log::error!("failed to parse an opened URL: {e}");
+            e
+          })
+          .ok()
+      })
+    })
+    .collect();
+  if !urls.is_empty() {
+    app_state::handle_nonuser_event(EventWrapper::StaticEvent(Event::Opened { urls }));
+  }
+}
+
 define_class!(
   #[unsafe(super(NSObject))]
   #[name = "TaoSceneDelegate"]
@@ -66,6 +89,15 @@ define_class!(
     ) {
       unsafe {
         app_state::connect_scene(scene, connection_options);
+        // A launch by a URL delivers it here, not to scene:openURLContexts:.
+        // UIKit returns nil for a launch without one, though the header
+        // says nonnull, so the generated binding (which panics on nil) is
+        // not used.
+        let url_contexts: Option<Retained<NSSet<UIOpenURLContext>>> =
+          msg_send![connection_options, URLContexts];
+        if let Some(url_contexts) = url_contexts {
+          open_url_contexts(&url_contexts);
+        }
       }
     }
 
@@ -109,24 +141,7 @@ define_class!(
     #[unsafe(method(scene:openURLContexts:))]
     fn scene_openURLContexts(&self, _scene: &UIScene, url_contexts: &NSSet<UIOpenURLContext>) {
       unsafe {
-        let urls: Vec<url::Url> = url_contexts
-          .iter()
-          .filter_map(|ctx| {
-            ctx.URL().absoluteString().and_then(|url| {
-              let url = url.to_string();
-              url
-                .parse()
-                .map_err(|e| {
-                  log::error!("failed to parse URL {url} from scene:openURLContexts: {e}");
-                  e
-                })
-                .ok()
-            })
-          })
-          .collect();
-        if !urls.is_empty() {
-          app_state::handle_nonuser_event(EventWrapper::StaticEvent(Event::Opened { urls }));
-        }
+        open_url_contexts(url_contexts);
       }
     }
 

@@ -51,7 +51,7 @@ export class MobileController {
   readonly #transport: Transport;
   readonly #layout: LayoutReporter;
   #heard = false;
-  #unlisten: (() => void) | null = null;
+  #unlisten: Array<() => void> = [];
   #noticeTimer: ReturnType<typeof setTimeout> | undefined;
   #disposed = false;
 
@@ -65,13 +65,16 @@ export class MobileController {
 
   /** Listens before it reads, so a change made during startup is never lost. */
   async start(): Promise<void> {
-    const unlisten = await this.#transport.onState((state) => {
-      this.#heard = true;
-      this.state = state;
-      this.ready = true;
-    });
+    const unlisten = await Promise.all([
+      this.#transport.onState((state) => {
+        this.#heard = true;
+        this.state = state;
+        this.ready = true;
+      }),
+      this.#transport.onNotice((message) => this.#say(message)),
+    ]);
     if (this.#disposed) {
-      unlisten();
+      for (const stop of unlisten) stop();
       return;
     }
     this.#unlisten = unlisten;
@@ -87,8 +90,8 @@ export class MobileController {
 
   dispose(): void {
     this.#disposed = true;
-    this.#unlisten?.();
-    this.#unlisten = null;
+    for (const stop of this.#unlisten) stop();
+    this.#unlisten = [];
     clearTimeout(this.#noticeTimer);
   }
 

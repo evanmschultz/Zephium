@@ -111,41 +111,52 @@
           {/if}
         </div>
       {:else}
-        <form
-          class="row pair"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void pair();
-          }}
-        >
-          <strong id={`${uid}-pair`}>{copy.pairTitle}</strong>
-          <p id={`${uid}-pair-help`}>{copy.pairHelp}</p>
-          <div class="link">
-            <label class="sr-only" for={`${uid}-link`}>{copy.pairLabel}</label>
-            <input
-              id={`${uid}-link`}
-              bind:value={link}
-              type="text"
-              inputmode="url"
-              autocomplete="off"
-              autocapitalize="off"
-              spellcheck="false"
-              placeholder={copy.pairPlaceholder}
-              aria-describedby={`${uid}-pair-help`}
-              aria-invalid={link.trim() !== "" && !isPairingLink(link)}
-            />
-            <button type="button" class="paste" onclick={() => void paste()}>
-              <Icon icon={ClipboardIcon} size={16} />
-              <span>{copy.paste}</span>
-            </button>
-          </div>
-          {#if link.trim() && !isPairingLink(link)}
-            <p class="error" role="alert">{copy.pairInvalid}</p>
-          {/if}
-          <Button type="submit" variant="primary" pending={pairing} disabled={!isPairingLink(link)}
-            >{copy.pair}</Button
-          >
-        </form>
+        <div class="row pair">
+          <strong>{copy.pairTitle}</strong>
+          <p class="scan">{copy.pairScan}</p>
+          <p>{copy.pairRun}</p>
+          <code class="command">{copy.pairCommand(wide ? "ipad" : "iphone")}</code>
+          <details class="paste-instead">
+            <summary>{copy.pasteInstead}</summary>
+            <form
+              class="pair"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void pair();
+              }}
+            >
+              <p id={`${uid}-pair-help`}>{copy.pasteHelp}</p>
+              <div class="link">
+                <label class="sr-only" for={`${uid}-link`}>{copy.pairLabel}</label>
+                <input
+                  id={`${uid}-link`}
+                  bind:value={link}
+                  type="text"
+                  inputmode="url"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  spellcheck="false"
+                  placeholder={copy.pairPlaceholder}
+                  aria-describedby={`${uid}-pair-help`}
+                  aria-invalid={link.trim() !== "" && !isPairingLink(link)}
+                />
+                <button type="button" class="paste" onclick={() => void paste()}>
+                  <Icon icon={ClipboardIcon} size={16} />
+                  <span>{copy.paste}</span>
+                </button>
+              </div>
+              {#if link.trim() && !isPairingLink(link)}
+                <p class="error" role="alert">{copy.pairInvalid}</p>
+              {/if}
+              <Button
+                type="submit"
+                variant="primary"
+                pending={pairing}
+                disabled={!isPairingLink(link)}>{copy.pair}</Button
+              >
+            </form>
+          </details>
+        </div>
       {/if}
     </SettingsGroup>
 
@@ -224,6 +235,36 @@
     color: var(--color-muted);
     font-size: 0.875rem;
     line-height: 1.45;
+  }
+
+  .pair p.scan {
+    color: var(--color-text);
+    font-size: 0.9375rem;
+  }
+
+  .command {
+    padding: 10px 12px;
+    border-radius: var(--radius-control);
+    background: var(--color-field);
+    color: var(--color-text);
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 0.8125rem;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+
+  .paste-instead summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    color: var(--color-text);
+    font-size: 0.875rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .paste-instead[open] summary {
+    margin-bottom: 4px;
   }
 
   .link {

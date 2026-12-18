@@ -7,6 +7,7 @@ mod debug;
 mod observer;
 mod ops;
 mod pages;
+mod pair_link;
 mod pencil;
 mod scene;
 mod sync;
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::backend::{self, AppFiles, Backend, Prefs};
-use crate::contract::STATE_EVENT;
+use crate::contract::{NOTICE_EVENT, STATE_EVENT};
 use crate::model::{Model, SavedTabs, NEW_TAB_URL};
 use crate::schedule::Trigger;
 
@@ -92,6 +93,13 @@ pub(crate) fn emit_state(app: &AppHandle) {
     shared.save_tabs(tabs);
     if let Err(error) = app.emit(STATE_EVENT, state) {
         eprintln!("zephium-mobile: state event not sent: {error}");
+    }
+}
+
+/// Shows `message` in the chrome as a short notice.
+pub(crate) fn emit_notice(app: &AppHandle, message: &str) {
+    if let Err(error) = app.emit(NOTICE_EVENT, message) {
+        eprintln!("zephium-mobile: notice not sent: {error}");
     }
 }
 
@@ -193,6 +201,10 @@ fn on_event(app: &AppHandle, event: RunEvent) {
             scene::adopt(app, &*scene);
             return;
         }
+        RunEvent::Opened { urls } => {
+            pair_link::opened(app, &urls);
+            return;
+        }
         _ => return,
     };
     let shared = app.state::<Shared>();
@@ -200,6 +212,7 @@ fn on_event(app: &AppHandle, event: RunEvent) {
         WindowEvent::Focused(true) => {
             shared.sync.foreground(true);
             shared.sync.trigger(Trigger::Foreground);
+            pages::on_main(app, pair_link::ask_waiting);
         }
         WindowEvent::Focused(false) => {
             shared.sync.foreground(false);

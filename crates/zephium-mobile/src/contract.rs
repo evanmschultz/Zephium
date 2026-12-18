@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 /// Event that carries the whole [`State`] after every change.
 pub const STATE_EVENT: &str = "mobile://state";
 
+/// Event that carries a short message the chrome shows as a notice.
+pub const NOTICE_EVENT: &str = "mobile://notice";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {

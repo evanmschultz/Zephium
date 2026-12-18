@@ -77,7 +77,7 @@ fn web_scheme(scheme: &str) -> bool {
 }
 
 /// Hands an address of another scheme (mail, phone, maps, an app) to iOS.
-fn open_external(url: &str) {
+pub(crate) fn open_external(url: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -94,7 +94,8 @@ fn open_external(url: &str) {
 }
 
 /// What a page may navigate to: web addresses in place; a link that asks for
-/// a new window opens a tab; a tapped link of another scheme goes to iOS.
+/// a new window opens a tab; a tapped link of another scheme goes to iOS,
+/// except a pairing link: a page must not open the app's own pairing dialog.
 fn navigation_policy(
     app: &AppHandle,
     private: bool,
@@ -105,6 +106,9 @@ fn navigation_policy(
         .split_once(':')
         .map(|(scheme, _)| scheme.to_ascii_lowercase())
         .unwrap_or_default();
+    if crate::pairing::is_pairing_scheme(&scheme) {
+        return false;
+    }
     if web_scheme(&scheme) {
         let web = matches!(scheme.as_str(), "http" | "https");
         if action.target_is_main_frame.is_none() && web {

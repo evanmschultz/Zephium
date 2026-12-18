@@ -219,11 +219,20 @@ fn origin_title(frame: &AnyObject) -> Retained<NSString> {
 /// The view controller on top of the one that holds `view`, which may
 /// present.
 fn presenter(view: &AnyObject) -> Option<Retained<AnyObject>> {
-    // SAFETY: UIView `window`, UIWindow `rootViewController` and
-    // UIViewController `presentedViewController`, on the main thread.
+    // SAFETY: UIView `window`, on the main thread.
+    let window: Option<Retained<AnyObject>> = unsafe { msg_send![view, window] };
+    let window = window?;
+    window_presenter(&window)
+}
+
+/// The view controller on top of `window`'s root, which may present; none
+/// while one is leaving.
+pub(crate) fn window_presenter(window: &AnyObject) -> Option<Retained<AnyObject>> {
+    // SAFETY: UIWindow `rootViewController` and UIViewController
+    // `presentedViewController` and `isBeingDismissed`, on the main thread.
     unsafe {
-        let window: Option<Retained<AnyObject>> = msg_send![view, window];
-        let mut top: Retained<AnyObject> = msg_send![&*window?, rootViewController];
+        let root: Option<Retained<AnyObject>> = msg_send![window, rootViewController];
+        let mut top = root?;
         loop {
             let next: Option<Retained<AnyObject>> = msg_send![&*top, presentedViewController];
             let Some(next) = next else {
@@ -351,6 +360,82 @@ fn ask(
             completion: std::ptr::null::<Block<dyn Fn()>>()
         ];
     }
+}
+
+/// One button of an [`alert`]; its action runs at most once.
+pub(crate) struct Button {
+    label: &'static str,
+    style: isize,
+    action: Box<dyn FnOnce()>,
+}
+
+impl Button {
+    pub(crate) fn new(label: &'static str, action: impl FnOnce() + 'static) -> Self {
+        Self {
+            label,
+            style: ACTION_DEFAULT,
+            action: Box::new(action),
+        }
+    }
+
+    pub(crate) fn cancel(label: &'static str, action: impl FnOnce() + 'static) -> Self {
+        Self {
+            label,
+            style: ACTION_CANCEL,
+            action: Box::new(action),
+        }
+    }
+}
+
+/// Shows an app alert over `presenter` (see [`window_presenter`]). Each
+/// button runs its action when tapped. False when UIKit has no alert class;
+/// the buttons are then dropped unrun.
+pub(crate) fn alert(
+    presenter: &AnyObject,
+    title: &str,
+    message: &str,
+    buttons: Vec<Button>,
+) -> bool {
+    let (Some(alerts), Some(action_class)) = (class(c"UIAlertController"), class(c"UIAlertAction"))
+    else {
+        return false;
+    };
+    let title = NSString::from_str(title);
+    let message = NSString::from_str(message);
+    // SAFETY: documented UIAlertController and UIAlertAction calls with their
+    // documented argument types, on the main thread.
+    unsafe {
+        let alert: Retained<AnyObject> = msg_send![
+            alerts,
+            alertControllerWithTitle: &*title,
+            message: &*message,
+            preferredStyle: ALERT_STYLE
+        ];
+        for button in buttons {
+            let action = RefCell::new(Some(button.action));
+            let block = RcBlock::new(move |_: NonNull<AnyObject>| {
+                let action = action.borrow_mut().take();
+                if let Some(action) = action {
+                    action();
+                }
+            });
+            let label = NSString::from_str(button.label);
+            let action: Retained<AnyObject> = msg_send![
+                action_class,
+                actionWithTitle: &*label,
+                style: button.style,
+                handler: &*block
+            ];
+            let () = msg_send![&*alert, addAction: &*action];
+        }
+        let () = msg_send![
+            presenter,
+            presentViewController: &*alert,
+            animated: true,
+            completion: std::ptr::null::<Block<dyn Fn()>>()
+        ];
+    }
+    true
 }
 
 /// Opens the system share sheet for `url` over the page view `web`.

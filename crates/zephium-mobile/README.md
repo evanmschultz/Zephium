@@ -17,8 +17,8 @@ Apple team id is kept in the repository: signing takes it from
 ## Layout
 
 - `src/`: Rust. `contract.rs`, `input.rs`, `layout.rs`, `model.rs`,
-  `backend.rs`, `files.rs`, `pencil_event.rs`, `schedule.rs` build and test on
-  any host.
+  `backend.rs`, `files.rs`, `pairing.rs`, `pencil_event.rs`, `schedule.rs`
+  build and test on any host.
   `src/app/` is iOS only.
 - `test-pages/`: pages built into the app for checks on a device.
 - `scripts/`: `build-chrome.sh`, `content-rules.sh`, `xcode-build-rust.sh`
@@ -123,14 +123,32 @@ sends a made-up event through the same path as UIKit's.
 1. Install and open the Zephium Mac app built from this fork. It listens for
    sync only on Tailscale addresses (100.64.0.0/10 and fd7a:115c:a1e0::/48),
    port 47821, and only once a device is paired.
-2. On the Mac, run `cargo run -p zephium-sync -- pair --name iphone`. Add
-   `--host <magicdns-name>` and `--ip <tailnet-ip>` if it cannot find them.
-   It prints a `zephium-sync://pair?...` link. The link holds the secret, so
-   do not share it or leave it in a log.
-3. Copy the link and paste it in the phone's Zephium Settings under Sync.
-   Universal Clipboard carries it from the Mac. The phone keeps it in its
-   app data folder (file mode 0600).
-4. The Mac app notices the new device within ten seconds; it needs no restart.
+2. In Terminal on the Mac, at the root of this repository, run
+   `crates/zephium-sync/scripts/pair-qr.sh iphone` (or `ipad`; each device
+   needs a name not yet paired). It pairs a new device with
+   `zephium-sync pair`, building the release binary the first time, and
+   shows the pairing link as a QR code in Quick Look. It never prints the
+   link. Add `--data-dir DIR` for another data folder.
+3. Point the iPhone's or iPad's Camera at the code and tap the Zephium
+   banner. Zephium opens and asks "Pair with your Mac?", naming the Mac. Tap
+   Pair. Nothing is kept before that tap, because any web page can open a
+   `zephium-sync://` link too; a page inside Zephium cannot open one at all.
+   The phone keeps the link in its app data folder (file mode 0600), syncs
+   once and says so.
+4. Close the preview. The script then removes the code image, which holds
+   the device's secret.
+5. The Mac app notices the new device within ten seconds; it needs no restart.
+
+In debug builds the development driver's
+`{"op": "open_url", "link": "zephium-sync://pair?..."}` has the app open a link
+through iOS, as the Camera app would, and
+`{"op": "alert_tap", "title": "Pair"}` taps a button of the dialog on top.
+Its output redacts the link.
+
+Without a camera, `cargo run -p zephium-sync --release -- pair --name iphone`
+prints the link instead (add `--host <magicdns-name>` and `--ip <tailnet-ip>`
+if it cannot find them). Paste it under Settings > Sync > Paste a link
+instead. The link holds the secret: do not share it or leave it in a log.
 
 `zephium-sync list`, `revoke <name-or-id>`, `off` and `on` manage devices.
 The default data folder is the release app's, `app.zephium`. A development
@@ -198,9 +216,10 @@ Signing and upload never run in CI.
   conflicts. The frame also lists the mobile entry in its lint and
   architecture configs (`frame/architecture.config.js`,
   `frame/eslint.config.js`, `frame/.prettierignore`).
-- `vendor/`: the mobile app needs no edits under `vendor/`. Keep it that way.
-  If upstream changes a fork, follow that fork's `REBASE.md`, then prepare the
-  graphs and check them as CI does:
+- `vendor/`: the mobile app's edits under `vendor/` are in `vendor/tao`, each
+  described in its `UPSTREAM.md` (the iOS scene configuration and the
+  launch URL). Add no other. If upstream changes a fork, follow that fork's
+  `REBASE.md`, then prepare the graphs and check them as CI does:
 
   ```sh
   cargo fetch --locked

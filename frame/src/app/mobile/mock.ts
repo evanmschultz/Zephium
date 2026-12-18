@@ -35,6 +35,8 @@ export type MockTransport = Transport & {
   failNext(command: Command): void;
   /** Sends the current state as native would after a change. */
   emit(): void;
+  /** Sends a notice as native would, as after a pairing confirmed natively. */
+  notify(message: string): void;
   snapshot(): State;
 };
 
@@ -85,6 +87,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const loadMs = options.loadMs ?? 0;
   const listeners = new Set<(state: State) => void>();
+  const noticeListeners = new Set<(message: string) => void>();
   const calls: MockTransport["calls"] = [];
   const failing = new Set<Command>();
   let nextTab = 1;
@@ -294,6 +297,13 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     async onState(handler) {
       listeners.add(handler);
       return () => void listeners.delete(handler);
+    },
+    notify(message) {
+      for (const listener of noticeListeners) listener(message);
+    },
+    async onNotice(handler) {
+      noticeListeners.add(handler);
+      return () => void noticeListeners.delete(handler);
     },
   };
 }

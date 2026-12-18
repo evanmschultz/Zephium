@@ -108,16 +108,22 @@ export type Reply<C extends Command> = Commands[C][1];
 /** The native event that carries the whole state after every change. */
 const STATE_EVENT = "mobile://state";
 
+/** The native event that carries a short message to show as a notice. */
+const NOTICE_EVENT = "mobile://notice";
+
 /** How the chrome reaches native; a test or the browser preview supplies its own. */
 export type Transport = {
   invoke<C extends Command>(command: C, args: Args<C>): Promise<Reply<C>>;
   /** Resolves once the listener is installed; the result removes it. */
   onState(handler: (state: State) => void): Promise<() => void>;
+  /** Native's own notices, such as a pairing confirmed in a native dialog. */
+  onNotice(handler: (message: string) => void): Promise<() => void>;
 };
 
 export function tauriTransport(): Transport {
   return {
     invoke: (command, args) => invoke(command, args),
     onState: (handler) => listen<State>(STATE_EVENT, (event) => handler(event.payload)),
+    onNotice: (handler) => listen<string>(NOTICE_EVENT, (event) => handler(event.payload)),
   };
 }

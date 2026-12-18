@@ -13,6 +13,7 @@ pub mod files;
 pub mod input;
 pub mod layout;
 pub mod model;
+pub mod pairing;
 pub mod pencil_event;
 pub mod schedule;
 

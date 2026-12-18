@@ -16,6 +16,9 @@ use super::MAIN_WINDOW;
 
 /// UISceneActivationStateUnattached: the scene is gone or not yet connected.
 const SCENE_UNATTACHED: isize = -1;
+/// UISceneActivationStateForegroundActive: the scene is in front and takes
+/// input.
+const SCENE_FRONT: isize = 0;
 /// UIBackgroundTaskInvalid.
 const NO_TASK: usize = 0;
 
@@ -35,6 +38,19 @@ fn main_window(app: &AppHandle) -> Option<Retained<AnyObject>> {
         let view: &AnyObject = handle.ui_view.cast::<AnyObject>().as_ref();
         msg_send![view, window]
     }
+}
+
+/// The main UIWindow while its scene is in front and takes input, so a
+/// dialog presented on it shows.
+pub(crate) fn front_window(app: &AppHandle) -> Option<Retained<AnyObject>> {
+    let window = main_window(app)?;
+    // SAFETY: UIWindow `windowScene` and UIScene `activationState`, on the
+    // main thread.
+    let state: isize = unsafe {
+        let scene: Option<Retained<AnyObject>> = msg_send![&*window, windowScene];
+        msg_send![&*scene?, activationState]
+    };
+    (state == SCENE_FRONT).then_some(window)
 }
 
 /// iPadOS connected another scene: a "New Window" request, or a scene made

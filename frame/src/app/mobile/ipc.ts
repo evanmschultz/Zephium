@@ -25,12 +25,29 @@ export type Tab = {
   error?: string | null;
 };
 
+/**
+ * A pairing the person confirmed that the Mac has not approved yet, or one
+ * that just ended unapproved. While it shows, the device is not paired.
+ */
+type PairingStatus = {
+  /** Asking the Mac (no code yet), waiting for approval, or ended. */
+  stage: "asking" | "waiting" | "ended";
+  macName: string;
+  /** The six digits the Mac shows too, spaced: "472 915". */
+  code?: string | null;
+  message: string;
+  /** Why the last ask did not reach the Mac, while it goes on asking. */
+  problem?: string | null;
+};
+
 type SyncStatus = {
+  /** True only once the Mac approved this device. */
   paired: boolean;
   enabled: boolean;
   lastSyncAt?: number | null;
   lastError?: string | null;
   macName?: string | null;
+  pairing?: PairingStatus | null;
 };
 
 export type Settings = {
@@ -91,7 +108,12 @@ type Commands = {
   history_page: [{ before: number | null; limit: number }, HistoryEntry[]];
   history_forget: [{ urls: string[] }, void];
   history_clear: [{ start: number; end: number }, void];
+  /** Starts pairing; the device is paired once the Mac approves it. */
   sync_pair: [{ link: string }, void];
+  /** Forgets a pairing that waits for approval, or one that ended. */
+  sync_pairing_cancel: [Record<string, never>, void];
+  /** Opens the native camera scanner for the Mac's code. */
+  sync_scan: [Record<string, never>, void];
   sync_unpair: [Record<string, never>, void];
   sync_now: [Record<string, never>, SyncStatus];
   sync_set_enabled: [{ enabled: boolean }, void];

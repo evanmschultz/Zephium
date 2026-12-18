@@ -19,6 +19,9 @@ use crate::wire::{
 
 /// The body of the 503 reply the Mac sends while its owner has sync off.
 pub const SYNC_OFF_BODY: &[u8] = br#"{"error":"sync_off"}"#;
+/// The body of the signed 409 reply to a device asking with a code another
+/// device already asked with.
+pub const CODE_USED_BODY: &[u8] = br#"{"error":"code_used"}"#;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HubError {

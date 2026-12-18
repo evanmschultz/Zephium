@@ -164,20 +164,39 @@ state and `{"op": "zoom", "scale": 2}` zooms it.
    device, keep or change the suggested name (iPhone, iPad, ...), and choose
    Show code. The app draws the QR code itself; the link it holds is never
    written to disk or a log.
-3. Point the iPhone's or iPad's Camera at the code and tap the Zephium
-   banner. Zephium opens and asks "Pair with your Mac?", naming the Mac. Tap
-   Pair. Nothing is kept before that tap, because any web page can open a
-   `zephium-sync://` link too; a page inside Zephium cannot open one at all.
-   The phone keeps the link in its app data folder (file mode 0600) and
-   syncs at once.
-4. The Mac's dialog changes from "Waiting for the device…" to "Linked:
-   <name>" when that first signed request arrives, then closes. The device
-   is listed under Linked devices, with when it last synced and a Remove
-   button.
+3. On the device: Settings > Sync > Scan code opens the camera scanner (or
+   point the Camera app at the code and tap the Zephium banner). Zephium
+   asks "Pair with your Mac?", naming the Mac. Tap Pair. Nothing is kept
+   before that tap, because any web page can open a `zephium-sync://` link
+   too; a page inside Zephium cannot open one at all. The scanner says
+   "This is not a Zephium pairing code" for any other code, and a plain
+   message where there is no camera (the simulator) or the camera is off
+   for Zephium in Settings.
+4. The device asks the Mac to link and shows a six-digit code: "Check that
+   your Mac shows 472 915, then click Approve on the Mac." The Mac's dialog
+   changes from "Waiting for the device to scan…" to "<name> asks to link.
+   Check that it shows this code: 472 915" with Approve and Reject. If the
+   dialog was closed, Settings > Sync lists the device under "Waiting for
+   your approval" with the same code and buttons.
+5. Approve: the device says "Paired with …" and syncs; the Mac lists it
+   under Linked devices ("Linked, not synced yet", then "Last synced …").
+   Reject, or ten minutes without an answer: the device says so and forgets
+   that pairing. Until approved, the Mac answers every request from the
+   device with a signed refusal, and no history goes either way.
 
-A code works once and for ten minutes. Closing the dialog before the device
-used it withdraws it; an unused code older than ten minutes is refused and
-removed by the Mac. For a device that cannot scan, Show link instead under
+The code is `HMAC-SHA256(code secret, "zephium-sync pairing code v1\n"
+device "\n" share "\n" value)`, its first four bytes as a big-endian number
+mod 1 000 000; `share` is the device's random value and `value` the Mac's.
+Once approved, the device signs with a key derived the same way
+(`zephium_sync::auth::linked_secret`), so someone who only saw the QR code
+cannot sign as it. If a second device asks with the same code, it is
+refused and the Mac shows the request as contested: reject it and make a
+new code. Devices linked before approval existed stay linked as they were.
+
+A code works once and for ten minutes; a request waits ten minutes from
+when the device asked. Closing the dialog before a device asked withdraws
+the code; an unused code or unanswered request is refused and removed by
+the Mac. For a device that cannot scan, Show link instead under
 the code reveals the link with a Copy button; paste it under Settings > Sync
 > Paste a link instead on the device.
 
@@ -185,14 +204,17 @@ In debug builds the development driver's
 `{"op": "open_url", "link": "zephium-sync://pair?..."}` has the app open a link
 through iOS, as the Camera app would, and
 `{"op": "alert_tap", "title": "Pair"}` taps a button of the dialog on top.
-Its output redacts the link.
+`{"op": "state"}` shows the pairing's code, `{"op": "pairing_cancel"}`
+forgets it and `{"op": "scan"}` opens the scanner. Its output redacts the
+link.
 
 Without the Mac app's window (a headless Mac),
 `cargo run -p zephium-sync --release -- pair --name iphone` prints a link
 instead (add `--host <magicdns-name>` and `--ip <tailnet-ip>` if it cannot
 find them). It follows the same ten-minute rule. Paste it under Settings >
 Sync > Paste a link instead. The link holds the secret: do not share it or
-leave it in a log.
+leave it in a log. When the device asks, `zephium-sync list` shows its
+code; `zephium-sync approve <name>` or `reject <name>` answers it.
 
 `zephium-sync list`, `revoke <name-or-id>`, `off` and `on` manage devices.
 The default data folder is the release app's, `app.zephium`. A development

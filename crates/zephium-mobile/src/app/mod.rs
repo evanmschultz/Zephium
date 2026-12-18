@@ -1,5 +1,6 @@
 //! The Tauri app. iOS only.
 
+mod approval;
 mod blocking;
 mod commands;
 #[cfg(debug_assertions)]
@@ -10,6 +11,7 @@ mod pages;
 mod pair_link;
 mod pencil;
 mod pencil_page;
+mod scanner;
 mod scene;
 mod sync;
 mod ui;
@@ -126,6 +128,8 @@ pub fn run() {
             commands::history_forget,
             commands::history_clear,
             commands::sync_pair,
+            commands::sync_pairing_cancel,
+            commands::sync_scan,
             commands::sync_unpair,
             commands::sync_now,
             commands::sync_set_enabled,
@@ -141,7 +145,34 @@ pub fn run() {
     }
 }
 
+/// What this device is ("iPhone", "iPad"), read once on the main thread.
+static DEVICE_MODEL: OnceLock<Option<String>> = OnceLock::new();
+
+pub(crate) fn device_model() -> Option<String> {
+    DEVICE_MODEL.get().cloned().flatten()
+}
+
+fn read_device_model() -> Option<String> {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+    let class = AnyClass::get(c"UIDevice")?;
+    // SAFETY: UIDevice `currentDevice` and `model` (a non-null NSString),
+    // on the main thread during setup.
+    let model: Retained<NSString> = unsafe {
+        let device: Retained<AnyObject> = msg_send![class, currentDevice];
+        msg_send![&*device, model]
+    };
+    let model = model.to_string();
+    let fits = !model.is_empty()
+        && model.chars().count() <= zephium_sync::wire::MAX_MODEL_CHARS
+        && !model.chars().any(char::is_control);
+    fits.then_some(model)
+}
+
 fn setup(app: &AppHandle) -> Result<(), String> {
+    let _ = DEVICE_MODEL.set(read_device_model());
     let dir: PathBuf = app
         .path()
         .app_data_dir()
@@ -162,9 +193,14 @@ fn setup(app: &AppHandle) -> Result<(), String> {
         }
     }
     *lock(&shared.saved) = Some(saved);
+    let pending = files.pending();
     let _ = shared.files.set(files);
     shared.sync.foreground(true);
     sync::start(app);
+    // A pairing that waited for the Mac when the app last stopped goes on.
+    if let Some(pending) = pending {
+        approval::start(app, &pending);
+    }
 
     let opening = app.clone();
     std::thread::Builder::new()

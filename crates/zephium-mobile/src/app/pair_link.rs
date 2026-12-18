@@ -33,6 +33,13 @@ pub(crate) fn opened(app: &AppHandle, urls: &[Url]) {
     on_main(app, ask_waiting);
 }
 
+/// The in-app scanner read a pairing code: it goes the same way as a link
+/// the Camera app opened. Main thread.
+pub(crate) fn scanned(app: &AppHandle, opened: Opened) {
+    WAITING.set(Some(opened));
+    ask_waiting(app);
+}
+
 /// Shows the waiting link's dialog once the window is in front. A launch by
 /// the link delivers it before the window is shown; the window coming to
 /// the front calls this again. One dialog shows at a time; a link opened
@@ -91,11 +98,11 @@ impl Drop for Asking {
     }
 }
 
-/// Pairs as the chrome's `sync_pair` command does, which also starts a
-/// sync, and says so in the chrome.
+/// Starts pairing as the chrome's `sync_pair` command does: Settings shows
+/// the code to check on the Mac, and the device is paired only once the Mac
+/// approves it.
 fn pair(app: &AppHandle, link: &PairingLink) {
-    match ops::pair(app, &link.to_link_string()) {
-        Ok(()) => emit_notice(app, &pairing::paired_notice(link)),
-        Err(error) => emit_notice(app, &error),
+    if let Err(error) = ops::pair(app, &link.to_link_string()) {
+        emit_notice(app, &error);
     }
 }

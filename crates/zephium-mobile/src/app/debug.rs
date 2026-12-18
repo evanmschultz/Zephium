@@ -109,6 +109,12 @@ fn run_step(app: &AppHandle, dir: &Path, step: &Value) -> Value {
             None => ops::history_page(app, None, 50),
         }),
         "pair" => reply(ops::pair(app, text(step, "link").unwrap_or_default())),
+        "pairing_cancel" => reply(ops::cancel_pairing(app)),
+        // Opens the in-app scanner; on a simulator it says there is no camera.
+        "scan" => {
+            super::scanner::open(app);
+            json!("queued")
+        }
         // Has the app ask iOS to open `link`, as another app would.
         "open_url" => {
             let link = text(step, "link").unwrap_or_default().to_owned();

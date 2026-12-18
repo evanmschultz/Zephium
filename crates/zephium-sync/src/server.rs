@@ -7,8 +7,15 @@
 //! never binds a wildcard or a LAN address. Pairing, revoking and turning
 //! sync off or on from the command line take effect at the next scan;
 //! [`rescan_now`] lets the app's own Settings skip the wait. A pairing left
-//! unused for [`LINK_TTL_SECS`](crate::sidecar::LINK_TTL_SECS) is refused and
-//! removed, and a waiting pairing links on its device's first signed request.
+//! unused, or unapproved, for
+//! [`LINK_TTL_SECS`](crate::sidecar::LINK_TTL_SECS) is refused and removed.
+//!
+//! Linking: a device that scanned its code asks with `POST /v1/link`, signed
+//! with the code's secret and carrying its random share. The Mac answers a
+//! signed 403 with its own random value; from then on the device signs with
+//! the key both derive ([`auth::linked_secret`]) and gets a signed 403 to
+//! every request until the owner approves it on the Mac, after comparing the
+//! code both screens show ([`auth::pairing_code`]).
 //!
 //! Each connection carries one signed request and one signed reply. Nothing
 //! is read past the head until the device and its clock check out, and a
@@ -27,8 +34,8 @@ use std::time::{Duration, Instant};
 use crate::auth::{self, ReplayGuard};
 use crate::http::{self, Head, HttpError};
 use crate::hub::{self, HubError};
-use crate::sidecar::{LinkState, Sidecar};
-use crate::wire::{self, SyncRequest, MAX_BODY_BYTES, MAX_ID_CHARS};
+use crate::sidecar::{AskOutcome, LinkState, Sidecar};
+use crate::wire::{self, LinkRequest, NotApproved, SyncRequest, MAX_BODY_BYTES, MAX_ID_CHARS};
 use crate::{tailnet, SharedStore, DEFAULT_PORT, SIDECAR_FILE};
 
 /// How often the supervisor re-reads the sidecar and the addresses.
@@ -447,16 +454,30 @@ fn respond<R: Read>(
     let Some(sidecar) = shared.sidecar() else {
         return Some(unauthorized());
     };
-    // An expired pairing is removed here and never answered.
-    match sidecar.link_state(claim.device, now) {
-        Ok(LinkState::Waiting { .. } | LinkState::Linked) => {}
+    // An expired pairing is removed here and never answered. A device the
+    // owner has not approved signs with the secret its code carried until it
+    // asked to link, and with the key its request made after that.
+    let stage = match sidecar.link_state(claim.device, now) {
+        Ok(LinkState::Linked) => Stage::Linked,
+        Ok(LinkState::Waiting { .. }) => Stage::Waiting,
+        Ok(LinkState::Asking(asking)) => Stage::Asking {
+            expires_at: asking.expires_at,
+        },
         Ok(LinkState::Expired | LinkState::Gone) => return Some(unauthorized()),
         Err(_) => return Some(plain(500, "state")),
-    }
+    };
     let secret = match sidecar.device_secret(claim.device) {
         Ok(Some(secret)) => secret,
         Ok(None) => return Some(unauthorized()),
         Err(_) => return Some(plain(500, "state")),
+    };
+    let asking_key = match stage {
+        Stage::Asking { .. } => match sidecar.asking_secret(claim.device) {
+            Ok(Some(key)) => Some(key),
+            Ok(None) => return Some(unauthorized()),
+            Err(_) => return Some(plain(500, "state")),
+        },
+        Stage::Linked | Stage::Waiting => None,
     };
     let length = match head.content_length(MAX_BODY_BYTES) {
         Ok(length) => length,
@@ -466,33 +487,28 @@ fn respond<R: Read>(
         Ok(body) => body,
         Err(error) => return http_failure(&error),
     };
-    if !auth::verify(
-        &secret,
-        method,
-        path,
-        claim.ts,
-        claim.nonce,
-        &body,
-        claim.signature,
-    ) {
-        return Some(unauthorized());
-    }
+    let proves = |key: &[u8]| {
+        auth::verify(
+            key,
+            method,
+            path,
+            claim.ts,
+            claim.nonce,
+            &body,
+            claim.signature,
+        )
+    };
+    // The key that proved the request signs the reply.
+    let (key, by_asking_key) = match asking_key {
+        Some(key) if proves(&key) => (key, true),
+        _ if proves(&secret) => (secret, false),
+        _ => return Some(unauthorized()),
+    };
     if !lock(&shared.replay).admit(claim.signature, claim.ts, now) {
         return Some(unauthorized());
     }
-    // The device proved its secret: a waiting pairing is now linked.
-    if sidecar.finish_link(claim.device).is_err() {
-        return Some(plain(500, "state"));
-    }
-    // The pairing may have been withdrawn or have expired while the request
-    // was read: only a device that is linked now is answered.
-    match sidecar.link_state(claim.device, now) {
-        Ok(LinkState::Linked) => {}
-        Ok(_) => return Some(unauthorized()),
-        Err(_) => return Some(plain(500, "state")),
-    }
     let signer = Signer {
-        secret,
+        secret: key,
         path: path.clone(),
         nonce: claim.nonce.to_owned(),
     };
@@ -501,6 +517,47 @@ fn respond<R: Read>(
         body,
         signer: Some(signer),
     };
+    match stage {
+        Stage::Linked => {}
+        // Asked already and signed with the key the request made: it waits
+        // for the owner, and nothing else is answered.
+        Stage::Asking { expires_at } if by_asking_key => {
+            return Some(signed(403, not_approved(None, Some(expires_at))));
+        }
+        Stage::Waiting | Stage::Asking { .. } => {
+            if (method.as_str(), path.as_str()) != ("POST", "/v1/link") {
+                return Some(signed(403, not_approved(None, None)));
+            }
+            let request = match wire::decode::<LinkRequest>(&body) {
+                Ok(request) if request.validate().is_ok() && request.device_id == claim.device => {
+                    request
+                }
+                _ => return Some(signed(400, br#"{"error":"refused"}"#.to_vec())),
+            };
+            return Some(
+                match sidecar.ask_to_link(
+                    claim.device,
+                    &request.share,
+                    request.model.as_deref(),
+                    now,
+                ) {
+                    Ok(AskOutcome::Asked { value, expires_at }) => {
+                        signed(403, not_approved(Some(value), Some(expires_at)))
+                    }
+                    Ok(AskOutcome::Used) => signed(409, hub::CODE_USED_BODY.to_vec()),
+                    Ok(AskOutcome::NotWaiting) => unauthorized(),
+                    Err(_) => plain(500, "state"),
+                },
+            );
+        }
+    }
+    // The device may have been removed while the request was read: only a
+    // device that is linked now is answered.
+    match sidecar.link_state(claim.device, now) {
+        Ok(LinkState::Linked) => {}
+        Ok(_) => return Some(unauthorized()),
+        Err(_) => return Some(plain(500, "state")),
+    }
     if !sidecar.enabled().unwrap_or(false) {
         return Some(signed(503, hub::SYNC_OFF_BODY.to_vec()));
     }
@@ -525,6 +582,20 @@ fn respond<R: Read>(
         Ok(body) => signed(200, body),
         Err(error) => signed(error.status(), br#"{"error":"refused"}"#.to_vec()),
     })
+}
+
+/// How far the requesting device's pairing has come.
+#[derive(Clone, Copy)]
+enum Stage {
+    Linked,
+    Waiting,
+    Asking { expires_at: i64 },
+}
+
+/// The body of the signed refusal a device the owner has not approved gets.
+fn not_approved(value: Option<String>, expires_at: Option<i64>) -> Vec<u8> {
+    wire::encode(&NotApproved::new(value, expires_at))
+        .unwrap_or_else(|_| br#"{"error":"not_approved"}"#.to_vec())
 }
 
 fn encode<T: serde::Serialize>(message: &T) -> Result<Vec<u8>, HubError> {
@@ -814,35 +885,155 @@ mod tests {
         .unwrap()
     }
 
+    fn not_approved(result: Result<impl std::fmt::Debug, SyncError>) -> bool {
+        matches!(result, Err(SyncError::NotApproved { .. }))
+    }
+
+    fn mac_code(dir: &Path, device_id: &str) -> crate::sidecar::Asking {
+        match Sidecar::open(dir)
+            .unwrap()
+            .link_state(device_id, auth::now_unix())
+            .unwrap()
+        {
+            LinkState::Asking(asking) => asking,
+            other => panic!("not asking: {other:?}"),
+        }
+    }
+
     #[test]
-    fn a_new_pairing_waits_links_on_its_first_signed_request_and_expires_unused() {
+    fn a_new_device_asks_shows_one_code_on_both_sides_and_syncs_only_once_approved() {
         let fx = fixture();
         let sidecar = Sidecar::open(&fx.dir).unwrap();
         let now = auth::now_unix();
+        let (phone_store, phone_profile) = store_with_profile();
+        let phone_dir = tempfile::tempdir().unwrap();
+        add(
+            fx.mac_store.as_ref(),
+            fx.mac_profile,
+            &[("https://mac.example/", 1000)],
+        );
+        add(
+            phone_store.as_ref(),
+            phone_profile,
+            &[("https://phone.example/", 2000)],
+        );
+        let mac_before = visits(fx.mac_store.as_ref(), fx.mac_profile);
+        let phone_before = visits(phone_store.as_ref(), phone_profile);
 
-        // Made now: the code waits, then the device's signed hello links it.
         let phone = pending_link(&fx.dir, &fx.server, "iPhone", now);
+        // Scanned but not asked: every endpoint refuses, signed.
+        assert!(not_approved(client::hello(&phone)));
+        assert!(not_approved(client::sync_once(
+            Arc::clone(&phone_store),
+            phone_dir.path(),
+            &phone
+        )));
         assert!(matches!(
             sidecar.link_state(&phone.device_id, now).unwrap(),
             LinkState::Waiting { .. }
         ));
-        client::hello(&phone).unwrap();
+
+        // It asks: both sides compute the same code.
+        let share = client::new_share().unwrap();
+        let asked = client::ask_to_link(&phone, &share, Some("iPhone")).unwrap();
+        let shown = mac_code(&fx.dir, &phone.device_id);
+        assert_eq!(phone.pairing_code(&share, &asked.value), shown.code);
+        assert_eq!(shown.model.as_deref(), Some("iPhone"));
+        assert!(!shown.contested);
+        assert_eq!(asked.expires_at, Some(shown.expires_at));
+        // Asking again (a lost reply) answers the same value.
+        assert_eq!(client::ask_to_link(&phone, &share, None).unwrap(), asked);
+
+        // Until approved, nothing goes either way, with the new key or the old.
+        let linked = phone.linked(&share, &asked.value);
+        assert!(not_approved(client::hello(&linked)));
+        assert!(not_approved(client::sync_once(
+            Arc::clone(&phone_store),
+            phone_dir.path(),
+            &linked
+        )));
+        assert!(not_approved(client::fetch_mac_session(&linked)));
+        assert!(not_approved(client::hello(&phone)));
+        assert_eq!(visits(fx.mac_store.as_ref(), fx.mac_profile), mac_before);
+        assert_eq!(visits(phone_store.as_ref(), phone_profile), phone_before);
+        let listed = sidecar.devices().unwrap();
+        let row = listed
+            .iter()
+            .find(|device| device.id == phone.device_id)
+            .unwrap();
+        assert!(
+            !row.linked() && row.last_seen.is_none(),
+            "no contact is recorded"
+        );
+
+        // Approved: the device syncs with its new key; the code's secret is dead.
         assert_eq!(
-            sidecar.link_state(&phone.device_id, now).unwrap(),
-            LinkState::Linked
+            sidecar.approve(&phone.device_id, auth::now_unix()).unwrap(),
+            crate::sidecar::ApproveOutcome::Approved
+        );
+        client::hello(&linked).unwrap();
+        let report =
+            client::sync_once(Arc::clone(&phone_store), phone_dir.path(), &linked).unwrap();
+        assert!(report.complete);
+        let both = set(&[
+            ("https://mac.example/", 1000),
+            ("https://phone.example/", 2000),
+        ]);
+        assert_eq!(visits(fx.mac_store.as_ref(), fx.mac_profile), both);
+        assert_eq!(visits(phone_store.as_ref(), phone_profile), both);
+        assert!(matches!(
+            client::hello(&phone),
+            Err(SyncError::Unauthorized)
+        ));
+        assert!(matches!(
+            client::ask_to_link(&phone, &share, None),
+            Err(SyncError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn a_rejected_expired_or_withdrawn_pairing_is_refused() {
+        let fx = fixture();
+        let sidecar = Sidecar::open(&fx.dir).unwrap();
+        let now = auth::now_unix();
+        let ttl = crate::sidecar::LINK_TTL_SECS;
+
+        // Rejected while it asks: refused at once, and gone.
+        let rejected = pending_link(&fx.dir, &fx.server, "iPhone", now);
+        let share = client::new_share().unwrap();
+        let asked = client::ask_to_link(&rejected, &share, None).unwrap();
+        assert!(sidecar.cancel_link(&rejected.device_id).unwrap());
+        assert!(matches!(
+            client::hello(&rejected.linked(&share, &asked.value)),
+            Err(SyncError::Unauthorized)
+        ));
+        assert_eq!(
+            sidecar.link_state(&rejected.device_id, now).unwrap(),
+            LinkState::Gone
         );
 
         // A code left unused for ten minutes is refused, and its device goes.
-        let late = pending_link(
-            &fx.dir,
-            &fx.server,
-            "iPad",
-            now - crate::sidecar::LINK_TTL_SECS,
-        );
-        assert!(matches!(client::hello(&late), Err(SyncError::Unauthorized)));
+        let late = pending_link(&fx.dir, &fx.server, "iPad", now - ttl);
+        assert!(matches!(
+            client::ask_to_link(&late, &share, None),
+            Err(SyncError::Unauthorized)
+        ));
         assert!(sidecar.device_secret(&late.device_id).unwrap().is_none());
+
+        // A request left unapproved for ten minutes goes the same way.
+        let unanswered = pending_link(&fx.dir, &fx.server, "iPad", now - ttl - 5);
+        let crate::sidecar::AskOutcome::Asked { value, .. } = sidecar
+            .ask_to_link(&unanswered.device_id, &share, None, now - ttl - 1)
+            .unwrap()
+        else {
+            panic!("not asked");
+        };
+        assert!(matches!(
+            client::hello(&unanswered.linked(&share, &value)),
+            Err(SyncError::Unauthorized)
+        ));
         assert_eq!(
-            sidecar.link_state(&late.device_id, now).unwrap(),
+            sidecar.link_state(&unanswered.device_id, now).unwrap(),
             LinkState::Gone
         );
 
@@ -850,16 +1041,124 @@ mod tests {
         let cancelled = pending_link(&fx.dir, &fx.server, "iPad", now);
         assert!(sidecar.cancel_link(&cancelled.device_id).unwrap());
         assert!(matches!(
-            client::hello(&cancelled),
+            client::ask_to_link(&cancelled, &share, None),
             Err(SyncError::Unauthorized)
         ));
 
         // Removing a linked device cuts it off the same way.
-        assert_eq!(sidecar.revoke(&phone.device_id).unwrap(), 1);
+        assert_eq!(sidecar.revoke("iphone").unwrap(), 1);
         assert!(matches!(
-            client::hello(&phone),
+            client::hello(&fx.link),
             Err(SyncError::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn two_devices_waiting_at_once_keep_their_own_codes() {
+        let fx = fixture();
+        let sidecar = Sidecar::open(&fx.dir).unwrap();
+        let now = auth::now_unix();
+        let phone = pending_link(&fx.dir, &fx.server, "iPhone", now);
+        let pad = pending_link(&fx.dir, &fx.server, "iPad", now);
+        let phone_share = client::new_share().unwrap();
+        let pad_share = client::new_share().unwrap();
+        let phone_asked = client::ask_to_link(&phone, &phone_share, Some("iPhone")).unwrap();
+        let pad_asked = client::ask_to_link(&pad, &pad_share, Some("iPad")).unwrap();
+        let phone_code = phone.pairing_code(&phone_share, &phone_asked.value);
+        let pad_code = pad.pairing_code(&pad_share, &pad_asked.value);
+        assert_eq!(mac_code(&fx.dir, &phone.device_id).code, phone_code);
+        assert_eq!(mac_code(&fx.dir, &pad.device_id).code, pad_code);
+        assert_ne!(phone_code, pad_code);
+
+        // Someone else with the iPhone's code is refused, and the iPhone's
+        // request can no longer be approved.
+        let stranger = client::new_share().unwrap();
+        assert!(matches!(
+            client::ask_to_link(&phone, &stranger, None),
+            Err(SyncError::CodeUsed)
+        ));
+        assert!(mac_code(&fx.dir, &phone.device_id).contested);
+        assert_eq!(
+            sidecar.approve(&phone.device_id, auth::now_unix()).unwrap(),
+            crate::sidecar::ApproveOutcome::Contested
+        );
+
+        // Approving the iPad leaves the iPhone waiting.
+        assert_eq!(
+            sidecar.approve(&pad.device_id, auth::now_unix()).unwrap(),
+            crate::sidecar::ApproveOutcome::Approved
+        );
+        client::hello(&pad.linked(&pad_share, &pad_asked.value)).unwrap();
+        assert!(not_approved(client::hello(
+            &phone.linked(&phone_share, &phone_asked.value)
+        )));
+    }
+
+    #[test]
+    fn a_device_linked_in_version_3_still_syncs_after_the_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let secret = [5u8; 32];
+        {
+            let conn = rusqlite::Connection::open(path.join(SIDECAR_FILE)).unwrap();
+            conn.execute_batch(crate::sidecar::VERSION_3_SCHEMA)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('mac_id', 'mac-before')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO devices(id, name, secret, created_at, last_seen, history_cursor)
+                 VALUES ('iphone-before', 'iPhone', ?1, 10, 50, 0)",
+                [secret.as_slice()],
+            )
+            .unwrap();
+        }
+        let (mac_store, mac_profile) = store_with_profile();
+        add(
+            mac_store.as_ref(),
+            mac_profile,
+            &[("https://mac.example/", 1000)],
+        );
+        let server = serve_fixed(
+            Arc::clone(&mac_store),
+            &path,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        // The link the phone kept when it paired, unchanged.
+        let kept = PairingLink::new(
+            "mac-before".into(),
+            "iphone-before".into(),
+            None,
+            vec![server.local_addr().ip()],
+            server.local_addr().port(),
+            &secret,
+        )
+        .unwrap();
+        let (phone_store, phone_profile) = store_with_profile();
+        let phone_dir = tempfile::tempdir().unwrap();
+        add(
+            phone_store.as_ref(),
+            phone_profile,
+            &[("https://phone.example/", 2000)],
+        );
+        client::hello(&kept).unwrap();
+        client::sync_once(Arc::clone(&phone_store), phone_dir.path(), &kept).unwrap();
+        let both = set(&[
+            ("https://mac.example/", 1000),
+            ("https://phone.example/", 2000),
+        ]);
+        assert_eq!(visits(mac_store.as_ref(), mac_profile), both);
+        assert_eq!(visits(phone_store.as_ref(), phone_profile), both);
+        let sidecar = Sidecar::open(&path).unwrap();
+        assert_eq!(
+            sidecar
+                .link_state("iphone-before", auth::now_unix())
+                .unwrap(),
+            LinkState::Linked
+        );
     }
 
     #[test]

@@ -1,10 +1,13 @@
 //! Linking a new device: a pairing that waits for its device, and the link
 //! (shown as a QR code) that carries the device's secret to it.
 //!
-//! A link is made for one person holding one device. It works until that
-//! device's first signed request, or for [`LINK_TTL_SECS`] if none comes; the
-//! hub refuses and removes it after that. The link text holds the secret: it
-//! is handed to whoever shows it and never logged here.
+//! A link is made for one person holding one device. The first device that
+//! asks with it holds it (another asking with it is refused and blocks the
+//! approval); the device links only once the owner approves it on the Mac,
+//! after checking both screens show the same code. A code nobody used, or a
+//! request nobody approved, is refused and removed after [`LINK_TTL_SECS`].
+//! The link text holds the secret: it is handed to whoever shows it and
+//! never logged here.
 
 use std::net::IpAddr;
 

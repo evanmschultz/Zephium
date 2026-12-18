@@ -8,20 +8,23 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use zeroize::Zeroizing;
 
 use crate::auth::{self, RandomError, SECRET_BYTES};
 use crate::wire::{Coverage, Tombstone};
 
-const SCHEMA_VERSION: i64 = 3;
+/// 4 added the approval columns of `pending_links`; a device with no
+/// pending row (every device paired before) stays linked.
+const SCHEMA_VERSION: i64 = 4;
 /// Devices one Mac may pair.
 pub const MAX_DEVICES: usize = 16;
 /// Characters of a device name.
 pub const MAX_DEVICE_NAME_CHARS: usize = 64;
-/// How long a new pairing waits for its device's first signed request. Past
-/// it the pairing is refused and removed, so a code nobody scanned, or one
-/// seen by someone else later, opens nothing.
+/// How long a new pairing waits for its device to ask, and then for the
+/// owner to approve it. Past it the pairing is refused and removed, so a code
+/// nobody scanned, a request nobody approved, or a code seen by someone else
+/// later, opens nothing.
 pub const LINK_TTL_SECS: i64 = 10 * 60;
 /// Tombstones kept; past this the oldest go, and a visit they covered could
 /// come back from a device that was offline the whole time.
@@ -69,9 +72,23 @@ const SCHEMA: &str = "
     ) STRICT;
     CREATE TABLE IF NOT EXISTS pending_links (
         device_id TEXT PRIMARY KEY,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        share TEXT,
+        value TEXT,
+        asked_at INTEGER,
+        contested INTEGER NOT NULL DEFAULT 0,
+        model TEXT
     ) STRICT;
 ";
+
+/// Columns version 4 added to `pending_links`, for a version 3 file.
+const PENDING_COLUMNS: [(&str, &str); 5] = [
+    ("share", "TEXT"),
+    ("value", "TEXT"),
+    ("asked_at", "INTEGER"),
+    ("contested", "INTEGER NOT NULL DEFAULT 0"),
+    ("model", "TEXT"),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum SidecarError {
@@ -96,21 +113,157 @@ pub struct Device {
     pub last_seen: Option<i64>,
     /// The Mac `history.id` this device last said it had taken in.
     pub history_cursor: i64,
-    /// False while its pairing waits for the device's first signed request.
-    pub linked: bool,
+    pub pairing: Pairing,
+}
+
+impl Device {
+    /// Approved by the owner (or paired before approval existed): it syncs.
+    pub fn linked(&self) -> bool {
+        self.pairing == Pairing::Linked
+    }
+}
+
+/// How far a device's pairing has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pairing {
+    /// Its code was made; no device has asked with it yet. It works until
+    /// `expires_at`.
+    Waiting { expires_at: i64 },
+    /// A device asked to link with the code and waits for the owner.
+    Asking(Asking),
+    /// Approved: it syncs until removed.
+    Linked,
+}
+
+/// A device that asked to link, as the owner sees it before approving.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asking {
+    /// The six digits the device shows too ([`auth::pairing_code`]).
+    pub code: String,
+    /// When the request stops waiting, in Unix seconds.
+    pub expires_at: i64,
+    /// A second device asked with the same code, so the code was seen by
+    /// more than one device: it cannot be approved.
+    pub contested: bool,
+    /// What the device said it is, such as "iPad".
+    pub model: Option<String>,
 }
 
 /// Where a pairing made by [`Sidecar::add_pending_device`] stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkState {
-    /// No signed request yet; the code works until `expires_at`.
+    /// No device asked yet; the code works until `expires_at`.
     Waiting { expires_at: i64 },
-    /// The device proved its secret at least once.
+    /// A device asked to link; the owner has not approved it.
+    Asking(Asking),
+    /// Approved by the owner, or paired before approval existed.
     Linked,
-    /// Unused for [`LINK_TTL_SECS`]; the pairing is now removed.
+    /// Unused or unapproved for [`LINK_TTL_SECS`]; the pairing is now
+    /// removed.
     Expired,
-    /// No such device: cancelled, removed or never made.
+    /// No such device: cancelled, rejected, removed or never made.
     Gone,
+}
+
+/// What [`Sidecar::ask_to_link`] did with a device's request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// The request waits for the owner; `value` is the Mac's half of the
+    /// code and the device key.
+    Asked { value: String, expires_at: i64 },
+    /// Another device already asked with this code; this one is refused and
+    /// the request is marked contested.
+    Used,
+    /// No code waits for this device (linked, expired or gone).
+    NotWaiting,
+}
+
+/// What [`Sidecar::approve`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApproveOutcome {
+    /// The device is linked and signs with its new key from now on.
+    Approved,
+    /// Two devices asked with the code: it is not approved.
+    Contested,
+    /// No request waits: not asked yet, expired, rejected or gone.
+    NotAsking,
+}
+
+/// A device row with its pending row, if any.
+struct Row {
+    device: Device,
+    secret: Zeroizing<Vec<u8>>,
+    pending: Option<PendingRow>,
+}
+
+struct PendingRow {
+    created_at: i64,
+    share: Option<String>,
+    value: Option<String>,
+    asked_at: Option<i64>,
+    contested: bool,
+    model: Option<String>,
+}
+
+impl PendingRow {
+    /// A code waits ten minutes for its device; a request waits ten minutes
+    /// from when the device asked.
+    fn expires_at(&self) -> i64 {
+        self.asked_at
+            .unwrap_or(self.created_at)
+            .saturating_add(LINK_TTL_SECS)
+    }
+
+    fn pairing(&self, secret: &[u8], id: &str) -> Pairing {
+        match (&self.share, &self.value) {
+            (Some(share), Some(value)) => Pairing::Asking(Asking {
+                code: auth::pairing_code(secret, id, share, value),
+                expires_at: self.expires_at(),
+                contested: self.contested,
+                model: self.model.clone(),
+            }),
+            _ => Pairing::Waiting {
+                expires_at: self.expires_at(),
+            },
+        }
+    }
+}
+
+const ROW_SELECT: &str =
+    "SELECT d.id, d.name, d.created_at, d.last_seen, d.history_cursor, d.secret,
+        p.device_id IS NOT NULL, p.created_at, p.share, p.value, p.asked_at, p.contested, p.model
+     FROM devices d LEFT JOIN pending_links p ON p.device_id = d.id";
+
+fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    let id: String = row.get(0)?;
+    let secret = Zeroizing::new(row.get::<_, Vec<u8>>(5)?);
+    let pending = if row.get::<_, bool>(6)? {
+        Some(PendingRow {
+            created_at: row.get(7)?,
+            share: row.get(8)?,
+            value: row.get(9)?,
+            asked_at: row.get(10)?,
+            contested: row.get(11)?,
+            model: row.get(12)?,
+        })
+    } else {
+        None
+    };
+    let pairing = pending
+        .as_ref()
+        .map_or(Pairing::Linked, |pending| pending.pairing(&secret, &id));
+    Ok(Row {
+        device: Device {
+            id,
+            name: row.get(1)?,
+            created_at: row.get(2)?,
+            last_seen: row.get(3)?,
+            history_cursor: row.get(4)?,
+            pairing,
+        },
+        secret,
+        pending,
+    })
 }
 
 /// A device just paired, with the secret its pairing link carries.
@@ -173,8 +326,23 @@ impl Sidecar {
         }
         // The Mac opens the file every few seconds; a current file is only read.
         if version < SCHEMA_VERSION {
-            conn.execute_batch(SCHEMA)?;
-            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+            // One writer migrates; another opening at once waits, then finds
+            // the columns there.
+            let transaction = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+            transaction.execute_batch(SCHEMA)?;
+            let present: HashSet<String> = transaction
+                .prepare("SELECT name FROM pragma_table_info('pending_links')")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (column, declaration) in PENDING_COLUMNS {
+                if !present.contains(column) {
+                    transaction.execute_batch(&format!(
+                        "ALTER TABLE pending_links ADD COLUMN {column} {declaration}"
+                    ))?;
+                }
+            }
+            transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+            transaction.commit()?;
         }
         Ok(Self { conn })
     }
@@ -225,9 +393,9 @@ impl Sidecar {
         self.insert_device(name, now)
     }
 
-    /// Pairs a new device that counts as linked only once it signs its first
-    /// request, and is refused and removed if it has not within
-    /// [`LINK_TTL_SECS`].
+    /// Pairs a new device that counts as linked only once it asked with its
+    /// code and the owner approved it, and is refused and removed if either
+    /// takes longer than [`LINK_TTL_SECS`].
     pub fn add_pending_device(&self, name: &str, now: i64) -> Result<NewDevice, SidecarError> {
         let transaction = self.conn.unchecked_transaction()?;
         let device = self.insert_device(name, now)?;
@@ -266,25 +434,23 @@ impl Sidecar {
         Ok(NewDevice { id, secret })
     }
 
+    /// Every device with how far its pairing has come. A pairing past its
+    /// time still lists until [`Self::purge_expired_links`] removes it.
     pub fn devices(&self) -> Result<Vec<Device>, SidecarError> {
-        let mut statement = self.conn.prepare(
-            "SELECT id, name, created_at, last_seen, history_cursor,
-                 NOT EXISTS(SELECT 1 FROM pending_links WHERE device_id = devices.id)
-             FROM devices ORDER BY created_at, id",
-        )?;
+        let mut statement = self
+            .conn
+            .prepare(&format!("{ROW_SELECT} ORDER BY d.created_at, d.id"))?;
         let devices = statement
-            .query_map([], |row| {
-                Ok(Device {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    created_at: row.get(2)?,
-                    last_seen: row.get(3)?,
-                    history_cursor: row.get(4)?,
-                    linked: row.get(5)?,
-                })
-            })?
+            .query_map([], |row| read_row(row).map(|row| row.device))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(devices)
+    }
+
+    fn row(&self, id: &str) -> Result<Option<Row>, SidecarError> {
+        Ok(self
+            .conn
+            .query_row(&format!("{ROW_SELECT} WHERE d.id = ?1"), [id], read_row)
+            .optional()?)
     }
 
     pub fn has_devices(&self) -> Result<bool, SidecarError> {
@@ -322,41 +488,127 @@ impl Sidecar {
     /// Where the pairing of device `id` stands at `now`. A pairing found
     /// expired is removed here, so it can never be used after.
     pub fn link_state(&self, id: &str, now: i64) -> Result<LinkState, SidecarError> {
-        let row: Option<Option<i64>> = self
-            .conn
-            .query_row(
-                "SELECT (SELECT created_at FROM pending_links WHERE device_id = devices.id)
-                 FROM devices WHERE id = ?1",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(match row {
-            None => LinkState::Gone,
-            Some(None) => LinkState::Linked,
-            Some(Some(created_at)) => {
-                let expires_at = created_at.saturating_add(LINK_TTL_SECS);
-                if now < expires_at {
-                    LinkState::Waiting { expires_at }
-                } else {
-                    self.revoke(id)?;
-                    LinkState::Expired
-                }
-            }
+        let Some(row) = self.row(id)? else {
+            return Ok(LinkState::Gone);
+        };
+        let Some(pending) = row.pending else {
+            return Ok(LinkState::Linked);
+        };
+        if now >= pending.expires_at() {
+            self.revoke(id)?;
+            return Ok(LinkState::Expired);
+        }
+        Ok(match row.device.pairing {
+            Pairing::Asking(asking) => LinkState::Asking(asking),
+            Pairing::Waiting { expires_at } => LinkState::Waiting { expires_at },
+            Pairing::Linked => LinkState::Linked,
         })
     }
 
-    /// Marks device `id` linked once it has proved its secret; true when it
-    /// was waiting until now.
-    pub fn finish_link(&self, id: &str) -> Result<bool, SidecarError> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM pending_links WHERE device_id = ?1", [id])?
-            > 0)
+    /// A device that scanned its code asks to link with its random `share`
+    /// (already checked by the caller). The first device to ask holds the
+    /// request; another asking with the same code is refused, and the request
+    /// is marked contested so the owner cannot approve it. Asking again with
+    /// the same share answers the same value, so a lost reply is harmless.
+    pub fn ask_to_link(
+        &self,
+        id: &str,
+        share: &str,
+        model: Option<&str>,
+        now: i64,
+    ) -> Result<AskOutcome, SidecarError> {
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let Some(pending) = self.row(id)?.and_then(|row| row.pending) else {
+            return Ok(AskOutcome::NotWaiting);
+        };
+        if now >= pending.expires_at() {
+            self.revoke_in(&transaction, id)?;
+            transaction.commit()?;
+            return Ok(AskOutcome::NotWaiting);
+        }
+        let expires_at = pending.expires_at();
+        let outcome = match (pending.share.as_deref(), pending.value) {
+            (Some(held), Some(value)) if held == share => AskOutcome::Asked { value, expires_at },
+            (Some(_), _) => {
+                transaction.execute(
+                    "UPDATE pending_links SET contested = 1 WHERE device_id = ?1",
+                    [id],
+                )?;
+                AskOutcome::Used
+            }
+            (None, _) => {
+                let value = auth::b64(&auth::random_bytes::<{ auth::SHARE_BYTES }>()?);
+                transaction.execute(
+                    "UPDATE pending_links SET share = ?2, value = ?3, asked_at = ?4, model = ?5
+                     WHERE device_id = ?1",
+                    params![id, share, value, now, model],
+                )?;
+                AskOutcome::Asked {
+                    value,
+                    expires_at: now.saturating_add(LINK_TTL_SECS),
+                }
+            }
+        };
+        transaction.commit()?;
+        Ok(outcome)
     }
 
-    /// Withdraws a pairing nobody has used yet; true when one went. A device
-    /// that already linked stays: removing it is [`Self::revoke`].
+    /// The key a device that asked to link signs with
+    /// ([`auth::linked_secret`]); None when it has not asked.
+    pub fn asking_secret(&self, id: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SidecarError> {
+        let Some(row) = self.row(id)? else {
+            return Ok(None);
+        };
+        Ok(match row.pending {
+            Some(PendingRow {
+                share: Some(share),
+                value: Some(value),
+                ..
+            }) => Some(auth::linked_secret(&row.secret, id, &share, &value)),
+            _ => None,
+        })
+    }
+
+    /// The owner approves the device that asked: from now on it signs with
+    /// its new key and syncs.
+    pub fn approve(&self, id: &str, now: i64) -> Result<ApproveOutcome, SidecarError> {
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let Some(row) = self.row(id)? else {
+            return Ok(ApproveOutcome::NotAsking);
+        };
+        let Some(pending) = row.pending else {
+            return Ok(ApproveOutcome::NotAsking);
+        };
+        if now >= pending.expires_at() {
+            self.revoke_in(&transaction, id)?;
+            transaction.commit()?;
+            return Ok(ApproveOutcome::NotAsking);
+        }
+        let (Some(share), Some(value)) = (pending.share, pending.value) else {
+            return Ok(ApproveOutcome::NotAsking);
+        };
+        if pending.contested {
+            return Ok(ApproveOutcome::Contested);
+        }
+        let key = auth::linked_secret(&row.secret, id, &share, &value);
+        transaction.execute(
+            "UPDATE devices SET secret = ?2 WHERE id = ?1",
+            params![id, key.as_slice()],
+        )?;
+        transaction.execute("DELETE FROM pending_links WHERE device_id = ?1", [id])?;
+        transaction.commit()?;
+        Ok(ApproveOutcome::Approved)
+    }
+
+    fn revoke_in(&self, transaction: &Connection, id: &str) -> Result<(), SidecarError> {
+        transaction.execute("DELETE FROM pending_links WHERE device_id = ?1", [id])?;
+        transaction.execute("DELETE FROM devices WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Withdraws a code, or rejects a device that asked with it, before the
+    /// owner approved it; true when one went. A linked device stays:
+    /// removing it is [`Self::revoke`].
     pub fn cancel_link(&self, id: &str) -> Result<bool, SidecarError> {
         let transaction = self.conn.unchecked_transaction()?;
         let pending =
@@ -368,13 +620,14 @@ impl Sidecar {
         Ok(pending > 0)
     }
 
-    /// Removes every pairing left unused for [`LINK_TTL_SECS`]; returns how
-    /// many went.
+    /// Removes every code left unused, and every request left unapproved,
+    /// for [`LINK_TTL_SECS`]; returns how many went.
     pub fn purge_expired_links(&self, now: i64) -> Result<usize, SidecarError> {
         let cutoff = now.saturating_sub(LINK_TTL_SECS);
         // The hub asks every scan: a read answers when nothing is due.
         let due: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_links WHERE created_at <= ?1)",
+            "SELECT EXISTS(SELECT 1 FROM pending_links
+                 WHERE COALESCE(asked_at, created_at) <= ?1)",
             [cutoff],
             |row| row.get(0),
         )?;
@@ -383,12 +636,12 @@ impl Sidecar {
         }
         let transaction = self.conn.unchecked_transaction()?;
         let removed = transaction.execute(
-            "DELETE FROM devices WHERE id IN
-                 (SELECT device_id FROM pending_links WHERE created_at <= ?1)",
+            "DELETE FROM devices WHERE id IN (SELECT device_id FROM pending_links
+                 WHERE COALESCE(asked_at, created_at) <= ?1)",
             [cutoff],
         )?;
         transaction.execute(
-            "DELETE FROM pending_links WHERE created_at <= ?1
+            "DELETE FROM pending_links WHERE COALESCE(asked_at, created_at) <= ?1
                  OR device_id NOT IN (SELECT id FROM devices)",
             [cutoff],
         )?;
@@ -657,6 +910,25 @@ fn create_private(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The version 3 layout as the app shipped it, for migration tests.
+#[cfg(test)]
+pub(crate) const VERSION_3_SCHEMA: &str = "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+                 CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                     secret BLOB NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER,
+                     history_cursor INTEGER NOT NULL DEFAULT 0) STRICT;
+                 CREATE TABLE tombstones (seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     origin TEXT NOT NULL, kind TEXT NOT NULL, url TEXT NOT NULL DEFAULT '',
+                     start_at INTEGER NOT NULL DEFAULT 0, end_at INTEGER NOT NULL DEFAULT 0,
+                     at INTEGER NOT NULL DEFAULT 0, UNIQUE (kind, url, start_at, end_at, at)) STRICT;
+                 CREATE TABLE peers (mac_id TEXT PRIMARY KEY, mac_profile TEXT,
+                     mac_cursor INTEGER NOT NULL DEFAULT 0, tombstone_cursor INTEGER NOT NULL DEFAULT 0,
+                     local_profile TEXT, local_cursor INTEGER NOT NULL DEFAULT 0,
+                     sent_tombstone_cursor INTEGER NOT NULL DEFAULT 0, last_sync INTEGER) STRICT;
+                 CREATE TABLE echoes (id INTEGER PRIMARY KEY) STRICT;
+                 CREATE TABLE pending_links (device_id TEXT PRIMARY KEY,
+                     created_at INTEGER NOT NULL) STRICT;
+                 PRAGMA user_version = 3;";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,8 +965,19 @@ mod tests {
         assert!(!sidecar.has_devices().unwrap());
     }
 
+    fn share(byte: u8) -> String {
+        auth::b64(&[byte; auth::SHARE_BYTES])
+    }
+
+    fn asking(state: LinkState) -> Asking {
+        match state {
+            LinkState::Asking(asking) => asking,
+            other => panic!("not asking: {other:?}"),
+        }
+    }
+
     #[test]
-    fn a_pending_pairing_links_once_or_expires_after_ten_minutes() {
+    fn a_pairing_waits_for_its_device_then_for_the_owner() {
         let sidecar = Sidecar::in_memory().unwrap();
         let phone = sidecar.add_pending_device("iPhone", 1_000).unwrap();
         let expires_at = 1_000 + LINK_TTL_SECS;
@@ -702,23 +985,94 @@ mod tests {
             sidecar.link_state(&phone.id, 1_000).unwrap(),
             LinkState::Waiting { expires_at }
         );
-        assert!(!sidecar.devices().unwrap()[0].linked);
+        assert!(!sidecar.devices().unwrap()[0].linked());
         assert!(sidecar.has_devices().unwrap(), "a waiting pairing listens");
-        // The device's first signed request links it, once.
-        assert!(sidecar.finish_link(&phone.id).unwrap());
-        assert!(!sidecar.finish_link(&phone.id).unwrap());
+        assert!(sidecar.asking_secret(&phone.id).unwrap().is_none());
+        assert_eq!(
+            sidecar.approve(&phone.id, 1_000).unwrap(),
+            ApproveOutcome::NotAsking,
+            "nothing to approve before the device asks"
+        );
+
+        // The device asks; its request waits ten minutes from now.
+        let AskOutcome::Asked { value, expires_at } = sidecar
+            .ask_to_link(&phone.id, &share(1), Some("iPhone"), 1_100)
+            .unwrap()
+        else {
+            panic!("not asked");
+        };
+        assert_eq!(expires_at, 1_100 + LINK_TTL_SECS);
+        let code = auth::pairing_code(&phone.secret, &phone.id, &share(1), &value);
+        let state = asking(sidecar.link_state(&phone.id, 1_100).unwrap());
+        assert_eq!(
+            state,
+            Asking {
+                code: code.clone(),
+                expires_at,
+                contested: false,
+                model: Some("iPhone".into())
+            }
+        );
+        assert_eq!(
+            sidecar.devices().unwrap()[0].pairing,
+            Pairing::Asking(state)
+        );
+        // Asking again with the same share is the same request.
+        assert_eq!(
+            sidecar
+                .ask_to_link(&phone.id, &share(1), None, 1_200)
+                .unwrap(),
+            AskOutcome::Asked {
+                value: value.clone(),
+                expires_at
+            }
+        );
+        let key = auth::linked_secret(&phone.secret, &phone.id, &share(1), &value);
+        assert_eq!(
+            sidecar
+                .asking_secret(&phone.id)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            key.as_slice()
+        );
+
+        // Approved: the device signs with its new key and never expires.
+        assert_eq!(
+            sidecar.approve(&phone.id, 1_200).unwrap(),
+            ApproveOutcome::Approved
+        );
         assert_eq!(
             sidecar.link_state(&phone.id, expires_at + 1).unwrap(),
-            LinkState::Linked,
-            "a linked device never expires"
+            LinkState::Linked
         );
-        assert!(sidecar.devices().unwrap()[0].linked);
+        assert_eq!(
+            sidecar
+                .device_secret(&phone.id)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            key.as_slice(),
+            "the secret the code carried no longer signs"
+        );
+        assert!(sidecar.devices().unwrap()[0].linked());
         assert!(
             !sidecar.cancel_link(&phone.id).unwrap(),
             "a linked device stays"
         );
+        assert_eq!(
+            sidecar
+                .ask_to_link(&phone.id, &share(1), None, 1_300)
+                .unwrap(),
+            AskOutcome::NotWaiting
+        );
+    }
 
+    #[test]
+    fn a_code_or_request_left_ten_minutes_goes() {
+        let sidecar = Sidecar::in_memory().unwrap();
         let pad = sidecar.add_pending_device("iPad", 1_000).unwrap();
+        let expires_at = 1_000 + LINK_TTL_SECS;
         assert_eq!(
             sidecar.link_state(&pad.id, expires_at - 1).unwrap(),
             LinkState::Waiting { expires_at }
@@ -732,8 +1086,154 @@ mod tests {
             sidecar.link_state(&pad.id, expires_at).unwrap(),
             LinkState::Gone
         );
-        // The name is free again.
-        sidecar.add_pending_device("iPad", 2_000).unwrap();
+        // The name is free again; a request nobody approves goes the same way.
+        let again = sidecar.add_pending_device("iPad", 2_000).unwrap();
+        sidecar
+            .ask_to_link(&again.id, &share(1), None, 2_500)
+            .unwrap();
+        let asked_until = 2_500 + LINK_TTL_SECS;
+        assert!(matches!(
+            sidecar.link_state(&again.id, asked_until - 1).unwrap(),
+            LinkState::Asking(_)
+        ));
+        assert_eq!(
+            sidecar.approve(&again.id, asked_until).unwrap(),
+            ApproveOutcome::NotAsking
+        );
+        assert!(sidecar.device_secret(&again.id).unwrap().is_none());
+        // A code past its time takes no request.
+        let late = sidecar.add_pending_device("late", 3_000).unwrap();
+        assert_eq!(
+            sidecar
+                .ask_to_link(&late.id, &share(1), None, 3_000 + LINK_TTL_SECS)
+                .unwrap(),
+            AskOutcome::NotWaiting
+        );
+        assert!(sidecar.device_secret(&late.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_second_device_asking_with_the_same_code_is_refused_and_blocks_approval() {
+        let sidecar = Sidecar::in_memory().unwrap();
+        let phone = sidecar.add_pending_device("iPhone", 1_000).unwrap();
+        let pad = sidecar.add_pending_device("iPad", 1_000).unwrap();
+        let AskOutcome::Asked {
+            value: phone_value, ..
+        } = sidecar
+            .ask_to_link(&phone.id, &share(1), None, 1_010)
+            .unwrap()
+        else {
+            panic!("not asked");
+        };
+        let AskOutcome::Asked {
+            value: pad_value, ..
+        } = sidecar
+            .ask_to_link(&pad.id, &share(1), None, 1_020)
+            .unwrap()
+        else {
+            panic!("not asked");
+        };
+        assert_ne!(phone_value, pad_value, "each request has its own value");
+        let phone_code = asking(sidecar.link_state(&phone.id, 1_030).unwrap()).code;
+        let pad_code = asking(sidecar.link_state(&pad.id, 1_030).unwrap()).code;
+        assert_ne!(
+            phone_code, pad_code,
+            "two waiting devices never share a code"
+        );
+
+        // Someone else uses the iPhone's code: refused, and it cannot be approved.
+        assert_eq!(
+            sidecar
+                .ask_to_link(&phone.id, &share(9), None, 1_040)
+                .unwrap(),
+            AskOutcome::Used
+        );
+        assert!(asking(sidecar.link_state(&phone.id, 1_050).unwrap()).contested);
+        assert_eq!(
+            sidecar.approve(&phone.id, 1_050).unwrap(),
+            ApproveOutcome::Contested
+        );
+        // The iPad is untouched; rejecting the iPhone removes it at once.
+        assert_eq!(
+            sidecar.approve(&pad.id, 1_050).unwrap(),
+            ApproveOutcome::Approved
+        );
+        assert!(sidecar.cancel_link(&phone.id).unwrap());
+        assert_eq!(
+            sidecar.link_state(&phone.id, 1_050).unwrap(),
+            LinkState::Gone
+        );
+        assert_eq!(
+            sidecar.link_state(&pad.id, 1_050).unwrap(),
+            LinkState::Linked
+        );
+    }
+
+    #[test]
+    fn devices_linked_in_version_3_stay_linked_with_their_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::SIDECAR_FILE);
+        let secret = [5u8; SECRET_BYTES];
+        {
+            // The version 3 layout as the app shipped it, with one linked
+            // device and one code still waiting.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(VERSION_3_SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO devices(id, name, secret, created_at, last_seen, history_cursor)
+                 VALUES ('linked-id', 'iPhone', ?1, 10, 50, 7)",
+                [secret.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO devices(id, name, secret, created_at) VALUES ('waiting-id', 'iPad', ?1, 100)",
+                [[6u8; SECRET_BYTES].as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pending_links(device_id, created_at) VALUES ('waiting-id', 100)",
+                [],
+            )
+            .unwrap();
+        }
+        let sidecar = Sidecar::open(dir.path()).unwrap();
+        let version: i64 = sidecar
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(
+            sidecar.link_state("linked-id", 1_000_000).unwrap(),
+            LinkState::Linked,
+            "a device linked before approval existed counts as approved"
+        );
+        assert_eq!(
+            sidecar
+                .device_secret("linked-id")
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            secret.as_slice(),
+            "its secret is untouched, so it signs as before"
+        );
+        let listed = sidecar.devices().unwrap();
+        assert!(listed[0].linked() && listed[0].last_seen == Some(50));
+        assert_eq!(listed[0].history_cursor, 7);
+        assert_eq!(
+            sidecar.link_state("waiting-id", 200).unwrap(),
+            LinkState::Waiting {
+                expires_at: 100 + LINK_TTL_SECS
+            }
+        );
+        assert!(matches!(
+            sidecar
+                .ask_to_link("waiting-id", &share(1), None, 200)
+                .unwrap(),
+            AskOutcome::Asked { .. }
+        ));
+        drop(sidecar);
+        // Opening again migrates nothing twice.
+        Sidecar::open(dir.path()).unwrap();
     }
 
     #[test]
@@ -755,11 +1255,25 @@ mod tests {
             .add_pending_device("fresh", 100 + LINK_TTL_SECS)
             .unwrap();
         let linked = sidecar.add_device("linked", 0).unwrap();
+        // Made as long ago as "old", but asked since: its own ten minutes run.
+        let asked = sidecar.add_pending_device("asked", 100).unwrap();
+        sidecar
+            .ask_to_link(&asked.id, &share(1), None, 100 + LINK_TTL_SECS - 1)
+            .unwrap();
         assert_eq!(sidecar.purge_expired_links(100 + LINK_TTL_SECS).unwrap(), 1);
         assert!(sidecar.device_secret(&old.id).unwrap().is_none());
         assert!(sidecar.device_secret(&fresh.id).unwrap().is_some());
+        assert!(sidecar.device_secret(&asked.id).unwrap().is_some());
         assert!(sidecar.device_secret(&linked.id).unwrap().is_some());
-        assert_eq!(pending(&sidecar), 1);
+        assert_eq!(pending(&sidecar), 2);
+        assert_eq!(
+            sidecar
+                .purge_expired_links(100 + 2 * LINK_TTL_SECS)
+                .unwrap(),
+            2,
+            "both past their own ten minutes"
+        );
+        sidecar.add_pending_device("fresh", 1_000).unwrap();
 
         assert_eq!(sidecar.revoke("fresh").unwrap(), 1);
         assert_eq!(pending(&sidecar), 0);
@@ -788,7 +1302,7 @@ mod tests {
                 .unwrap(),
             LinkState::Linked
         );
-        assert!(again.devices().unwrap()[0].linked);
+        assert!(again.devices().unwrap()[0].linked());
         again.add_pending_device("ipad", 20).unwrap();
     }
 

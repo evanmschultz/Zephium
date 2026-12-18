@@ -50,6 +50,36 @@ pub struct SyncStatus {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac_name: Option<String>,
+    /// A pairing the person confirmed that the Mac has not approved yet, or
+    /// one that just ended unapproved. `paired` stays false for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<PairingStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PairingStage {
+    /// Asking the Mac; no code yet.
+    Asking,
+    /// The code shows; the owner approves or rejects it on the Mac.
+    Waiting,
+    /// Rejected, expired or refused: the pairing is forgotten.
+    Ended,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingStatus {
+    pub stage: PairingStage,
+    pub mac_name: String,
+    /// The six digits, spaced: "472 915".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// What the person reads now.
+    pub message: String,
+    /// Why the last ask did not reach the Mac, while it goes on asking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

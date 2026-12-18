@@ -20,7 +20,10 @@ use crate::history::{self, ProfileError};
 use crate::http::{self, HttpError};
 use crate::sidecar::{Origins, Peer, Sidecar, SidecarError, LOCAL_ORIGIN, MAC_ORIGIN};
 use crate::tailnet;
-use crate::wire::{self, Hello, MacSession, SyncRequest, SyncResponse, Tombstone, WIRE_VERSION};
+use crate::wire::{
+    self, Hello, LinkRequest, MacSession, NotApproved, SyncRequest, SyncResponse, Tombstone,
+    WIRE_VERSION,
+};
 use crate::SharedStore;
 
 /// The link scheme `zephium-sync pair` prints.
@@ -200,6 +203,63 @@ impl PairingLink {
     pub(crate) fn secret(&self) -> &[u8] {
         &self.secret
     }
+
+    /// The six digits this device shows while the owner approves it, from
+    /// its `share` and the Mac's `value` ([`auth::pairing_code`]).
+    pub fn pairing_code(&self, share: &str, value: &str) -> String {
+        auth::pairing_code(&self.secret, &self.device_id, share, value)
+    }
+
+    /// The same link with the key this device signs with once it asked to
+    /// link with `share` and the Mac answered `value`
+    /// ([`auth::linked_secret`]). It is the link kept once approved.
+    pub fn linked(&self, share: &str, value: &str) -> Self {
+        Self {
+            secret: auth::linked_secret(&self.secret, &self.device_id, share, value),
+            ..self.clone()
+        }
+    }
+}
+
+/// A new random share for asking to link.
+pub fn new_share() -> Result<String, RandomError> {
+    Ok(auth::b64(&auth::random_bytes::<{ auth::SHARE_BYTES }>()?))
+}
+
+/// The Mac's answer to a request to link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    /// The Mac's half of the code and the key.
+    pub value: String,
+    /// When the request stops waiting, in Unix seconds.
+    pub expires_at: Option<i64>,
+}
+
+/// Asks the Mac to link this device, signed with the secret the code
+/// carried. `share` is this device's random share ([`new_share`]); `model`
+/// says what it is, such as "iPhone". Asking again with the same share
+/// answers the same value.
+pub fn ask_to_link(
+    link: &PairingLink,
+    share: &str,
+    model: Option<&str>,
+) -> Result<Asked, SyncError> {
+    let request = LinkRequest {
+        wire: WIRE_VERSION,
+        device_id: link.device_id.clone(),
+        share: share.to_owned(),
+        model: model.map(str::to_owned),
+    };
+    request.validate()?;
+    let body = wire::encode(&request)?;
+    match Connection::new(link).exchange("POST", "/v1/link", &body) {
+        Err(SyncError::NotApproved {
+            value: Some(value),
+            expires_at,
+        }) => Ok(Asked { value, expires_at }),
+        Err(SyncError::NotApproved { value: None, .. }) | Ok(_) => Err(SyncError::Protocol),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -208,6 +268,15 @@ pub enum SyncError {
     Unreachable,
     #[error("the Mac no longer accepts this device; pair it again")]
     Unauthorized,
+    /// The owner has not approved this device on the Mac yet. `value` is the
+    /// Mac's half of the code, in its answer to the request to link.
+    #[error("the Mac has not approved this device yet")]
+    NotApproved {
+        value: Option<String>,
+        expires_at: Option<i64>,
+    },
+    #[error("another device already used this code; show a new code on your Mac")]
+    CodeUsed,
     #[error("the Mac has sync turned off")]
     MacSyncOff,
     #[error("the Mac could not sync now (HTTP {0})")]
@@ -548,7 +617,9 @@ impl<'a> Connection<'a> {
         let mut reader = BufReader::new(http::DeadlineStream::new(&stream, deadline, IO_TIMEOUT));
         let (status, reply_head, reply) = read_reply(&mut reader, deadline)?;
         match status {
-            200 => {}
+            // A refusal for a device not approved yet is signed like a reply:
+            // it is checked before it is believed.
+            200 | 403 | 409 => {}
             401 => return Err(SyncError::Unauthorized),
             503 if reply.as_slice() == crate::hub::SYNC_OFF_BODY => {
                 return Err(SyncError::MacSyncOff)
@@ -574,7 +645,19 @@ impl<'a> Connection<'a> {
         if !genuine {
             return Err(SyncError::Protocol);
         }
-        Ok(reply)
+        match status {
+            403 => {
+                let refusal: NotApproved = wire::decode(&reply)?;
+                refusal.validate()?;
+                Err(SyncError::NotApproved {
+                    value: refusal.value,
+                    expires_at: refusal.expires_at,
+                })
+            }
+            409 if reply.as_slice() == crate::hub::CODE_USED_BODY => Err(SyncError::CodeUsed),
+            409 => Err(SyncError::MacFailed(409)),
+            _ => Ok(reply),
+        }
     }
 }
 

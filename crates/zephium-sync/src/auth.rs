@@ -10,6 +10,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{digest, hmac};
+use zeroize::Zeroizing;
 
 pub const HEADER_DEVICE: &str = "x-zs-device";
 pub const HEADER_TS: &str = "x-zs-ts";
@@ -27,6 +28,11 @@ pub const SECRET_BYTES: usize = 32;
 pub const ID_BYTES: usize = 16;
 /// Bytes of a request nonce before encoding.
 pub const NONCE_BYTES: usize = 16;
+/// Bytes of the random share a phone adds when it asks to link, and of the
+/// random value the Mac answers with, before encoding.
+pub const SHARE_BYTES: usize = 16;
+/// Digits of the code both screens show while the owner approves a device.
+pub const CODE_DIGITS: usize = 6;
 /// Signatures remembered for replay refusal; past this the oldest go.
 const MAX_REMEMBERED_SIGNATURES: usize = 4096;
 
@@ -130,9 +136,108 @@ impl ReplayGuard {
     }
 }
 
+/// What the device key and the pairing code are derived from: a label, the
+/// device id, the phone's share and the Mac's value, each as sent (base64).
+fn pairing_input(label: &str, device_id: &str, share: &str, value: &str) -> Vec<u8> {
+    format!("{label}\n{device_id}\n{share}\n{value}").into_bytes()
+}
+
+/// The code both sides show while the owner approves a device:
+///
+/// ```text
+/// tag  = HMAC-SHA256(link secret, "zephium-sync pairing code v1\n" device_id "\n" share "\n" value)
+/// code = big-endian u32 of tag[0..4] mod 1_000_000, as six digits
+/// ```
+///
+/// `share` is the phone's random share and `value` the Mac's random value,
+/// both URL-safe base64 as they travel. The phone and the Mac compute it
+/// apart; equal codes show both sides hold the same secret, share and value.
+pub fn pairing_code(link_secret: &[u8], device_id: &str, share: &str, value: &str) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, link_secret);
+    let tag = hmac::sign(
+        &key,
+        &pairing_input("zephium-sync pairing code v1", device_id, share, value),
+    );
+    let mut first = [0u8; 4];
+    first.copy_from_slice(&tag.as_ref()[..4]);
+    format!("{:06}", u32::from_be_bytes(first) % 1_000_000)
+}
+
+/// A six-digit code as people read it: `472 915`.
+pub fn spaced_code(code: &str) -> String {
+    match (code.get(..3), code.get(3..)) {
+        (Some(head), Some(tail)) if code.len() == CODE_DIGITS => format!("{head} {tail}"),
+        _ => code.to_owned(),
+    }
+}
+
+/// The secret an approved device signs with from then on:
+/// `HMAC-SHA256(link secret, "zephium-sync device key v1\n" device_id "\n"
+/// share "\n" value)`. The share crossed the tailnet only, never the QR
+/// code, so a person who saw the code alone cannot sign as the device.
+pub fn linked_secret(
+    link_secret: &[u8],
+    device_id: &str,
+    share: &str,
+    value: &str,
+) -> Zeroizing<Vec<u8>> {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, link_secret);
+    let tag = hmac::sign(
+        &key,
+        &pairing_input("zephium-sync device key v1", device_id, share, value),
+    );
+    Zeroizing::new(tag.as_ref().to_vec())
+}
+
+/// Whether `text` is a share or value as sent: base64 of [`SHARE_BYTES`].
+pub fn valid_share(text: &str) -> bool {
+    text.len() <= 64 && unb64(text).is_some_and(|bytes| bytes.len() == SHARE_BYTES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A known answer, computed apart from this code (Python's `hmac`
+    /// module); the phone's tests hold the same vector.
+    #[test]
+    fn the_pairing_code_and_device_key_match_their_known_answers() {
+        let secret = [7u8; SECRET_BYTES];
+        let share = b64(&[1u8; SHARE_BYTES]);
+        let value = b64(&[2u8; SHARE_BYTES]);
+        assert_eq!(share, "AQEBAQEBAQEBAQEBAQEBAQ");
+        assert_eq!(value, "AgICAgICAgICAgICAgICAg");
+        assert_eq!(
+            pairing_code(&secret, "device-1", &share, &value),
+            KNOWN_CODE
+        );
+        assert_eq!(
+            b64(&linked_secret(&secret, "device-1", &share, &value)),
+            KNOWN_KEY
+        );
+        assert_eq!(spaced_code("472915"), "472 915");
+        assert_eq!(spaced_code("12"), "12");
+        // Every part changes the code.
+        let other = b64(&[3u8; SHARE_BYTES]);
+        for (name, code) in [
+            (
+                "secret",
+                pairing_code(&[8u8; SECRET_BYTES], "device-1", &share, &value),
+            ),
+            ("device", pairing_code(&secret, "device-2", &share, &value)),
+            ("share", pairing_code(&secret, "device-1", &other, &value)),
+            ("value", pairing_code(&secret, "device-1", &share, &other)),
+        ] {
+            assert_ne!(code, KNOWN_CODE, "{name}");
+            assert_eq!(code.len(), CODE_DIGITS, "{name}");
+        }
+        assert!(valid_share(&share));
+        assert!(!valid_share("AQEB"));
+        assert!(!valid_share("not base64!"));
+    }
+
+    const KNOWN_CODE: &str = "048109";
+    const KNOWN_KEY: &str = "BXYcJTAYcSJW4lIlUnQ6N8fxrnTMRpRcar7aX5HDhNM";
 
     /// A case name, then the secret, method, path, time, nonce and body.
     type SignedParts<'a> = (&'a str, &'a [u8], &'a str, &'a str, i64, &'a str, &'a [u8]);

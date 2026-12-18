@@ -162,9 +162,38 @@ describe("MobileController", () => {
     app.dispose();
   });
 
+  it("is not paired until the Mac approves, and shows the code meanwhile", async () => {
+    const { app, transport } = await started();
+    expect(await app.pair("zephium-sync://pair?v=1&host=mac.ts.net&secret=s3")).toBe(true);
+    expect(app.state.sync.paired).toBe(false);
+    expect(app.state.sync.pairing?.stage).toBe("waiting");
+    expect(app.state.sync.pairing?.code).toBe("472 915");
+    expect(app.sheet).toBe("settings");
+    expect(commands(transport)).not.toContain("sync_now");
+    transport.approve();
+    await settle();
+    expect(app.state.sync.paired).toBe(true);
+    expect(app.state.sync.pairing ?? null).toBeNull();
+  });
+
+  it("forgets a pairing the Mac did not approve, and a cancelled one", async () => {
+    const { app, transport } = await started();
+    await app.pair("zephium-sync://pair?v=1&host=mac.ts.net&secret=s3");
+    transport.endPairing("Your Mac did not approve this device, so it is not paired.");
+    await settle();
+    expect(app.state.sync.paired).toBe(false);
+    expect(app.state.sync.pairing?.stage).toBe("ended");
+    await app.cancelPairing();
+    expect(app.state.sync.pairing ?? null).toBeNull();
+    await app.scan();
+    expect(commands(transport)).toContain("sync_scan");
+  });
+
   it("pairs, syncs, reads the Mac on demand and unpairs", async () => {
     const { app, transport } = await started({ now: () => 1_700_000_000 });
     expect(await app.pair("zephium-sync://pair?v=1&host=mac.ts.net&secret=s3")).toBe(true);
+    transport.approve();
+    await settle();
     expect(app.state.sync.paired).toBe(true);
     expect(commands(transport)).not.toContain("mac_session");
     await app.syncNow();

@@ -5,7 +5,7 @@
 use tauri::{AppHandle, Manager};
 
 use super::pages::{self, PageAction};
-use super::{emit_state, sync, Shared};
+use super::{approval, emit_state, sync, Shared};
 use crate::backend;
 use crate::contract::{HistoryEntry, MacSession, Settings, SyncStatus};
 use crate::input;
@@ -162,21 +162,23 @@ pub(crate) fn set_sync_enabled(app: &AppHandle, enabled: bool) {
     }
 }
 
+/// Starts pairing with the link the person confirmed: the phone asks the
+/// Mac, shows the code, and is paired only once the Mac approves it.
 pub(crate) fn pair(app: &AppHandle, text: &str) -> Reply<()> {
     let shared = app.state::<Shared>();
     let files = shared.files().ok_or(HISTORY_NOT_OPEN)?;
-    let link = files.pair(text)?;
-    {
-        let mut model = shared.model();
-        let enabled = model.sync.enabled;
-        model.sync = backend::sync_status(Some(&link), enabled, None, None);
-    }
-    emit_state(app);
-    shared.sync.trigger(Trigger::Paired);
+    let pending = files.begin_pairing(text, zephium_sync::auth::now_unix())?;
+    approval::start(app, &pending);
     Ok(())
 }
 
+/// Forgets a pairing that waits for the Mac's approval, or one that ended.
+pub(crate) fn cancel_pairing(app: &AppHandle) -> Reply<()> {
+    approval::cancel(app)
+}
+
 pub(crate) fn unpair(app: &AppHandle) -> Reply<()> {
+    approval::cancel(app)?;
     let shared = app.state::<Shared>();
     if let Some(files) = shared.files() {
         files.unpair().map_err(|error| error.to_string())?;

@@ -135,6 +135,18 @@ pub(crate) fn sync_unpair(app: AppHandle) -> Reply<()> {
     ops::unpair(&app)
 }
 
+/// Forgets a pairing that waits for the Mac's approval, or one that ended.
+#[tauri::command]
+pub(crate) fn sync_pairing_cancel(app: AppHandle) -> Reply<()> {
+    ops::cancel_pairing(&app)
+}
+
+/// Opens the camera scanner for the code the Mac shows.
+#[tauri::command]
+pub(crate) fn sync_scan(app: AppHandle) {
+    super::scanner::open(&app);
+}
+
 #[tauri::command]
 pub(crate) async fn sync_now(app: AppHandle) -> Reply<SyncStatus> {
     blocking(move || ops::sync_now(&app)).await

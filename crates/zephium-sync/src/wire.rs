@@ -194,6 +194,76 @@ pub struct MacSession {
     pub spaces: Vec<MacSpace>,
 }
 
+/// Longest device model a phone names when it asks to link.
+pub const MAX_MODEL_CHARS: usize = 32;
+
+/// `POST /v1/link`: a phone that scanned a code asks to link, with its
+/// random share of the key it will sign with once the owner approves it.
+/// Signed with the secret the code carried.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRequest {
+    pub wire: u32,
+    pub device_id: String,
+    /// [`SHARE_BYTES`](crate::auth::SHARE_BYTES) random bytes, base64.
+    pub share: String,
+    /// What the phone is, as UIKit names it ("iPhone", "iPad"), so the Mac
+    /// can say which device asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl LinkRequest {
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.wire != WIRE_VERSION {
+            return Err(WireError::Version);
+        }
+        let model_ok = self.model.as_deref().is_none_or(|model| {
+            !model.is_empty()
+                && model.chars().count() <= MAX_MODEL_CHARS
+                && !model.chars().any(char::is_control)
+        });
+        if !valid_id(&self.device_id) || !crate::auth::valid_share(&self.share) || !model_ok {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// The signed body of the Mac's answer (HTTP 403) to a device the owner has
+/// not approved yet. No history goes either way until then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotApproved {
+    /// Always `"not_approved"`.
+    pub error: String,
+    /// The Mac's random value, in the answer to `POST /v1/link`: with the
+    /// phone's share it makes the code and the device key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// When the request stops waiting, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+impl NotApproved {
+    pub const ERROR: &'static str = "not_approved";
+
+    pub fn new(value: Option<String>, expires_at: Option<i64>) -> Self {
+        Self {
+            error: Self::ERROR.to_owned(),
+            value,
+            expires_at,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.error != Self::ERROR || !self.value.as_deref().is_none_or(crate::auth::valid_share)
+        {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum WireError {
     #[error("message is too large")]
@@ -338,6 +408,74 @@ mod tests {
             visits: vec![visit("https://a.example/", 10)],
             tombstones: vec![],
         }
+    }
+
+    #[test]
+    fn link_requests_and_refusals_keep_their_bounds() {
+        let share = crate::auth::b64(&[1u8; crate::auth::SHARE_BYTES]);
+        let ok = LinkRequest {
+            wire: WIRE_VERSION,
+            device_id: "device_1".into(),
+            share: share.clone(),
+            model: Some("iPad".into()),
+        };
+        assert!(ok.validate().is_ok());
+        let bad = [
+            (
+                "wire",
+                LinkRequest {
+                    wire: 2,
+                    ..ok.clone()
+                },
+            ),
+            (
+                "device",
+                LinkRequest {
+                    device_id: "a b".into(),
+                    ..ok.clone()
+                },
+            ),
+            (
+                "short share",
+                LinkRequest {
+                    share: "AQEB".into(),
+                    ..ok.clone()
+                },
+            ),
+            (
+                "empty model",
+                LinkRequest {
+                    model: Some(String::new()),
+                    ..ok.clone()
+                },
+            ),
+            (
+                "long model",
+                LinkRequest {
+                    model: Some("x".repeat(MAX_MODEL_CHARS + 1)),
+                    ..ok.clone()
+                },
+            ),
+            (
+                "control model",
+                LinkRequest {
+                    model: Some("i\nPad".into()),
+                    ..ok.clone()
+                },
+            ),
+        ];
+        for (name, request) in bad {
+            assert!(request.validate().is_err(), "{name}");
+        }
+        assert!(NotApproved::new(Some(share), Some(5)).validate().is_ok());
+        assert!(NotApproved::new(None, None).validate().is_ok());
+        assert!(NotApproved::new(Some("x".into()), None).validate().is_err());
+        let wrong = NotApproved {
+            error: "other".into(),
+            value: None,
+            expires_at: None,
+        };
+        assert!(wrong.validate().is_err());
     }
 
     #[test]

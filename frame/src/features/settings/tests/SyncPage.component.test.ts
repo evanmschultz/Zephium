@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { render } from "vitest-browser-svelte";
-import { page } from "vitest/browser";
-import type { SyncLinkStart, SyncStatus } from "$shared/ipc/bindings";
+import { page, userEvent } from "vitest/browser";
+import type {
+  SyncLinkRequest,
+  SyncLinkStart,
+  SyncLinkState,
+  SyncStatus,
+} from "$shared/ipc/bindings";
 import SyncPage from "../components/sections/SyncPage.svelte";
 
 const LINK =
@@ -13,6 +18,7 @@ const native = vi.hoisted(() => ({
   start: vi.fn(),
   state: vi.fn(),
   cancel: vi.fn(async (_id: string) => true),
+  approve: vi.fn(),
   remove: vi.fn(async (_id: string) => true),
   modal: vi.fn(async (_open: boolean) => {}),
 }));
@@ -25,6 +31,7 @@ vi.mock("$shared/ipc/bindings", async () => {
     syncLinkStart: native.start,
     syncLinkState: native.state,
     syncLinkCancel: native.cancel,
+    syncLinkApprove: native.approve,
     syncDeviceRemove: native.remove,
     chromeModal: native.modal,
   });
@@ -37,6 +44,7 @@ function status(overrides: Partial<SyncStatus> = {}): SyncStatus {
     tailscale: "connected",
     mac_name: "mac.tail.ts.net",
     devices: [{ id: "dev-iphone", name: "iPhone", last_seen: Math.floor(Date.now() / 1000) - 300 }],
+    requests: [],
     suggested_name: "iPad",
     full: false,
     ...overrides,
@@ -55,10 +63,27 @@ const code: SyncLinkStart = {
   },
 };
 
+const asking = (overrides: Partial<SyncLinkRequest> = {}): SyncLinkRequest => ({
+  id: "dev-ipad",
+  name: "iPad",
+  code: "472 915",
+  model: "iPad",
+  contested: false,
+  expires_at: Math.floor(Date.now() / 1000) + 600,
+  ...overrides,
+});
+
+const waiting: SyncLinkState = { state: "waiting" };
+const asks = (overrides: Partial<SyncLinkRequest> = {}): SyncLinkState => ({
+  state: "asking",
+  request: asking(overrides),
+});
+
 beforeEach(() => {
   native.status.mockResolvedValue(status());
   native.start.mockResolvedValue(code);
-  native.state.mockResolvedValue("waiting");
+  native.state.mockResolvedValue(waiting);
+  native.approve.mockResolvedValue("approved");
 });
 afterEach(() => vi.clearAllMocks());
 
@@ -90,7 +115,7 @@ test("without Tailscale the page says what to do and linking waits", async () =>
   expect(native.status).toHaveBeenCalledTimes(2);
 });
 
-test("a code shows, waits, and says Linked the moment the device signs in", async () => {
+test("a code shows and waits for the device to scan; nothing reads as linked", async () => {
   await render(SyncPage);
   await linkButton().click();
   const dialog = page.getByRole("dialog");
@@ -101,20 +126,130 @@ test("a code shows, waits, and says Linked the moment the device signs in", asyn
   await expect
     .element(dialog.getByText("Open the Camera on your iPhone or iPad and point it at this code"))
     .toBeVisible();
-  await expect.element(dialog.getByRole("status")).toHaveTextContent("Waiting for the device…");
+  await expect
+    .element(dialog.getByRole("status"))
+    .toHaveTextContent("Waiting for the device to scan…");
   await expect.element(dialog.getByText(/The code works for (10:00|9:5\d)\./u)).toBeVisible();
+  await new Promise((done) => setTimeout(done, 1500));
+  await expect.element(dialog.getByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("heading", { name: "iPad" })).not.toBeInTheDocument();
+  expect(native.approve).not.toHaveBeenCalled();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(native.cancel).toHaveBeenCalledWith("dev-ipad");
+});
+
+test("a device that asks shows its code in the dialog, and Approve links it", async () => {
+  await render(SyncPage);
+  await linkButton().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Show code" }).click();
+  await expect.element(dialog.getByRole("img", { name: "QR code to link iPad" })).toBeVisible();
+
+  native.state.mockResolvedValue(asks());
+  await expect
+    .element(dialog.getByRole("status"), { timeout: 3000 })
+    .toHaveTextContent("iPad asks to link – approve or reject.");
+  await expect.element(dialog.getByText("iPad asks to link.")).toBeVisible();
+  await expect.element(dialog.getByText("Check that it shows this code:")).toBeVisible();
+  await expect.element(dialog.getByLabelText("Code 4 7 2 9 1 5")).toHaveTextContent("472 915");
+  await expect
+    .element(dialog.getByRole("img", { name: "QR code to link iPad" }))
+    .not.toBeInTheDocument();
+  await expect.element(dialog.getByText("Show link instead")).not.toBeInTheDocument();
 
   native.status.mockResolvedValue(
     status({ devices: [...status().devices, { id: "dev-ipad", name: "iPad", last_seen: null }] }),
   );
-  native.state.mockResolvedValue("linked");
-  await expect
-    .element(dialog.getByRole("status"), { timeout: 3000 })
-    .toHaveTextContent("Linked: iPad");
+  await dialog.getByRole("button", { name: "Approve" }).click();
+  expect(native.approve).toHaveBeenCalledWith("dev-ipad");
+  await expect.element(dialog.getByRole("status")).toHaveTextContent("Linked: iPad");
   await expect.element(page.getByRole("heading", { name: "iPad" })).toBeVisible();
-  await expect.element(page.getByText("Never synced")).toBeVisible();
+  await expect.element(page.getByText("Linked, not synced yet")).toBeVisible();
   await expect.element(page.getByRole("dialog"), { timeout: 4000 }).not.toBeInTheDocument();
   expect(native.cancel).not.toHaveBeenCalled();
+});
+
+test("Reject in the dialog refuses the device at once", async () => {
+  await render(SyncPage);
+  await linkButton().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Show code" }).click();
+  native.state.mockResolvedValue(asks());
+  await expect
+    .element(dialog.getByRole("button", { name: "Reject" }), { timeout: 3000 })
+    .toBeVisible();
+  await dialog.getByRole("button", { name: "Reject" }).click();
+  expect(native.cancel).toHaveBeenCalledWith("dev-ipad");
+  expect(native.approve).not.toHaveBeenCalled();
+  await expect.element(dialog.getByRole("status")).toHaveTextContent("Rejected iPad.");
+});
+
+test("a code two devices used cannot be approved", async () => {
+  native.approve.mockResolvedValue("contested");
+  await render(SyncPage);
+  await linkButton().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Show code" }).click();
+  native.state.mockResolvedValue(asks());
+  await expect
+    .element(dialog.getByRole("button", { name: "Approve" }), { timeout: 3000 })
+    .toBeEnabled();
+  await dialog.getByRole("button", { name: "Approve" }).click();
+  await expect.element(dialog.getByRole("alert")).toHaveTextContent("Two devices used this code");
+  await expect.element(dialog.getByRole("button", { name: "Approve" })).toBeDisabled();
+});
+
+test("closing the dialog while a device asks keeps it waiting for approval on the page", async () => {
+  await render(SyncPage);
+  await linkButton().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Show code" }).click();
+  native.status.mockResolvedValue(status({ requests: [asking()] }));
+  native.state.mockResolvedValue(asks());
+  await expect
+    .element(dialog.getByRole("button", { name: "Approve" }), { timeout: 3000 })
+    .toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  expect(native.cancel).not.toHaveBeenCalled();
+  await expect.element(page.getByText("Waiting for your approval")).toBeVisible();
+  await expect.element(page.getByText("Asks to link. Check that it shows 472 915.")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Approve iPad" })).toBeEnabled();
+});
+
+test("the page lists each device that asks, with Approve and Reject", async () => {
+  native.status.mockResolvedValue(
+    status({
+      requests: [
+        asking(),
+        asking({ id: "dev-other", name: "Work iPad", code: "118 204", contested: true }),
+      ],
+    }),
+  );
+  await render(SyncPage);
+  await expect.element(page.getByText("Waiting for your approval")).toBeVisible();
+  await expect.element(page.getByText("Asks to link. Check that it shows 118 204.")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Approve Work iPad" })).toBeDisabled();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("Two devices used this code");
+  // Waiting devices are never listed as linked.
+  await expect.element(page.getByRole("button", { name: "Remove iPad" })).not.toBeInTheDocument();
+
+  native.status.mockResolvedValue(
+    status({
+      devices: [...status().devices, { id: "dev-ipad", name: "iPad", last_seen: null }],
+      requests: [asking({ id: "dev-other", name: "Work iPad", code: "118 204", contested: true })],
+    }),
+  );
+  await page.getByRole("button", { name: "Approve iPad" }).click();
+  expect(native.approve).toHaveBeenCalledWith("dev-ipad");
+  await expect.element(page.getByRole("button", { name: "Remove iPad" })).toBeVisible();
+
+  native.status.mockResolvedValue(
+    status({ devices: [...status().devices, { id: "dev-ipad", name: "iPad", last_seen: null }] }),
+  );
+  await page.getByRole("button", { name: "Reject Work iPad" }).click();
+  expect(native.cancel).toHaveBeenCalledWith("dev-other");
+  await expect.element(page.getByText("Waiting for your approval")).not.toBeInTheDocument();
 });
 
 test("closing the dialog before the device used the code withdraws it", async () => {
@@ -139,7 +274,7 @@ test("a device that cannot scan gets the link behind a disclosure", async () => 
 });
 
 test("an expired code says so and offers a new one", async () => {
-  native.state.mockResolvedValue("expired");
+  native.state.mockResolvedValue({ state: "expired" });
   await render(SyncPage);
   await linkButton().click();
   await page.getByRole("button", { name: "Show code" }).click();
@@ -149,7 +284,7 @@ test("an expired code says so and offers a new one", async () => {
   await expect
     .element(page.getByRole("img", { name: "QR code to link iPad" }))
     .not.toBeInTheDocument();
-  native.state.mockResolvedValue("waiting");
+  native.state.mockResolvedValue(waiting);
   await page.getByRole("button", { name: "Make a new code" }).click();
   await expect.element(page.getByRole("img", { name: "QR code to link iPad" })).toBeVisible();
   expect(native.start).toHaveBeenCalledTimes(2);

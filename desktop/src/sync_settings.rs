@@ -1,6 +1,7 @@
 //! Settings › Sync: how Tailscale stands on this Mac, the sync switch, the
-//! linked iPhones and iPads, and linking a new one by a QR code. The rules
-//! (names, the ten-minute code, linking on first contact) live in
+//! linked iPhones and iPads, and linking a new one by a QR code that the
+//! owner then approves here, after checking both screens show one code. The
+//! rules (names, the ten-minute code and request, the code) live in
 //! `zephium-sync`; these commands read them for the frame.
 //!
 //! A link carries a device secret. It goes to the dialog that shows it and
@@ -10,7 +11,7 @@ use super::*;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use zephium_sync::link::CreateError;
-use zephium_sync::sidecar::{Device, LinkState, Sidecar};
+use zephium_sync::sidecar::{ApproveOutcome, Asking, Device, LinkState, Pairing, Sidecar};
 use zephium_sync::tailnet::{self, Presence};
 
 /// The data folder whose `sync.sqlite` the hub serves; unset where this
@@ -56,6 +57,33 @@ pub(crate) struct SyncDevice {
     pub(crate) last_seen: Option<i64>,
 }
 
+/// A device that asks to link and waits for the owner.
+#[derive(Clone, Debug, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
+pub(crate) struct SyncLinkRequest {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    /// The six digits the device shows too, spaced: "472 915".
+    pub(crate) code: String,
+    /// What the device says it is, such as "iPad".
+    pub(crate) model: Option<String>,
+    /// Two devices used its code: it cannot be approved, only rejected.
+    pub(crate) contested: bool,
+    /// When the request stops waiting, in Unix seconds.
+    #[specta(type = f64)]
+    pub(crate) expires_at: i64,
+}
+
+fn request(id: &str, name: &str, asking: &Asking) -> SyncLinkRequest {
+    SyncLinkRequest {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        code: zephium_sync::auth::spaced_code(&asking.code),
+        model: asking.model.clone(),
+        contested: asking.contested,
+        expires_at: asking.expires_at,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
 pub(crate) struct SyncStatus {
     /// False where this build serves no sync, such as off macOS.
@@ -64,8 +92,11 @@ pub(crate) struct SyncStatus {
     pub(crate) tailscale: SyncTailscale,
     /// This Mac as devices reach it: its MagicDNS name, or an address.
     pub(crate) mac_name: Option<String>,
-    /// Linked devices; a code still waiting for its device is not one.
+    /// Linked (approved) devices; a code still waiting for its device, or a
+    /// device that asks to link, is not one.
     pub(crate) devices: Vec<SyncDevice>,
+    /// Devices that ask to link and wait for the owner's approval.
+    pub(crate) requests: Vec<SyncLinkRequest>,
     /// A name no device has, to offer for the next one.
     pub(crate) suggested_name: String,
     /// Every device slot is taken.
@@ -80,6 +111,7 @@ impl SyncStatus {
             tailscale: SyncTailscale::Missing,
             mac_name: None,
             devices: Vec::new(),
+            requests: Vec::new(),
             suggested_name: String::new(),
             full: false,
         }
@@ -113,11 +145,18 @@ fn view(enabled: bool, devices: &[Device], tailscale: &tailnet::Status) -> SyncS
             .flatten(),
         devices: devices
             .iter()
-            .filter(|device| device.linked)
+            .filter(|device| device.linked())
             .map(|device| SyncDevice {
                 id: device.id.clone(),
                 name: device.name.clone(),
                 last_seen: device.last_seen,
+            })
+            .collect(),
+        requests: devices
+            .iter()
+            .filter_map(|device| match &device.pairing {
+                Pairing::Asking(asking) => Some(request(&device.id, &device.name, asking)),
+                Pairing::Waiting { .. } | Pairing::Linked => None,
             })
             .collect(),
         suggested_name: zephium_sync::link::suggest_name(names),
@@ -289,29 +328,45 @@ pub(crate) async fn sync_link_start(caller: WebviewWindow, name: String) -> Sync
         })
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum SyncLinkState {
-    /// No signed request from the device yet.
+    /// No device has asked with the code yet.
     Waiting,
-    /// The device signed its first request.
+    /// A device asked to link; the owner approves or rejects it.
+    Asking { request: SyncLinkRequest },
+    /// The owner approved the device.
     Linked,
-    /// Unused for ten minutes; the code is gone.
+    /// Unused or unapproved for ten minutes; the code is gone.
     Expired,
-    /// Cancelled, removed or unknown.
+    /// Cancelled, rejected, removed or unknown.
     Gone,
 }
 
-fn link_state(device_id: &str) -> SyncLinkState {
-    let Some(sidecar) = sidecar() else {
-        return SyncLinkState::Gone;
-    };
+fn link_state_of(sidecar: &Sidecar, device_id: &str) -> SyncLinkState {
     match sidecar.link_state(device_id, zephium_sync::auth::now_unix()) {
         Ok(LinkState::Waiting { .. }) => SyncLinkState::Waiting,
+        Ok(LinkState::Asking(asking)) => {
+            let name = sidecar
+                .devices()
+                .ok()
+                .and_then(|devices| devices.into_iter().find(|device| device.id == device_id))
+                .map(|device| device.name)
+                .unwrap_or_default();
+            SyncLinkState::Asking {
+                request: request(device_id, &name, &asking),
+            }
+        }
         Ok(LinkState::Linked) => SyncLinkState::Linked,
         Ok(LinkState::Expired) => SyncLinkState::Expired,
         Ok(LinkState::Gone) | Err(_) => SyncLinkState::Gone,
     }
+}
+
+fn link_state(device_id: &str) -> SyncLinkState {
+    sidecar().map_or(SyncLinkState::Gone, |sidecar| {
+        link_state_of(&sidecar, device_id)
+    })
 }
 
 /// Where the code for `device_id` stands; the dialog asks while it shows.
@@ -326,7 +381,51 @@ pub(crate) async fn sync_link_state(caller: WebviewWindow, device_id: String) ->
         .unwrap_or(SyncLinkState::Gone)
 }
 
-/// Withdraws a code its device has not used; a device that linked stays.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SyncApproval {
+    /// Linked: the device syncs from now on.
+    Approved,
+    /// Two devices used the code; it is not approved.
+    Contested,
+    /// Nothing waits for approval: not asked, expired, rejected or removed.
+    Gone,
+}
+
+fn approval(outcome: ApproveOutcome) -> SyncApproval {
+    match outcome {
+        ApproveOutcome::Approved => SyncApproval::Approved,
+        ApproveOutcome::Contested => SyncApproval::Contested,
+        ApproveOutcome::NotAsking => SyncApproval::Gone,
+    }
+}
+
+fn approve(device_id: &str) -> SyncApproval {
+    let Some(sidecar) = sidecar() else {
+        return SyncApproval::Gone;
+    };
+    let outcome = sidecar
+        .approve(device_id, zephium_sync::auth::now_unix())
+        .map_or(SyncApproval::Gone, approval);
+    rescan();
+    outcome
+}
+
+/// Approves a device that asks to link, once the owner saw it shows the
+/// same code.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn sync_link_approve(caller: WebviewWindow, device_id: String) -> SyncApproval {
+    if !authorize(&caller, CallerPolicy::Main, "sync_link_approve") {
+        return SyncApproval::Gone;
+    }
+    tauri::async_runtime::spawn_blocking(move || approve(&device_id))
+        .await
+        .unwrap_or(SyncApproval::Gone)
+}
+
+/// Withdraws a code its device has not used, or rejects a device that asks
+/// to link; a device that is linked stays.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn sync_link_cancel(caller: WebviewWindow, device_id: String) -> bool {
@@ -370,14 +469,128 @@ mod tests {
     use super::*;
 
     fn device(name: &str, linked: bool, last_seen: Option<i64>) -> Device {
+        let pairing = if linked {
+            Pairing::Linked
+        } else {
+            Pairing::Waiting { expires_at: 600 }
+        };
+        with_pairing(name, pairing, last_seen)
+    }
+
+    fn with_pairing(name: &str, pairing: Pairing, last_seen: Option<i64>) -> Device {
         Device {
             id: format!("id-{name}"),
             name: name.to_owned(),
             created_at: 1,
             last_seen,
             history_cursor: 0,
-            linked,
+            pairing,
         }
+    }
+
+    #[test]
+    fn a_device_that_asks_is_a_request_never_a_linked_device() {
+        let asking = Asking {
+            code: "472915".into(),
+            expires_at: 900,
+            contested: false,
+            model: Some("iPad".into()),
+        };
+        let devices = [
+            device("iPhone", true, None),
+            device("Scanning", false, None),
+            with_pairing("iPad", Pairing::Asking(asking.clone()), None),
+            with_pairing(
+                "Seen twice",
+                Pairing::Asking(Asking {
+                    contested: true,
+                    ..asking
+                }),
+                None,
+            ),
+        ];
+        let status = view(
+            true,
+            &devices,
+            &tailscale(Presence::Connected, None, &["100.64.0.1"]),
+        );
+        assert_eq!(
+            status
+                .devices
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["iPhone"],
+            "only an approved device reads as linked"
+        );
+        assert_eq!(
+            status.requests,
+            [
+                SyncLinkRequest {
+                    id: "id-iPad".into(),
+                    name: "iPad".into(),
+                    code: "472 915".into(),
+                    model: Some("iPad".into()),
+                    contested: false,
+                    expires_at: 900,
+                },
+                SyncLinkRequest {
+                    id: "id-Seen twice".into(),
+                    name: "Seen twice".into(),
+                    code: "472 915".into(),
+                    model: Some("iPad".into()),
+                    contested: true,
+                    expires_at: 900,
+                }
+            ]
+        );
+        assert_eq!(status.suggested_name, "iPhone 2");
+    }
+
+    #[test]
+    fn approvals_say_what_happened() {
+        assert_eq!(approval(ApproveOutcome::Approved), SyncApproval::Approved);
+        assert_eq!(approval(ApproveOutcome::Contested), SyncApproval::Contested);
+        assert_eq!(approval(ApproveOutcome::NotAsking), SyncApproval::Gone);
+        assert_eq!(approve("id"), SyncApproval::Gone, "no hub in tests");
+    }
+
+    #[test]
+    fn the_dialog_reads_every_state_of_a_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = Sidecar::open(dir.path()).unwrap();
+        let now = zephium_sync::auth::now_unix();
+        let made = sidecar.add_pending_device("iPhone", now).unwrap();
+        assert_eq!(link_state_of(&sidecar, &made.id), SyncLinkState::Waiting);
+        let share = zephium_sync::auth::b64(&[1u8; zephium_sync::auth::SHARE_BYTES]);
+        let zephium_sync::sidecar::AskOutcome::Asked { value, expires_at } = sidecar
+            .ask_to_link(&made.id, &share, Some("iPhone"), now)
+            .unwrap()
+        else {
+            panic!("not asked");
+        };
+        let code = zephium_sync::auth::pairing_code(&made.secret, &made.id, &share, &value);
+        assert_eq!(
+            link_state_of(&sidecar, &made.id),
+            SyncLinkState::Asking {
+                request: SyncLinkRequest {
+                    id: made.id.clone(),
+                    name: "iPhone".into(),
+                    code: zephium_sync::auth::spaced_code(&code),
+                    model: Some("iPhone".into()),
+                    contested: false,
+                    expires_at,
+                }
+            }
+        );
+        sidecar.approve(&made.id, now).unwrap();
+        assert_eq!(link_state_of(&sidecar, &made.id), SyncLinkState::Linked);
+        sidecar.revoke(&made.id).unwrap();
+        assert_eq!(link_state_of(&sidecar, &made.id), SyncLinkState::Gone);
+        let late = sidecar
+            .add_pending_device("iPad", now - zephium_sync::sidecar::LINK_TTL_SECS)
+            .unwrap();
+        assert_eq!(link_state_of(&sidecar, &late.id), SyncLinkState::Expired);
     }
 
     fn tailscale(presence: Presence, host: Option<&str>, ips: &[&str]) -> tailnet::Status {

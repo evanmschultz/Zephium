@@ -37,6 +37,10 @@ export type MockTransport = Transport & {
   emit(): void;
   /** Sends a notice as native would, as after a pairing confirmed natively. */
   notify(message: string): void;
+  /** The Mac approves the pairing that waits, as native reports it. */
+  approve(): void;
+  /** The pairing that waits ends unapproved, with native's words. */
+  endPairing(message: string): void;
   snapshot(): State;
 };
 
@@ -248,9 +252,22 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     },
     sync_pair: ({ link }) => {
       if (!link.startsWith("zephium-sync://pair?")) throw new Error("bad link");
-      state.sync = { paired: true, enabled: true, lastSyncAt: null, macName: "MacBook Pro" };
+      state.sync = {
+        ...state.sync,
+        pairing: {
+          stage: "waiting",
+          macName: "MacBook Pro",
+          code: "472 915",
+          message: "Check that your Mac shows 472 915, then click Approve on the Mac.",
+        },
+      };
       emit();
     },
+    sync_pairing_cancel: () => {
+      state.sync = { ...state.sync, pairing: null };
+      emit();
+    },
+    sync_scan: () => undefined,
     sync_unpair: () => {
       state.sync = { paired: false, enabled: false };
       emit();
@@ -300,6 +317,17 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     },
     notify(message) {
       for (const listener of noticeListeners) listener(message);
+    },
+    approve() {
+      state.sync = { paired: true, enabled: true, lastSyncAt: null, macName: "MacBook Pro" };
+      emit();
+    },
+    endPairing(message) {
+      state.sync = {
+        ...state.sync,
+        pairing: { stage: "ended", macName: "MacBook Pro", message },
+      };
+      emit();
     },
     async onNotice(handler) {
       noticeListeners.add(handler);

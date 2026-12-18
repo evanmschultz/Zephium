@@ -63,7 +63,12 @@ export const copy = {
   syncHelp: "History syncs with Zephium on your Mac over Tailscale. Nothing goes through a cloud.",
   pairTitle: "Pair with your Mac",
   pairScan:
-    "On your Mac: Zephium → Settings → Sync → Link a device. Then point this device's Camera at the code.",
+    "On your Mac: Zephium → Settings → Sync → Link a device. Then scan the code it shows, here or with the Camera app.",
+  scanCode: "Scan code",
+  pairingWith: (mac: string) => `Pairing with ${mac}`,
+  codeLabel: (code: string) => `Code ${[...code.replace(/\s/gu, "")].join(" ")}`,
+  cancelPairing: "Cancel pairing",
+  ok: "OK",
   pasteInstead: "Paste a link instead",
   pasteHelp:
     "On your Mac, under the code, choose Show link instead and copy the link. Paste it here.",

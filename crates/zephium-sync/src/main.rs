@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use zephium_sync::sidecar::Sidecar;
+use zephium_sync::sidecar::{ApproveOutcome, Pairing, Sidecar};
 use zephium_sync::{auth, link, tailnet, DEFAULT_PORT};
 
 const USAGE: &str = "usage: zephium-sync [--data-dir DIR] COMMAND
@@ -21,7 +21,11 @@ commands:
                  pair a phone; prints the link to paste into Zephium on it
                  within ten minutes (the Mac app's Settings > Sync shows
                  the same link as a QR code)
-  list           list paired devices
+  list           list paired devices, codes waiting for their device and
+                 devices asking to link with the code they show
+  approve DEVICE approve a device that asks to link, by name or id, once
+                 its screen shows the same code as `list`
+  reject DEVICE  refuse a device that asks to link, or withdraw its code
   revoke DEVICE  unpair a device, by name or id
   off            stop syncing (the Mac stops listening)
   on             sync again
@@ -128,6 +132,7 @@ fn run(args: &Args) -> Result<(), String> {
     match args.command.as_str() {
         "pair" => pair(args),
         "list" => list(args),
+        "approve" | "reject" => decide(args),
         "revoke" => {
             let device = args
                 .operand
@@ -190,7 +195,8 @@ fn pair(args: &Args) -> Result<(), String> {
     eprintln!(
         "Made a link for {}. Paste it into Zephium on that device within ten minutes; unused, \
          it stops working then. It holds the device's secret: share it with nothing else. \
-         Sync starts within ten seconds while Zephium runs.",
+         When the device asks to link, `zephium-sync list` shows its code; check the device \
+         shows the same code, then run `zephium-sync approve`.",
         code.name
     );
     Ok(())
@@ -225,17 +231,72 @@ fn list(args: &Args) -> Result<(), String> {
     }
     let now = auth::now_unix();
     for device in devices {
-        let seen = if device.linked {
-            device.last_seen.map_or_else(
-                || "never synced".to_owned(),
+        let seen = match &device.pairing {
+            Pairing::Linked => device.last_seen.map_or_else(
+                || "linked, never synced".to_owned(),
                 |at| format!("synced {} ago", ago(now.saturating_sub(at))),
-            )
-        } else {
-            "waiting for its first sync".to_owned()
+            ),
+            Pairing::Waiting { .. } => "waiting for the device to scan its code".to_owned(),
+            Pairing::Asking(asking) if asking.contested => format!(
+                "asks to link, but two devices used its code: reject it and make a new one (code {})",
+                auth::spaced_code(&asking.code)
+            ),
+            Pairing::Asking(asking) => format!(
+                "asks to link{}: approve if it shows {}",
+                asking
+                    .model
+                    .as_deref()
+                    .map(|model| format!(" (an {model})"))
+                    .unwrap_or_default(),
+                auth::spaced_code(&asking.code)
+            ),
         };
         println!("{}  {}  {seen}", device.name, device.id);
     }
     Ok(())
+}
+
+/// `approve` or `reject` a device that asks to link.
+fn decide(args: &Args) -> Result<(), String> {
+    let wanted = args
+        .operand
+        .as_deref()
+        .ok_or(format!("{} needs a device name or id", args.command))?;
+    let sidecar = Sidecar::open(&data_dir(args)?).map_err(|e| e.to_string())?;
+    let device = sidecar
+        .devices()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|device| device.id == wanted || device.name == wanted)
+        .ok_or(format!("no device is called {wanted}"))?;
+    if args.command == "reject" {
+        return if sidecar.cancel_link(&device.id).map_err(|e| e.to_string())? {
+            println!("{} is refused; its code no longer works.", device.name);
+            Ok(())
+        } else {
+            Err(format!(
+                "{} is linked already; remove it with revoke",
+                device.name
+            ))
+        };
+    }
+    match sidecar
+        .approve(&device.id, auth::now_unix())
+        .map_err(|e| e.to_string())?
+    {
+        ApproveOutcome::Approved => {
+            println!("{} is linked; it syncs from now on.", device.name);
+            Ok(())
+        }
+        ApproveOutcome::Contested => Err(format!(
+            "two devices used the code for {}; reject it and make a new one",
+            device.name
+        )),
+        ApproveOutcome::NotAsking => Err(format!(
+            "{} is not asking to link (not scanned yet, expired or linked)",
+            device.name
+        )),
+    }
 }
 
 fn ago(seconds: i64) -> String {

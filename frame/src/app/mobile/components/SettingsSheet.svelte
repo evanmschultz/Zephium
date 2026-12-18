@@ -20,6 +20,7 @@
   let pairing = $state(false);
   let confirming = $state(false);
   const sync = $derived(app.state.sync);
+  const asking = $derived(sync.pairing ?? null);
   const engines = (Object.keys(copy.engines) as SearchEngine[]).map((value) => ({
     value,
     label: copy.engines[value],
@@ -76,6 +77,26 @@
     </SettingsGroup>
 
     <SettingsGroup title={copy.sync} description={copy.syncHelp}>
+      {#if asking}
+        <!-- Not paired while this shows: the Mac approves first. -->
+        <div class="row pairing" data-stage={asking.stage}>
+          <strong>{copy.pairingWith(asking.macName)}</strong>
+          {#if asking.code}
+            <p class="digits" aria-label={copy.codeLabel(asking.code)}>{asking.code}</p>
+          {/if}
+          <p class="message" role={asking.stage === "ended" ? "alert" : "status"}>
+            {asking.message}
+          </p>
+          {#if asking.problem}<p class="error">{asking.problem}</p>{/if}
+          <div class="buttons">
+            <Button
+              variant={asking.stage === "ended" ? "secondary" : "ghost"}
+              onclick={() => void app.cancelPairing()}
+              >{asking.stage === "ended" ? copy.ok : copy.cancelPairing}</Button
+            >
+          </div>
+        </div>
+      {/if}
       {#if sync.paired}
         <div class="row status">
           <strong>{sync.macName ? copy.syncedWith(sync.macName) : copy.pairedMac}</strong>
@@ -110,10 +131,11 @@
             <Button variant="ghost" onclick={() => (confirming = true)}>{copy.unpair}</Button>
           {/if}
         </div>
-      {:else}
+      {:else if !asking || asking.stage === "ended"}
         <div class="row pair">
           <strong>{copy.pairTitle}</strong>
           <p class="scan">{copy.pairScan}</p>
+          <Button variant="primary" onclick={() => void app.scan()}>{copy.scanCode}</Button>
           <details class="paste-instead">
             <summary>{copy.pasteInstead}</summary>
             <form
@@ -226,6 +248,29 @@
   .pair {
     display: grid;
     gap: 10px;
+  }
+
+  .pairing {
+    display: grid;
+    gap: 8px;
+  }
+
+  .pairing p {
+    margin: 0;
+    font-size: 0.9375rem;
+    line-height: 1.45;
+  }
+
+  .pairing .digits {
+    color: var(--color-text);
+    font-size: 2.25rem;
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+  }
+
+  .pairing[data-stage="ended"] .message {
+    color: var(--color-danger);
   }
 
   .pair p {

@@ -24,6 +24,26 @@ pub enum Opened {
     Refused(LinkError),
 }
 
+/// What the in-app scanner shows over a code that is not ours.
+pub const NOT_A_PAIRING_CODE: &str = "This is not a Zephium pairing code";
+/// The scanner's hint while it looks.
+pub const SCAN_HINT: &str =
+    "Point the camera at the code on your Mac: Settings › Sync › Link a device.";
+pub const SCAN_TITLE: &str = "Scan code";
+pub const NO_CAMERA_TITLE: &str = "No camera";
+pub const NO_CAMERA_MESSAGE: &str =
+    "This device has no camera Zephium can use. Choose Paste a link instead, and paste the link your Mac shows under the code.";
+pub const CAMERA_DENIED_TITLE: &str = "Zephium cannot use the camera";
+pub const CAMERA_DENIED_MESSAGE: &str =
+    "To scan the code, turn on Camera for Zephium in Settings. Or choose Paste a link instead.";
+pub const OPEN_SETTINGS_BUTTON: &str = "Open Settings";
+
+/// What a code the in-app scanner read asks for: the same as a link the
+/// Camera app opens, or nothing of ours.
+pub fn read_scanned(text: &str) -> Option<Opened> {
+    read_opened([text.trim()])
+}
+
 /// The pairing scheme, in any letter case.
 pub fn is_pairing_scheme(scheme: &str) -> bool {
     scheme.eq_ignore_ascii_case(LINK_SCHEME)
@@ -187,6 +207,27 @@ mod tests {
         ];
         for (error, want) in cases {
             assert_eq!(refused_message(error), want);
+        }
+    }
+
+    #[test]
+    fn a_scanned_code_goes_the_way_an_opened_link_goes() {
+        let good = link_text("mac.tail1234.ts.net", "");
+        assert!(matches!(
+            read_scanned(&format!(" {good}\n")),
+            Some(Opened::Pair(_))
+        ));
+        assert!(matches!(
+            read_scanned("zephium-sync://pair?v=1&mac=m1"),
+            Some(Opened::Refused(_))
+        ));
+        for other in [
+            "https://example.com/",
+            "WIFI:S:home;;",
+            "",
+            "zephium-syncx://pair",
+        ] {
+            assert!(read_scanned(other).is_none(), "{other}");
         }
     }
 

@@ -68,7 +68,7 @@ export class MobileController {
     const unlisten = await Promise.all([
       this.#transport.onState((state) => {
         this.#heard = true;
-        this.state = state;
+        this.#project(state);
         this.ready = true;
       }),
       this.#transport.onNotice((message) => this.#say(message)),
@@ -81,7 +81,7 @@ export class MobileController {
     try {
       const state = await this.#transport.invoke("mobile_bootstrap", {});
       // An event is newer than the startup read; it wins.
-      if (!this.#heard && !this.#disposed) this.state = state;
+      if (!this.#heard && !this.#disposed) this.#project(state);
     } catch {
       this.#say(copy.failed);
     }
@@ -221,6 +221,16 @@ export class MobileController {
     return this.#attempt(() => this.#call("sync_pair", { link: link.trim() }));
   }
 
+  /** Opens the native camera scanner; a code it reads asks to pair as a scanned link does. */
+  async scan(): Promise<void> {
+    await this.#attempt(() => this.#call("sync_scan", {}));
+  }
+
+  /** Forgets a pairing that waits for the Mac's approval, or one that ended. */
+  async cancelPairing(): Promise<void> {
+    await this.#attempt(() => this.#call("sync_pairing_cancel", {}));
+  }
+
   async unpair(): Promise<void> {
     this.mac = { status: "idle" };
     await this.#attempt(() => this.#call("sync_unpair", {}));
@@ -257,6 +267,13 @@ export class MobileController {
 
   async #saveSettings(settings: Settings): Promise<void> {
     await this.#attempt(() => this.#call("settings_set", { settings }));
+  }
+
+  /** Takes native's state. A pairing that starts brings Settings forward, where its code shows. */
+  #project(state: State): void {
+    const started = !this.state.sync.pairing && !!state.sync.pairing;
+    this.state = state;
+    if (started) this.sheet = "settings";
   }
 
   #call<C extends Command>(command: C, args: Args<C>): Promise<Reply<C>> {

@@ -156,6 +156,18 @@ define_class!(
             }
             self.touched(touches, event, Phase::Cancelled);
         }
+
+        /// UIKit resets a recognizer after it ends, fails or is cancelled
+        /// (also when a touch it saw is cancelled with no Ended reaching
+        /// it): the next stroke counts its Pencil touches from zero.
+        #[unsafe(method(reset))]
+        fn reset(&self) {
+            // SAFETY: UIGestureRecognizerSubclass.h: subclasses call super.
+            unsafe {
+                let () = msg_send![super(self), reset];
+            }
+            self.ivars().down.set(0);
+        }
     }
 
     unsafe impl NSObjectProtocol for SampleRecognizer {}
@@ -568,6 +580,11 @@ impl View {
     }
 
     fn snap(&mut self, x: f64, y: f64) {
+        // The haptic plays only for a page that drives Pencil input through
+        // this view: with samples or hover switched on.
+        if self.samples.is_none() && self.hover.is_none() {
+            return;
+        }
         let Some(web) = self.web() else {
             return;
         };

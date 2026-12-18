@@ -62,8 +62,9 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoadsInWebContent: true
         # Asked only when a page asks for the camera, microphone, location
-        # or to save an image.
-        NSCameraUsageDescription: A website you open in Zephium wants to use the camera.
+        # or to save an image, and the camera when Settings › Sync › Scan
+        # code opens the scanner.
+        NSCameraUsageDescription: Zephium uses the camera to scan the code your Mac shows for pairing, and when a website you open asks for it.
         NSMicrophoneUsageDescription: A website you open in Zephium wants to use the microphone.
         NSLocationWhenInUseUsageDescription: A website you open in Zephium wants to know your location.
         NSPhotoLibraryAddUsageDescription: Zephium saves images you choose to your photo library.
@@ -103,6 +104,7 @@ targets:
     dependencies:
       - framework: libapp.a
         embed: false
+      - sdk: AVFoundation.framework
       - sdk: CoreGraphics.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework

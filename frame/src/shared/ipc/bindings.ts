@@ -673,7 +673,15 @@ export const commands = {
 	syncLinkStart: (name: string) => __TAURI_INVOKE<SyncLinkStart>("sync_link_start", { name }),
 	/**  Where the code for `device_id` stands; the dialog asks while it shows. */
 	syncLinkState: (deviceId: string) => __TAURI_INVOKE<SyncLinkState>("sync_link_state", { deviceId }),
-	/**  Withdraws a code its device has not used; a device that linked stays. */
+	/**
+	 *  Approves a device that asks to link, once the owner saw it shows the
+	 *  same code.
+	 */
+	syncLinkApprove: (deviceId: string) => __TAURI_INVOKE<SyncApproval>("sync_link_approve", { deviceId }),
+	/**
+	 *  Withdraws a code its device has not used, or rejects a device that asks
+	 *  to link; a device that is linked stays.
+	 */
 	syncLinkCancel: (deviceId: string) => __TAURI_INVOKE<boolean>("sync_link_cancel", { deviceId }),
 	/**  Unlinks a device: it can no longer sync until linked again. */
 	syncDeviceRemove: (deviceId: string) => __TAURI_INVOKE<boolean>("sync_device_remove", { deviceId }),
@@ -3321,6 +3329,14 @@ export type SwipeScroll = {
 	time: number | null,
 };
 
+export type SyncApproval =
+/**  Linked: the device syncs from now on. */
+"approved" |
+/**  Two devices used the code; it is not approved. */
+"contested" |
+/**  Nothing waits for approval: not asked, expired, rejected or removed. */
+"gone";
+
 export type SyncDevice = {
 	id: string,
 	name: string,
@@ -3359,17 +3375,33 @@ export type SyncLinkRefusal =
 /**  This build serves no sync. */
 "unavailable" | "failed";
 
+/**  A device that asks to link and waits for the owner. */
+export type SyncLinkRequest = {
+	id: string,
+	name: string,
+	/**  The six digits the device shows too, spaced: "472 915". */
+	code: string,
+	/**  What the device says it is, such as "iPad". */
+	model: string | null,
+	/**  Two devices used its code: it cannot be approved, only rejected. */
+	contested: boolean,
+	/**  When the request stops waiting, in Unix seconds. */
+	expires_at: number | null,
+};
+
 export type SyncLinkStart = { kind: "code"; code: SyncLinkCode } | { kind: "refused"; reason: SyncLinkRefusal };
 
 export type SyncLinkState =
-/**  No signed request from the device yet. */
-"waiting" |
-/**  The device signed its first request. */
-"linked" |
-/**  Unused for ten minutes; the code is gone. */
-"expired" |
-/**  Cancelled, removed or unknown. */
-"gone";
+/**  No device has asked with the code yet. */
+{ state: "waiting" } |
+/**  A device asked to link; the owner approves or rejects it. */
+{ state: "asking"; request: SyncLinkRequest } |
+/**  The owner approved the device. */
+{ state: "linked" } |
+/**  Unused or unapproved for ten minutes; the code is gone. */
+{ state: "expired" } |
+/**  Cancelled, rejected, removed or unknown. */
+{ state: "gone" };
 
 export type SyncStatus = {
 	/**  False where this build serves no sync, such as off macOS. */
@@ -3378,8 +3410,13 @@ export type SyncStatus = {
 	tailscale: SyncTailscale,
 	/**  This Mac as devices reach it: its MagicDNS name, or an address. */
 	mac_name: string | null,
-	/**  Linked devices; a code still waiting for its device is not one. */
+	/**
+	 *  Linked (approved) devices; a code still waiting for its device, or a
+	 *  device that asks to link, is not one.
+	 */
 	devices: SyncDevice[],
+	/**  Devices that ask to link and wait for the owner's approval. */
+	requests: SyncLinkRequest[],
 	/**  A name no device has, to offer for the next one. */
 	suggested_name: string,
 	/**  Every device slot is taken. */

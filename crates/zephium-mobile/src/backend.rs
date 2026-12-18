@@ -15,6 +15,7 @@ use zephium_core::session::{PersistedProfile, PersistedSpace, SessionState};
 use zephium_sync::client::{self, PairingLink, SyncError, SyncReport};
 use zephium_sync::SharedStore;
 
+use crate::approval::PendingPairing;
 use crate::contract::{HistoryEntry, Link, MacSession, MacSpace, Settings, SyncStatus};
 use crate::files;
 use crate::model::SavedTabs;
@@ -22,6 +23,9 @@ use crate::model::SavedTabs;
 const TABS_FILE: &str = "tabs.json";
 const PREFS_FILE: &str = "settings.json";
 const LINK_FILE: &str = "pairing-link";
+/// A pairing that waits for the Mac's approval ([`PendingPairing`]).
+const PENDING_FILE: &str = "pairing-pending";
+const MAX_PENDING_FILE_BYTES: u64 = 8 * 1024;
 const MAX_TABS_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PREFS_FILE_BYTES: u64 = 64 * 1024;
 /// Most history rows one read returns.
@@ -290,22 +294,54 @@ impl AppFiles {
         PairingLink::parse(std::str::from_utf8(&bytes).ok()?).ok()
     }
 
-    /// Checks and keeps a pairing link (file mode 0600).
-    pub fn pair(&self, text: &str) -> Result<PairingLink, String> {
+    /// Checks a scanned pairing link and keeps it (file mode 0600) as a
+    /// pairing that waits for the Mac's approval. A present pairing stays
+    /// until the new one is approved.
+    pub fn begin_pairing(&self, text: &str, now: i64) -> Result<PendingPairing, String> {
         let link = PairingLink::parse(text).map_err(|error| error.to_string())?;
-        files::write_private(&self.dir.join(LINK_FILE), link.to_link_string().as_bytes())
+        let pending = PendingPairing::new(&link, now)?;
+        self.save_pending(&pending)
             .map_err(|error| format!("the pairing could not be saved: {error}"))?;
-        client::begin_pairing(&self.dir, &link)
-            .map_err(|error| format!("the pairing could not be saved: {error}"))?;
-        Ok(link)
+        Ok(pending)
     }
 
-    /// Forgets the pairing. History stays.
+    /// The pairing that waits for approval, if any.
+    pub fn pending(&self) -> Option<PendingPairing> {
+        files::read_json(&self.dir.join(PENDING_FILE), MAX_PENDING_FILE_BYTES)
+    }
+
+    pub fn save_pending(&self, pending: &PendingPairing) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(pending).map_err(std::io::Error::other)?;
+        files::write_private(&self.dir.join(PENDING_FILE), &bytes)
+    }
+
+    /// Forgets a pairing that waits for approval.
+    pub fn clear_pending(&self) -> std::io::Result<()> {
+        remove(&self.dir.join(PENDING_FILE))
+    }
+
+    /// Keeps `link`, approved by the Mac, as this device's pairing (file mode
+    /// 0600), and forgets the pairing that waited.
+    pub fn finish_pairing(&self, link: &PairingLink) -> Result<(), String> {
+        files::write_private(&self.dir.join(LINK_FILE), link.to_link_string().as_bytes())
+            .map_err(|error| format!("the pairing could not be saved: {error}"))?;
+        client::begin_pairing(&self.dir, link)
+            .map_err(|error| format!("the pairing could not be saved: {error}"))?;
+        self.clear_pending()
+            .map_err(|error| format!("the pairing could not be saved: {error}"))
+    }
+
+    /// Forgets the pairing, and one waiting for approval. History stays.
     pub fn unpair(&self) -> std::io::Result<()> {
-        match std::fs::remove_file(self.dir.join(LINK_FILE)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
+        remove(&self.dir.join(LINK_FILE))?;
+        self.clear_pending()
+    }
+}
+
+fn remove(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -356,6 +392,7 @@ pub fn sync_status(
         last_sync_at: link.and(last_sync_at),
         last_error: link.and(last_error),
         mac_name: link.and_then(mac_name),
+        pairing: None,
     }
 }
 
@@ -461,31 +498,57 @@ mod tests {
         assert_eq!(backend.load_tabs(), tabs);
     }
 
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
     #[test]
-    fn pairing_is_kept_private_and_refuses_bad_links() {
+    fn a_scanned_link_waits_for_approval_and_only_the_approved_one_is_kept() {
         let (dir, backend) = files();
-        assert!(backend.link().is_none());
-        assert!(backend.pair("https://example.com/").is_err());
-        assert!(backend.pair("zephium-sync://pair?v=1&mac=m").is_err());
-        let link = backend.pair(LINK).unwrap();
-        assert_eq!(mac_name(&link).as_deref(), Some("studio"));
+        assert!(backend.link().is_none() && backend.pending().is_none());
+        assert!(backend.begin_pairing("https://example.com/", 1).is_err());
+        assert!(backend
+            .begin_pairing("zephium-sync://pair?v=1&mac=m", 1)
+            .is_err());
+        assert!(backend.pending().is_none(), "a refused link keeps nothing");
+
+        let pending = backend.begin_pairing(LINK, 100).unwrap();
+        assert_eq!(backend.pending(), Some(pending.clone()));
+        assert_eq!(pending.started_at, 100);
+        assert!(
+            backend.link().is_none(),
+            "not paired before the Mac approves"
+        );
+        #[cfg(unix)]
+        assert_eq!(mode(&dir.path().join(PENDING_FILE)), 0o600);
+
+        let scanned = pending.scanned().unwrap();
+        let value = zephium_sync::auth::b64(&[2u8; zephium_sync::auth::SHARE_BYTES]);
+        let approved = scanned.linked(&pending.share, &value);
+        backend.finish_pairing(&approved).unwrap();
+        assert!(backend.pending().is_none());
         let kept = backend.link().unwrap();
         assert_eq!(kept.device_id, "dev1");
+        assert_eq!(mac_name(&kept).as_deref(), Some("studio"));
+        assert_eq!(
+            kept.to_link_string().as_str(),
+            approved.to_link_string().as_str()
+        );
+        assert_ne!(
+            kept.to_link_string().as_str(),
+            scanned.to_link_string().as_str(),
+            "kept with the key the Mac approved, not the code's secret"
+        );
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join(LINK_FILE))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
+        assert_eq!(mode(&dir.path().join(LINK_FILE)), 0o600);
         let status = sync_status(Some(&kept), true, Some(5), None);
-        assert!(status.paired && status.enabled);
-        assert_eq!(status.mac_name.as_deref(), Some("studio"));
+        assert!(status.paired && status.enabled && status.pairing.is_none());
+
+        backend.begin_pairing(LINK, 200).unwrap();
         backend.unpair().unwrap();
         backend.unpair().unwrap();
-        assert!(backend.link().is_none());
+        assert!(backend.link().is_none() && backend.pending().is_none());
         let status = sync_status(None, true, Some(5), Some("x".into()));
         assert!(!status.paired);
         assert_eq!(status.last_sync_at, None);
@@ -496,9 +559,9 @@ mod tests {
     fn an_unreachable_mac_reads_as_tailscale_off() {
         let (dir, backend) = open();
         // Port 9 on loopback: nothing listens, the connection is refused.
-        let link = AppFiles::new(dir.path())
-            .pair("zephium-sync://pair?v=1&mac=mac1&device=dev1&ips=127.0.0.1&port=9&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        let link = PairingLink::parse("zephium-sync://pair?v=1&mac=mac1&device=dev1&ips=127.0.0.1&port=9&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
             .unwrap();
+        AppFiles::new(dir.path()).finish_pairing(&link).unwrap();
         let error = backend.sync(&link).unwrap_err();
         assert_eq!(error.to_string(), "Mac not reachable – is Tailscale on?");
     }

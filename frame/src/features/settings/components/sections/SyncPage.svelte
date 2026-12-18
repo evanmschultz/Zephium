@@ -1,6 +1,11 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { commands, type SyncDevice, type SyncStatus } from "$shared/ipc/bindings";
+  import {
+    commands,
+    type SyncDevice,
+    type SyncLinkRequest,
+    type SyncStatus,
+  } from "$shared/ipc/bindings";
   import * as notices from "$session/notice.svelte";
   import Button from "$shared/ui/Button";
   import Icon from "$shared/ui/Icon";
@@ -22,6 +27,7 @@
   let removing = $state.raw<SyncDevice | null>(null);
   let removePending = $state(false);
   let removeFailed = $state(false);
+  let deciding = $state<string | null>(null);
   let epoch = 0;
 
   async function read() {
@@ -63,6 +69,26 @@
     }
     removing = null;
     notices.show(copy.removed(device.name));
+    void read();
+  }
+
+  async function approve(request: SyncLinkRequest) {
+    if (deciding) return;
+    deciding = request.id;
+    const result = await commands.syncLinkApprove(request.id).catch(() => "gone" as const);
+    deciding = null;
+    if (result === "approved") notices.show(copy.approved(request.name));
+    else if (result === "contested") notices.show(copy.contested);
+    else notices.show(copy.requestGone);
+    void read();
+  }
+
+  async function reject(request: SyncLinkRequest) {
+    if (deciding) return;
+    deciding = request.id;
+    const rejected = await commands.syncLinkCancel(request.id).catch(() => false);
+    deciding = null;
+    notices.show(rejected ? copy.rejected(request.name) : copy.requestGone);
     void read();
   }
 
@@ -120,6 +146,41 @@
     </SettingsRow>
   </SettingsGroup>
 
+  {#if status?.requests.length}
+    <SettingsGroup title={copy.requestsGroup} description={copy.requestsNote}>
+      {#each status.requests as request (request.id)}
+        <div class="device-row request">
+          <span class="tile" aria-hidden="true"
+            ><Icon icon={SmartPhone01Icon} size={17} strokeWidth={1.5} /></span
+          >
+          <div class="copy">
+            <h3>{request.name}</h3>
+            <p>
+              {copy.requestRow(request.code)}
+              {#if request.model}{copy.model(request.model)}{/if}
+            </p>
+            {#if request.contested}<p class="sync-error" role="alert">{copy.contested}</p>{/if}
+          </div>
+          <Button
+            size="compact"
+            variant="ghost"
+            aria-label={copy.rejectLabel(request.name)}
+            pending={deciding === request.id}
+            disabled={!!deciding}
+            onclick={() => void reject(request)}>{copy.reject}</Button
+          >
+          <Button
+            size="compact"
+            variant="primary"
+            aria-label={copy.approveLabel(request.name)}
+            disabled={!!deciding || request.contested}
+            onclick={() => void approve(request)}>{copy.approve}</Button
+          >
+        </div>
+      {/each}
+    </SettingsGroup>
+  {/if}
+
   <SettingsGroup title={copy.devicesGroup} description={copy.devicesNote}>
     {#each status?.devices ?? [] as device (device.id)}
       <div class="device-row">
@@ -165,7 +226,7 @@
     bind:open={linking}
     suggested={status.suggested_name}
     taken={status.devices.map((device) => device.name)}
-    onlinked={() => void read()}
+    onchange={() => void read()}
   />
 {/if}
 

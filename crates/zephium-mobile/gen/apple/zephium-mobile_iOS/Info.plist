@@ -41,7 +41,7 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>A website you open in Zephium wants to use the camera.</string>
+	<string>Zephium uses the camera to scan the code your Mac shows for pairing, and when a website you open asks for it.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Zephium syncs history with Zephium on your Mac over your Tailscale network.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

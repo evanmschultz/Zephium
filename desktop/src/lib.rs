@@ -2229,6 +2229,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             sync_settings::sync_set_enabled,
             sync_settings::sync_link_start,
             sync_settings::sync_link_state,
+            sync_settings::sync_link_approve,
             sync_settings::sync_link_cancel,
             sync_settings::sync_device_remove,
             haptics::haptic,

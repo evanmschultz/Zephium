@@ -6,7 +6,6 @@
     Cancel01Icon,
     HistoryIcon,
     IncognitoIcon,
-    LaptopIcon,
     Refresh01Icon,
     Settings02Icon,
     SidebarLeftIcon,
@@ -15,8 +14,12 @@
   import IconButton from "$shared/ui/IconButton";
   import type { MobileController } from "../controller.svelte";
   import { copy } from "../copy";
+  import { swipe } from "../gestures";
   import { hostOf, isBlank, titleOf } from "../model/format";
   import { arrowMove, opensContextMenu } from "../model/keyboard";
+  import DevicesList from "./DevicesList.svelte";
+  import KeptItems from "./KeptItems.svelte";
+  import SpaceSwitcher from "./SpaceSwitcher.svelte";
   import TabMark from "./TabMark.svelte";
   import TabMenu, { type MenuItem } from "./TabMenu.svelte";
 
@@ -27,14 +30,16 @@
   }: { app: MobileController; oncollapse: () => void; oncopy: (url: string) => void } = $props();
 
   const tab = $derived(app.activeTab);
+  /** This iPad's tabs in the space shown; those its kept pages show are drawn as those. */
+  const tabs = $derived(app.openTabs);
+  const space = $derived(app.currentSpace);
   const host = $derived(tab && !isBlank(tab.url) ? hostOf(tab.url) : "");
 
+  const uid = $props.id();
   let aside: HTMLElement | undefined = $state();
   let list: HTMLElement | undefined = $state();
   let menu = $state<{ id: string; at: { x: number; y: number }; bounds: DOMRect } | null>(null);
-  const menuTab = $derived(
-    menu ? (app.state.tabs.find((item) => item.id === menu?.id) ?? null) : null,
-  );
+  const menuTab = $derived(menu ? (tabs.find((item) => item.id === menu?.id) ?? null) : null);
 
   /** A tab's actions: from a secondary click, the menu key or Shift-F10. */
   function openMenu(id: string, at: { x: number; y: number }) {
@@ -47,7 +52,14 @@
     if (!isBlank(item.url)) {
       actions.push({ label: copy.duplicateTab, run: () => void app.duplicate(item.id) });
       actions.push({ label: copy.copyLink, run: () => oncopy(item.url) });
+      if (!item.private)
+        actions.push({ label: copy.addToEssentials, run: () => void app.keepTab(item.id) });
     }
+    if (app.library.spaces.length > 1)
+      actions.push({
+        label: copy.moveToSpace,
+        run: () => app.startMove({ kind: "tab", id: item.id }),
+      });
     actions.push({
       label: copy.closeTab(titleOf(item, copy.untitled)),
       run: () => void app.closeTab(item.id),
@@ -64,7 +76,7 @@
     if (opensContextMenu(event)) {
       event.preventDefault();
       const rect = buttons[index]!.getBoundingClientRect();
-      openMenu(app.state.tabs[index]!.id, { x: rect.left + 12, y: rect.bottom });
+      openMenu(tabs[index]!.id, { x: rect.left + 12, y: rect.bottom });
       return;
     }
     const to = arrowMove(event.key, index, buttons.length);
@@ -135,41 +147,62 @@
       ></span>{/if}
   </button>
 
-  <nav class="tabs scrolls" aria-label={copy.tabs}>
-    <ul bind:this={list}>
-      {#each app.state.tabs as item (item.id)}
-        {@const title = titleOf(item, copy.untitled)}
-        <li class="tab" data-active={item.id === app.state.activeId}>
-          <button
-            type="button"
-            class="open"
-            aria-current={item.id === app.state.activeId ? "page" : undefined}
-            aria-haspopup="menu"
-            aria-keyshortcuts="Shift+F10"
-            onclick={() => void app.activate(item.id)}
-            onkeydown={listKeydown}
-            onpointerdown={(event) => pointerdown(event, item.id)}
-            oncontextmenu={(event) => contextmenu(event, item.id)}
-          >
-            <TabMark {item} isPrivate={item.private} />
-            <span class="title">{title}</span>
-          </button>
-          <button
-            type="button"
-            class="close"
-            aria-label={copy.closeTab(title)}
-            onclick={() => void app.closeTab(item.id)}
-          >
-            <Icon icon={Cancel01Icon} size={14} strokeWidth={2} />
-          </button>
-        </li>
-      {/each}
-    </ul>
-    <button type="button" class="new" onclick={() => app.startNewTab()}>
-      <span class="plus" aria-hidden="true"><Icon icon={Add01Icon} size={16} /></span>
-      <span>{copy.newTab}</span>
-    </button>
-  </nav>
+  <SpaceSwitcher {app} />
+
+  <!-- One scroller: the space's Essentials, kept pages and tabs, then what
+       is open on the other devices. A sideways swipe shows the next space. -->
+  <div class="scroller scrolls" {@attach swipe((forward) => void app.stepSpace(forward))}>
+    {#if space?.essentials.length}
+      <section class="group" aria-label={copy.essentials}>
+        <KeptItems {app} shelf="essentials" items={space.essentials} layout="tiles" />
+      </section>
+    {/if}
+    {#if space?.pinned.length}
+      <section class="group" aria-labelledby={`${uid}-kept`}>
+        <h2 id={`${uid}-kept`}>{copy.kept}</h2>
+        <KeptItems {app} shelf="pinned" items={space.pinned} layout="rows" />
+      </section>
+    {/if}
+    <nav class="tabs" aria-label={space ? `${copy.openTabs}, ${space.name}` : copy.tabs}>
+      <ul bind:this={list}>
+        {#each tabs as item (item.id)}
+          {@const title = titleOf(item, copy.untitled)}
+          <li class="tab" data-active={item.id === app.state.activeId}>
+            <button
+              type="button"
+              class="open"
+              aria-current={item.id === app.state.activeId ? "page" : undefined}
+              aria-haspopup="menu"
+              aria-keyshortcuts="Shift+F10"
+              onclick={() => void app.activate(item.id)}
+              onkeydown={listKeydown}
+              onpointerdown={(event) => pointerdown(event, item.id)}
+              oncontextmenu={(event) => contextmenu(event, item.id)}
+            >
+              <TabMark {item} isPrivate={item.private} />
+              <span class="title">{title}</span>
+            </button>
+            <button
+              type="button"
+              class="close"
+              aria-label={copy.closeTab(title)}
+              onclick={() => void app.closeTab(item.id)}
+            >
+              <Icon icon={Cancel01Icon} size={14} strokeWidth={2} />
+            </button>
+          </li>
+        {/each}
+      </ul>
+      <button type="button" class="new" onclick={() => app.startNewTab()}>
+        <span class="plus" aria-hidden="true"><Icon icon={Add01Icon} size={16} /></span>
+        <span>{copy.newTab}</span>
+      </button>
+    </nav>
+    <section class="group devices" aria-labelledby={`${uid}-devices`}>
+      <h2 id={`${uid}-devices`}>{copy.devices}</h2>
+      <DevicesList {app} />
+    </section>
+  </div>
 
   <div class="foot">
     <IconButton
@@ -186,15 +219,6 @@
       buttonSize={44}
       onclick={() => app.open("history")}
     />
-    {#if app.state.sync.paired}
-      <IconButton
-        icon={LaptopIcon}
-        label={copy.onYourMac}
-        size={20}
-        buttonSize={44}
-        onclick={() => app.open("mac")}
-      />
-    {/if}
     <span class="spacer"></span>
     <IconButton
       icon={Settings02Icon}
@@ -295,14 +319,31 @@
     transition: transform var(--motion-base) var(--ease-out);
   }
 
-  .tabs {
+  .scroller {
+    display: grid;
+    align-content: start;
+    gap: 12px;
     flex: 1;
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
+    padding-top: 4px;
+    touch-action: pan-y;
   }
 
-  ul {
+  .group h2 {
+    margin: 0 8px 4px;
+    color: var(--color-muted);
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .devices {
+    padding-top: 8px;
+    border-top: 1px solid var(--color-border);
+  }
+
+  .tabs ul {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 2px;

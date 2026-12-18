@@ -81,6 +81,7 @@ test("Shift-F10 opens a tab's actions; arrows move, Escape closes and returns", 
   expect(items.map(name)).toEqual([
     "Duplicate tab",
     "Copy link",
+    "Add to Essentials",
     `Close ${app.state.tabs[0]!.title || "New tab"}`,
   ]);
   expect(focused()).toBe(items[0]);

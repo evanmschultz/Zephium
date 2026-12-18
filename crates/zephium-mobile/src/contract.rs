@@ -44,6 +44,9 @@ pub struct State {
     /// this says, while no page is shown or a sheet is open.
     #[serde(default)]
     pub navigation: bool,
+    /// What this device is ("iPhone", "iPad"), as the system says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,28 +163,6 @@ pub struct HistoryEntry {
     pub visited_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Link {
-    pub url: String,
-    pub title: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MacSpace {
-    pub name: String,
-    pub favorites: Vec<Link>,
-    pub pinned: Vec<Link>,
-    pub today: Vec<Link>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MacSession {
-    pub spaces: Vec<MacSpace>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +186,7 @@ mod tests {
             sync: SyncStatus::default(),
             settings: Settings::default(),
             navigation: false,
+            device: Some("iPad".into()),
         };
         let value = serde_json::to_value(&state).unwrap();
         assert_eq!(value["activeId"], "t1");

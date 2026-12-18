@@ -1,4 +1,4 @@
-import type { SyncLinkRefusal, SyncTailscale } from "$shared/ipc/bindings";
+import type { SyncLinkRefusal, SyncRemoved, SyncTailscale } from "$shared/ipc/bindings";
 
 /*
  * Settings › Sync, in words. English only for now, like the phone app's
@@ -23,7 +23,21 @@ export const syncCopy = {
   syncHelp: "Linked devices send and receive history while Zephium runs.",
   carefulTitle: "Keep what other devices remove",
   carefulHelp:
-    "Off: removing an Essential, a kept tab or a space on any device removes it on all of them, and any device can bring it back for 30 days. On: what another device removes stays here as an open tab, and a space goes only when it is empty. Every device uses this setting.",
+    "Off: removing an Essential, a kept tab or a space on any device removes it on all of them, and any device can bring it back for 30 days from Recently removed. On: what another device removes stays here as an open tab, and a space goes only when it is empty. Every device uses this setting.",
+  removedGroup: "Recently removed by sync",
+  removedNote:
+    "Essentials, kept tabs and spaces a delete removed on all your devices, made on this Mac or a linked device. Each stays here for 30 days. Restore puts it back on every device.",
+  removedEmpty: "Nothing was removed in the last 30 days.",
+  removedRow: (entry: SyncRemoved, when: string) =>
+    entry.kind === "space"
+      ? `Space with ${entry.pages === 1 ? "1 page" : `${entry.pages} pages`}, removed on ${entry.by} ${when}`
+      : entry.space_name
+        ? `From ${entry.space_name}, removed on ${entry.by} ${when}`
+        : `Removed on ${entry.by} ${when}`,
+  restore: "Restore",
+  restoreLabel: (name: string) => `Restore ${name}`,
+  restored: (name: string) => `Restored ${name}`,
+  restoreFailed: "It was not restored. It may be back already, or its 30 days are over.",
   devicesGroup: "Linked devices",
   devicesNote: "A linked device syncs until you remove it.",
   noDevices: "No device is linked yet.",

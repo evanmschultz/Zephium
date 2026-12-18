@@ -5,8 +5,10 @@ import type {
   SyncLinkRequest,
   SyncLinkStart,
   SyncLinkState,
+  SyncRemoved,
   SyncStatus,
 } from "$shared/ipc/bindings";
+import { devices } from "$domain/devices";
 import SyncPage from "../components/sections/SyncPage.svelte";
 
 const LINK =
@@ -21,6 +23,8 @@ const native = vi.hoisted(() => ({
   approve: vi.fn(),
   remove: vi.fn(async (_id: string) => true),
   modal: vi.fn(async (_open: boolean) => {}),
+  removed: vi.fn(async (): Promise<SyncRemoved[]> => []),
+  restore: vi.fn(async (_id: string) => true),
 }));
 
 vi.mock("$shared/ipc/bindings", async () => {
@@ -34,6 +38,8 @@ vi.mock("$shared/ipc/bindings", async () => {
     syncLinkApprove: native.approve,
     syncDeviceRemove: native.remove,
     chromeModal: native.modal,
+    syncRemoved: native.removed,
+    syncRestore: native.restore,
   });
 });
 
@@ -81,6 +87,8 @@ const asks = (overrides: Partial<SyncLinkRequest> = {}): SyncLinkState => ({
 });
 
 beforeEach(() => {
+  native.removed.mockResolvedValue([]);
+  native.restore.mockResolvedValue(true);
   native.status.mockResolvedValue(status());
   native.start.mockResolvedValue(code);
   native.state.mockResolvedValue(waiting);
@@ -333,4 +341,56 @@ test("Remove asks first, then unlinks the device", async () => {
   await dialog.getByRole("button", { name: "Remove" }).click();
   expect(native.remove).toHaveBeenCalledWith("dev-iphone");
   await expect.element(page.getByText("No device is linked yet.")).toBeVisible();
+});
+
+const record = (overrides: Partial<SyncRemoved> = {}): SyncRemoved => ({
+  id: "7",
+  kind: "page",
+  name: "Wiki",
+  space_name: "Work",
+  pages: 1,
+  by: "iPhone",
+  removed_at: Math.floor(Date.now() / 1000) - 7200,
+  ...overrides,
+});
+
+test("Recently removed lists what synced deletes removed, by name, when and where", async () => {
+  native.removed.mockResolvedValue([
+    record(),
+    record({ id: "8", kind: "space", name: "Play", space_name: null, pages: 3, by: "Studio" }),
+  ]);
+  await render(SyncPage);
+  const list = page.getByRole("list", { name: "Recently removed by sync" });
+  await expect.element(list).toBeVisible();
+  expect(list.getByRole("listitem").elements()).toHaveLength(2);
+  await expect.element(list.getByRole("heading", { name: "Wiki" })).toBeVisible();
+  await expect.element(list.getByText("From Work, removed on iPhone 2 h ago")).toBeVisible();
+  await expect.element(list.getByText(/^Space with 3 pages, removed on Studio/u)).toBeVisible();
+});
+
+test("Restore puts a record back from the keyboard and focus moves to the next row", async () => {
+  native.removed.mockResolvedValueOnce([record(), record({ id: "8", name: "Docs" })]);
+  native.removed.mockResolvedValue([record({ id: "8", name: "Docs" })]);
+  await render(SyncPage);
+  const first = page.getByRole("button", { name: "Restore Wiki" });
+  await expect.element(first).toBeVisible();
+  (first.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  expect(native.restore).toHaveBeenCalledWith("7");
+  await expect.element(first).not.toBeInTheDocument();
+  await vi.waitFor(() =>
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Restore Docs"),
+  );
+});
+
+test("a restore that fails says so in its row, and an empty list says nothing was removed", async () => {
+  native.restore.mockResolvedValue(false);
+  native.removed.mockResolvedValueOnce([record()]);
+  await render(SyncPage);
+  await page.getByRole("button", { name: "Restore Wiki" }).click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("It was not restored.");
+
+  native.removed.mockResolvedValue([]);
+  window.dispatchEvent(new CustomEvent(devices.DEVICES_CHANGED, { detail: true }));
+  await expect.element(page.getByText("Nothing was removed in the last 30 days.")).toBeVisible();
 });

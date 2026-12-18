@@ -847,6 +847,7 @@ mod tests {
             url: "https://pad.example/".into(),
             title: "Pad".into(),
             before: None,
+            folder: None,
         });
         assert_eq!(added, Ok(crate::library::Outcome::Applied));
         client::sync_state(&link, &mut lib, None, None).unwrap();

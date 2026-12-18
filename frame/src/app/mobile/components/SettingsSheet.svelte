@@ -11,8 +11,8 @@
   import { relativeTime } from "../model/format";
   import { isPairingLink } from "../model/pairing";
   import AppletsGroup from "./AppletsGroup.svelte";
-  import MacSession from "./MacSession.svelte";
   import Sheet from "./Sheet.svelte";
+  import SpacesSync from "./SpacesSync.svelte";
 
   let { app, transport, wide }: { app: MobileController; transport: Transport; wide: boolean } =
     $props();
@@ -198,6 +198,8 @@
       {/if}
     </SettingsGroup>
 
+    <SpacesSync {app} />
+
     <AppletsGroup {app} {transport} />
 
     <SettingsGroup title={copy.pencil} description={copy.pencilHelp}>
@@ -215,12 +217,6 @@
         >
       </div>
     </SettingsGroup>
-
-    {#if sync.paired}
-      <SettingsGroup title={copy.onYourMac}>
-        <MacSession {app} />
-      </SettingsGroup>
-    {/if}
   </div>
 </Sheet>
 

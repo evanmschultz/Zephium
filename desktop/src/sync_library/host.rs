@@ -3,14 +3,17 @@
 //! `zephium_sync::library::apply` on the shell's own snapshot, inside the
 //! shell's turn, and the shell applies the result like any other change.
 
+use super::{SyncUndo, SyncUndoKind};
 use crate::*;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zephium_app::sync_library::{
-    SyncLibraryApplied, SyncLibraryDecider, SyncLibraryEdit, SyncLibraryRequest,
-    SyncLibrarySnapshot, SyncSection, SyncSpace, SyncTab,
+    SyncLibraryApplied, SyncLibraryDecider, SyncLibraryEdit, SyncLibraryLoss, SyncLibraryRequest,
+    SyncLibrarySnapshot, SyncLibraryWatcher, SyncSection, SyncSpace, SyncTab,
 };
+use zephium_core::ids::{ItemId, SpaceId};
 use zephium_sync::library::{
     Applied, HostError, HostView, LibItem, LibSpace, Library, LibraryHost, Op, OpenTab, Outcome,
     Removed, Section,
@@ -29,15 +32,83 @@ const EVENT_SYNC_DEVICES_CHANGED: &str = "zephium:sync-devices-changed";
 /// read the same shell.
 static HOST: std::sync::OnceLock<Arc<ShellLibrary>> = std::sync::OnceLock::new();
 
+/// The shell was asked to tell what the person removes from shared spaces.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+/// The shell starts after the hub: how often, and how long, to look for it.
+const WATCH_POLL: Duration = Duration::from_millis(250);
+const WATCH_TRIES: u32 = 4 * 60 * 10;
+
+/// How long the sidebar offers to undo a change made here that spread.
+const UNDO_FOR: Duration = Duration::from_secs(10);
+/// Changes of one kind this close together are undone together, as when
+/// several tabs leave the Essentials at once.
+const UNDO_JOINS: Duration = Duration::from_secs(3);
+
 /// The sync hub's way into the shell.
 pub(crate) struct ShellLibrary {
     app: tauri::AppHandle,
 }
 
 impl ShellLibrary {
-    /// The host for `app`, kept for this module's commands too.
+    /// The host for `app`, kept for this module's commands too. It watches
+    /// the shell as soon as the shell is up.
     pub(crate) fn install(app: tauri::AppHandle) -> Arc<Self> {
-        Arc::clone(HOST.get_or_init(|| Arc::new(Self { app })))
+        let host = Arc::clone(HOST.get_or_init(|| Arc::new(Self { app })));
+        let waiting = Arc::clone(&host);
+        let _ = std::thread::Builder::new()
+            .name("sync-watch".into())
+            .spawn(move || {
+                for _ in 0..WATCH_TRIES {
+                    if waiting.watch() {
+                        return;
+                    }
+                    std::thread::sleep(WATCH_POLL);
+                }
+            });
+        host
+    }
+
+    /// Asks the shell, once, to tell what the person removes from the shared
+    /// spaces here; each change is kept and offered for undo on a thread of
+    /// its own, never in the shell's turn. True once asked.
+    fn watch(&self) -> bool {
+        if WATCHING.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(shell) = self.app.try_state::<Handle>() else {
+            return false;
+        };
+        if WATCHING.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        let (losses, received) = std::sync::mpsc::channel::<Vec<SyncLibraryLoss>>();
+        let app = self.app.clone();
+        let started = std::thread::Builder::new()
+            .name("sync-losses".into())
+            .spawn(move || {
+                for lost in received {
+                    if note_losses(lost) {
+                        let _ = try_emit_to_privileged(
+                            &app,
+                            MAIN_LABEL,
+                            EVENT_SYNC_DEVICES_CHANGED,
+                            &true,
+                        );
+                    }
+                }
+            });
+        let watcher: Arc<SyncLibraryWatcher> = Arc::new(move |lost| {
+            let _ = losses.send(lost);
+        });
+        if started.is_err()
+            || !shell.dispatch(Command::SyncLibrary(Box::new(SyncLibraryRequest::Watch {
+                watcher,
+            })))
+        {
+            WATCHING.store(false, Ordering::Release);
+            return false;
+        }
+        true
     }
 
     /// Sends `request` to the shell and waits for its answer. With a
@@ -49,6 +120,7 @@ impl ShellLibrary {
         turn: Option<&ShellTurn>,
     ) -> Result<T, HostError> {
         let shell = self.app.try_state::<Handle>().ok_or(HostError)?;
+        self.watch();
         let (reply, answer) = sync_channel(1);
         if !shell.dispatch(Command::SyncLibrary(Box::new(request(reply)))) {
             return Err(HostError);
@@ -85,6 +157,11 @@ impl LibraryHost for ShellLibrary {
             .take()
             .ok_or(HostError)?;
         Ok(settled(applied, done))
+    }
+
+    fn preview(&self, op: &Op, careful: bool) -> Result<Applied, HostError> {
+        let snapshot = self.snapshot()?;
+        Ok(decide(&snapshot, op, careful).0)
     }
 
     fn devices_changed(&self) {
@@ -426,6 +503,9 @@ fn edits_between(before: Held<'_>, after: Held<'_>) -> Vec<SyncLibraryEdit> {
         let Some(space_id) = space_id(space) else {
             continue;
         };
+        // A tab going back into a folder goes last in it, so those are
+        // added in order, after the list's other tabs.
+        let mut into_folders = Vec::new();
         for (at, item) in list.iter().enumerate().rev() {
             let Some(id) = item_id(&item.id) else {
                 continue;
@@ -435,13 +515,32 @@ fn edits_between(before: Held<'_>, after: Held<'_>) -> Vec<SyncLibraryEdit> {
                 .flatten();
             let before_tab = next.and_then(item_id);
             match was.get(item.id.as_str()) {
+                None if item.folder.is_some() => into_folders.push(SyncLibraryEdit::AddTab {
+                    id,
+                    space: space_id,
+                    section: section_of(section),
+                    url: item.url.clone(),
+                    title: item.title.clone(),
+                    before: None,
+                    folder: item.folder.clone(),
+                }),
                 None => edits.push(SyncLibraryEdit::AddTab {
                     id,
                     space: space_id,
                     section: section_of(section),
                     url: item.url.clone(),
                     title: item.title.clone(),
-                    before: before_tab,
+                    // The next tab outside a folder: one inside cannot be
+                    // named as a place among the section's own tabs.
+                    before: (section != Section::Open)
+                        .then(|| {
+                            list[at + 1..]
+                                .iter()
+                                .find(|next| next.folder.is_none())
+                                .and_then(|next| item_id(&next.id))
+                        })
+                        .flatten(),
+                    folder: None,
                 }),
                 Some((was_space, was_section, was_next, _))
                     if *was_space != space
@@ -458,6 +557,7 @@ fn edits_between(before: Held<'_>, after: Held<'_>) -> Vec<SyncLibraryEdit> {
                 Some(_) => {}
             }
         }
+        edits.extend(into_folders.into_iter().rev());
     }
     for space in before.0 {
         if !has.contains(space.id.as_str()) {
@@ -467,24 +567,327 @@ fn edits_between(before: Held<'_>, after: Held<'_>) -> Vec<SyncLibraryEdit> {
     edits
 }
 
-/// What deleting `space` here removes, as the record a synced delete keeps,
-/// or None when the space is not shared.
-fn removed_space(snapshot: &SyncLibrarySnapshot, space: &str) -> Option<Removed> {
-    let held = snapshot
-        .spaces
-        .iter()
-        .find(|held| held.id.to_string() == space)?;
-    Some(Removed::Space {
-        space: space_of(held),
-        open: held.open.iter().map(item_of).collect(),
-    })
+fn lib_section(section: SyncSection) -> Section {
+    match section {
+        SyncSection::Essentials => Section::Essentials,
+        SyncSection::Pinned => Section::Pinned,
+        SyncSection::Open => Section::Open,
+    }
 }
 
-/// This Mac's name and what deleting `space` will remove, read from the
-/// shell, when the hub runs and the space is shared.
-pub(super) fn removal_record(space: &str) -> Option<(String, Removed)> {
-    let snapshot = HOST.get()?.snapshot().ok()?;
-    Some((mac_name(), removed_space(&snapshot, space)?))
+/// The record a delete made here keeps, as a device's would. An Essential or
+/// kept tab that became an open tab is still open here, but the devices drop
+/// it: its record names the page under a new id, as the open tab keeps its
+/// own and a restore of that id would find it and add nothing.
+fn record_of(loss: &SyncLibraryLoss) -> Option<Removed> {
+    match loss {
+        SyncLibraryLoss::Space(space) => Some(Removed::Space {
+            space: space_of(space),
+            open: space.open.iter().map(item_of).collect(),
+        }),
+        SyncLibraryLoss::Tab {
+            space,
+            space_name,
+            section,
+            tab,
+        } => Some(Removed::Item {
+            space: space.to_string(),
+            space_name: space_name.clone(),
+            section: lib_section(*section),
+            item: item_of(tab),
+        }),
+        SyncLibraryLoss::Unkept {
+            space,
+            space_name,
+            section,
+            tab,
+            ..
+        } => Some(Removed::Item {
+            space: space.to_string(),
+            space_name: space_name.clone(),
+            section: lib_section(*section),
+            item: LibItem {
+                id: ItemId::generate().to_string(),
+                ..item_of(tab)
+            },
+        }),
+    }
+}
+
+/// An Essential or kept tab to put back where it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeepBack {
+    id: ItemId,
+    space: SpaceId,
+    section: SyncSection,
+    before: Option<ItemId>,
+    /// The record kept of it, dropped once it is kept again.
+    record: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UndoAction {
+    /// Back into the Essentials or kept tabs, last first so each finds the
+    /// tab it stood before.
+    Keep(Vec<KeepBack>),
+    /// Records of deletes made here, put back.
+    Restore(Vec<i64>),
+}
+
+#[derive(Clone, Debug)]
+struct Offer {
+    view: SyncUndo,
+    action: UndoAction,
+    at: Instant,
+}
+
+static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
+static OFFERS: AtomicU64 = AtomicU64::new(0);
+
+fn offer_slot() -> std::sync::MutexGuard<'static, Option<Offer>> {
+    OFFER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What this change offers to undo, joined to the last offer when it is
+/// of the same kind and came just before.
+fn next_offer(
+    last: Option<&Offer>,
+    kind: SyncUndoKind,
+    title: &str,
+    action: UndoAction,
+    now: Instant,
+) -> Offer {
+    let joined = last.filter(|last| {
+        last.view.kind == kind && now.saturating_duration_since(last.at) < UNDO_JOINS
+    });
+    let (count, action) = match (joined.map(|last| (&last.view, &last.action)), action) {
+        (Some((view, UndoAction::Keep(had))), UndoAction::Keep(more)) => (
+            view.count
+                .saturating_add(u32::try_from(more.len()).unwrap_or(u32::MAX)),
+            UndoAction::Keep(had.iter().cloned().chain(more).collect()),
+        ),
+        (Some((view, UndoAction::Restore(had))), UndoAction::Restore(more)) => (
+            view.count
+                .saturating_add(u32::try_from(more.len()).unwrap_or(u32::MAX)),
+            UndoAction::Restore(had.iter().copied().chain(more).collect()),
+        ),
+        (_, action) => {
+            let count = match &action {
+                UndoAction::Keep(list) => list.len(),
+                UndoAction::Restore(list) => list.len(),
+            };
+            (u32::try_from(count).unwrap_or(u32::MAX), action)
+        }
+    };
+    Offer {
+        view: SyncUndo {
+            key: format!("undo-{}", OFFERS.fetch_add(1, Ordering::Relaxed) + 1),
+            kind,
+            title: title.to_owned(),
+            count,
+        },
+        action,
+        at: now,
+    }
+}
+
+/// Keeps a record of each delete made here, when a device is linked, and
+/// offers to undo what spread to the devices. True when anything changed
+/// that the sidebar or Settings show.
+fn note_losses(lost: Vec<SyncLibraryLoss>) -> bool {
+    let Some(sidecar) = sync_settings::sidecar() else {
+        return false;
+    };
+    keep_losses(
+        &sidecar,
+        &mac_name(),
+        &lost,
+        zephium_sync::auth::now_unix(),
+        &mut offer_slot(),
+        Instant::now(),
+    )
+}
+
+/// [`note_losses`] for one sync file and offer slot.
+fn keep_losses(
+    sidecar: &zephium_sync::sidecar::Sidecar,
+    by: &str,
+    lost: &[SyncLibraryLoss],
+    now: i64,
+    slot: &mut Option<Offer>,
+    at: Instant,
+) -> bool {
+    let linked = sidecar
+        .devices()
+        .is_ok_and(|devices| devices.iter().any(zephium_sync::sidecar::Device::linked));
+    if !linked {
+        return false;
+    }
+    let careful = sidecar.careful_deletes().unwrap_or(false);
+    let mut kept = Vec::new();
+    let mut unkept: Vec<(SyncSection, KeepBack, String)> = Vec::new();
+    for loss in lost {
+        if let SyncLibraryLoss::Unkept {
+            space,
+            section,
+            before,
+            tab,
+            ..
+        } = loss
+        {
+            // In the careful mode the devices keep it as an open tab: nothing
+            // is lost there to keep a record of.
+            let record = (!careful)
+                .then(|| record_of(loss))
+                .flatten()
+                .and_then(|removed| sidecar.add_trash(by, &removed, now).ok());
+            unkept.push((
+                *section,
+                KeepBack {
+                    id: tab.id,
+                    space: *space,
+                    section: *section,
+                    before: *before,
+                    record,
+                },
+                tab.title.clone(),
+            ));
+        } else if let Some(removed) = record_of(loss) {
+            if let Ok(entry) = sidecar.add_trash(by, &removed, now) {
+                if let SyncLibraryLoss::Tab { tab, .. } = loss {
+                    kept.push((entry, tab.title.clone()));
+                }
+            }
+        }
+    }
+    // In the careful mode nothing spreads as a removal: the devices keep
+    // what went as open tabs.
+    if !careful {
+        if let Some((_, title)) = kept.first() {
+            let action = UndoAction::Restore(kept.iter().map(|(entry, _)| *entry).collect());
+            *slot = Some(next_offer(
+                slot.as_ref(),
+                SyncUndoKind::Removed,
+                title,
+                action,
+                at,
+            ));
+        }
+        for section in [SyncSection::Essentials, SyncSection::Pinned] {
+            let back: Vec<&(SyncSection, KeepBack, String)> = unkept
+                .iter()
+                .filter(|(from, ..)| *from == section)
+                .collect();
+            let Some((_, _, title)) = back.first() else {
+                continue;
+            };
+            let kind = if section == SyncSection::Essentials {
+                SyncUndoKind::Essentials
+            } else {
+                SyncUndoKind::Pinned
+            };
+            let action = UndoAction::Keep(back.iter().map(|(_, keep, _)| keep.clone()).collect());
+            *slot = Some(next_offer(slot.as_ref(), kind, title, action, at));
+        }
+    }
+    true
+}
+
+/// The change made here that the sidebar offers to undo now, if any. A
+/// sidebar drawn later shows only one made just now.
+pub(super) fn undo_offer() -> Option<SyncUndo> {
+    offer_slot()
+        .as_ref()
+        .filter(|offer| offer.at.elapsed() < UNDO_FOR)
+        .map(|offer| offer.view.clone())
+}
+
+/// The offer `key` taken from `slot`, while it is the latest. A line the
+/// person holds with the pointer, the keyboard or a screen reader stays as
+/// long as it is held, so its Undo works however long that is.
+fn take_offer(slot: &mut Option<Offer>, key: &str) -> Option<Offer> {
+    if slot.as_ref().is_some_and(|offer| offer.view.key == key) {
+        slot.take()
+    } else {
+        None
+    }
+}
+
+/// Drops the records of what was kept again: nothing is left to restore.
+fn forget_records(sidecar: &zephium_sync::sidecar::Sidecar, back: &[KeepBack]) {
+    for record in back.iter().filter_map(|keep| keep.record) {
+        let _ = sidecar.remove_trash(record);
+    }
+}
+
+/// Undoes the change offered as `key`, once; false when it is no longer
+/// offered or the browser could not.
+pub(super) fn undo(key: &str) -> bool {
+    let offer = take_offer(&mut offer_slot(), key);
+    let (Some(offer), Some(host)) = (offer, HOST.get()) else {
+        return false;
+    };
+    let done = match offer.action {
+        UndoAction::Keep(back) => {
+            let again = host.keep_again(&back);
+            // A record stays for any that did not go back.
+            if again == back.len() {
+                if let Some(sidecar) = sync_settings::sidecar() {
+                    forget_records(&sidecar, &back);
+                }
+            }
+            again > 0
+        }
+        // Each record is put back, whatever the others do.
+        UndoAction::Restore(entries) => {
+            entries
+                .into_iter()
+                .map(restore)
+                .filter(|done| *done)
+                .count()
+                > 0
+        }
+    };
+    host.devices_changed();
+    done
+}
+
+impl ShellLibrary {
+    /// Puts Essentials and kept tabs that became open tabs back in place;
+    /// how many went back.
+    fn keep_again(&self, back: &[KeepBack]) -> usize {
+        let back = back.to_vec();
+        let decide: Arc<SyncLibraryDecider> = Arc::new(move |_: &SyncLibrarySnapshot| {
+            back.iter()
+                .rev()
+                .map(|keep| SyncLibraryEdit::MoveTab {
+                    id: keep.id,
+                    space: keep.space,
+                    section: keep.section,
+                    before: keep.before,
+                })
+                .collect()
+        });
+        self.ask(|reply| SyncLibraryRequest::Apply { decide, reply }, None)
+            .map_or(0, |done| done.applied)
+    }
+}
+
+/// Puts back record `entry` of a synced delete, as a device's restore does.
+pub(super) fn restore(entry: i64) -> bool {
+    let (Some(host), Some(sidecar)) = (HOST.get(), sync_settings::sidecar()) else {
+        return false;
+    };
+    let restored = zephium_sync::hub::restore_trash(
+        host.as_ref(),
+        &sidecar,
+        entry,
+        zephium_sync::auth::now_unix(),
+    );
+    host.devices_changed();
+    restored.is_ok_and(|outcome| outcome != Outcome::Refused)
 }
 
 /// The profile linked devices share, when the hub runs and the browser is up.

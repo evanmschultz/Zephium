@@ -879,6 +879,18 @@ impl Sidecar {
         Ok(self.trash(now)?.into_iter().find(|entry| entry.id == id))
     }
 
+    /// Puts `removed` in record `id` in place of what it held, as when a
+    /// delete kept before it was made removed more or less than foreseen;
+    /// true when the record is still there.
+    pub fn replace_trash(&self, id: i64, removed: &Removed) -> Result<bool, SidecarError> {
+        let body = serde_json::to_string(removed)
+            .map_err(|_| SidecarError::Invalid("a removed item could not be kept"))?;
+        Ok(self.conn.execute(
+            "UPDATE sync_trash SET body = ?2 WHERE id = ?1",
+            params![id, body],
+        )? > 0)
+    }
+
     /// Drops a record, as after it was put back; true when one went.
     pub fn remove_trash(&self, id: i64) -> Result<bool, SidecarError> {
         Ok(self

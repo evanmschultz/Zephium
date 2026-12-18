@@ -319,12 +319,17 @@ fn read_command(sender: &AnyObject) -> Option<(Shortcut, Option<(String, isize)>
 
 /// What the shortcuts can act on now.
 fn context(app: &AppHandle) -> Context {
+    // The space shown's tabs and the spaces first: neither may be read
+    // while the tab list is locked.
+    let tabs = ops::shown_tabs(app).len();
+    let spaces = super::library::space_count(app);
     let shared = app.state::<Shared>();
     let model = shared.model();
     let tab = model.active_id().and_then(|id| model.tab(id));
     let page = tab.is_some_and(|tab| !pages::is_blank(&tab.url));
     Context {
-        tabs: model.tab_count(),
+        tabs,
+        spaces,
         page,
         loaded: page && tab.is_some_and(|tab| tab.error.is_none()),
         can_go_back: tab.is_some_and(|tab| tab.can_go_back),
@@ -376,6 +381,9 @@ pub(crate) fn perform(app: &AppHandle, shortcut: Shortcut, keys: Option<(String,
         Shortcut::NextTab => ops::step_tab(app, true),
         Shortcut::PreviousTab => ops::step_tab(app, false),
         Shortcut::ShowTab(number) => ops::show_tab(app, number),
+        Shortcut::ShowSpace(number) => super::library::show_space(app, number),
+        Shortcut::NextSpace => super::library::step_space(app, true),
+        Shortcut::PreviousSpace => super::library::step_space(app, false),
         Shortcut::CloseSheet => {
             ops::chrome_command(app, ChromeCommand::CloseSheet);
             // The page under the sheet gets the keys back, as in Safari.

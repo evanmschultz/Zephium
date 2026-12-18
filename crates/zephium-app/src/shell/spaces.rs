@@ -401,6 +401,7 @@ impl Shell {
                 self.close_in_any_space(blank);
             }
         }
+        self.watch_space_delete(id);
         let essentials = self
             .items
             .roots(Placement::Favorites { space: id })

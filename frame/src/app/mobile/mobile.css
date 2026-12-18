@@ -7,6 +7,7 @@
 @import "tailwindcss" source(none);
 @import "../../styles/tokens/primitive.css";
 @import "../../styles/tokens.css";
+@import "../../styles/tokens/avatar.css";
 @import "../../styles/axes/contrast.css";
 @import "../../styles/axes/motion.css";
 @import "../../styles/controls.css";

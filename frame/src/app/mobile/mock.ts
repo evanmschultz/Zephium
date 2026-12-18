@@ -3,13 +3,19 @@ import type {
   Args,
   ChromeCommand,
   Command,
+  DeleteWarning,
   HistoryEntry,
-  MacSession,
+  ItemView,
+  LibraryCommand,
+  LibraryReply,
+  LibraryState,
   PageLayout,
   Reply,
+  SpaceView,
   State,
   Tab,
   Transport,
+  TrashView,
 } from "./ipc";
 import { hostOf, looksLikeAddress } from "./model/format";
 
@@ -37,6 +43,10 @@ export type MockTransport = Transport & {
   failNext(command: Command): void;
   /** Sends the current state as native would after a change. */
   emit(): void;
+  /** The spaces as native holds them now. */
+  library(): LibraryState;
+  /** Changes the spaces as another device would, then sends them. */
+  remote(change: (library: LibraryState) => void): void;
   /** Sends a notice as native would, as after a pairing confirmed natively. */
   notify(message: string): void;
   /** The Mac approves the pairing that waits, as native reports it. */
@@ -76,28 +86,112 @@ const APPLET: AppletInfo = {
   ready: true,
 };
 
-const MAC: MacSession = {
-  spaces: [
-    {
-      name: "Personal",
-      favorites: [
-        { url: "https://mail.proton.me/", title: "Proton Mail" },
-        { url: "https://calendar.google.com/", title: "Calendar" },
-      ],
-      pinned: [{ url: "https://github.com/notifications", title: "Notifications · GitHub" }],
-      today: [
-        { url: "https://www.nytimes.com/", title: "The New York Times" },
-        { url: "https://tailscale.com/kb/1081/magicdns", title: "MagicDNS · Tailscale Docs" },
-      ],
-    },
-    {
-      name: "Work",
-      favorites: [{ url: "https://linear.app/", title: "Linear" }],
-      pinned: [],
-      today: [{ url: "https://docs.rs/tauri/latest/tauri/", title: "tauri - Rust" }],
-    },
-  ],
-};
+const item = (id: string, url: string, title: string): ItemView => ({
+  id,
+  url,
+  title,
+  pending: false,
+});
+
+/** The spaces of a linked Mac: two spaces, Essentials, a kept page, the Mac and an iPad. */
+function linkedLibrary(now: number): LibraryState {
+  return {
+    spaces: [
+      {
+        id: "space-work",
+        name: "Work",
+        look: { icon: { symbol: 1 }, color: 1 },
+        essentials: [
+          item("item-mail", "https://mail.proton.me/", "Proton Mail"),
+          item("item-cal", "https://calendar.google.com/", "Calendar"),
+          item("item-linear", "https://linear.app/", "Linear"),
+        ],
+        pinned: [item("item-notes", "https://github.com/notifications", "Notifications · GitHub")],
+        tabCount: 0,
+      },
+      {
+        id: "space-home",
+        name: "Home",
+        look: { icon: { symbol: 2 }, color: 5 },
+        essentials: [item("item-news", "https://www.nytimes.com/", "The New York Times")],
+        pinned: [],
+        tabCount: 0,
+      },
+    ],
+    currentSpaceId: "space-work",
+    tabSpaces: {},
+    tabItems: {},
+    devices: [
+      {
+        id: "mac",
+        name: "MacBook Pro",
+        kind: "Mac",
+        tabs: [
+          {
+            url: "https://tailscale.com/kb/1081/magicdns",
+            title: "MagicDNS · Tailscale Docs",
+            spaceId: "space-work",
+            active: true,
+          },
+          {
+            url: "https://docs.rs/tauri/latest/tauri/",
+            title: "tauri - Rust",
+            spaceId: "space-work",
+            active: false,
+          },
+          {
+            url: "https://www.bbc.co.uk/food",
+            title: "BBC Food",
+            spaceId: "space-home",
+            active: false,
+          },
+        ],
+      },
+      {
+        id: "ipad",
+        name: "iPad",
+        kind: "iPad",
+        lastSeen: now - 600,
+        tabs: [
+          {
+            url: "https://en.wikipedia.org/wiki/Kite",
+            title: "Kite - Wikipedia",
+            spaceId: "space-home",
+            active: true,
+          },
+        ],
+      },
+    ],
+    carefulDeletes: false,
+    trash: [
+      {
+        id: 1,
+        removedAt: now - 3_600,
+        by: "MacBook Pro",
+        kind: "item",
+        name: "Team wiki",
+        url: "https://wiki.example/",
+        spaceName: "Work",
+        count: 1,
+      },
+    ],
+    sync: { pendingEdits: 0, macSupported: true, lastExchangeAt: now - 30 },
+  };
+}
+
+/** A device that never linked: one space of its own. */
+function localLibrary(): LibraryState {
+  return {
+    spaces: [{ id: "local", name: "Personal", look: {}, essentials: [], pinned: [], tabCount: 0 }],
+    currentSpaceId: "local",
+    tabSpaces: {},
+    tabItems: {},
+    devices: [],
+    carefulDeletes: false,
+    trash: [],
+    sync: { pendingEdits: 0 },
+  };
+}
 
 const copyOf = <T>(value: T): T =>
   value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
@@ -106,6 +200,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const loadMs = options.loadMs ?? 0;
   const listeners = new Set<(state: State) => void>();
+  const libraryListeners = new Set<(library: LibraryState) => void>();
   const noticeListeners = new Set<(message: string) => void>();
   const commandListeners = new Set<(command: ChromeCommand) => void>();
   const calls: MockTransport["calls"] = [];
@@ -136,6 +231,15 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     navigation: false,
   };
   state.activeId = state.tabs[0]?.id ?? null;
+  const library: LibraryState = options.paired ? linkedLibrary(now()) : localLibrary();
+  /** What each record of a delete puts back. */
+  const removed = new Map<
+    number,
+    | { kind: "space"; space: SpaceView; at: number }
+    | { kind: "item"; spaceId: string; shelf: "essentials" | "pinned"; item: ItemView }
+  >();
+  let nextItem = 1;
+  let nextRecord = 100;
   const history: HistoryEntry[] = options.empty
     ? []
     : Array.from({ length: 40 }, (_, at) => {
@@ -146,10 +250,42 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
         .map((entry) => ({ ...entry, id: nextVisit++ }))
         .reverse();
 
+  const spaceOf = (id: string) => library.tabSpaces[id] ?? library.currentSpaceId ?? "";
+  const findItem = (id: string) => {
+    for (const space of library.spaces)
+      for (const shelf of ["essentials", "pinned"] as const) {
+        const at = space[shelf].findIndex((each) => each.id === id);
+        if (at >= 0) return { space, shelf, at, item: space[shelf][at]! };
+      }
+    return null;
+  };
+  /** As native: new tabs go to the space shown, closed ones leave, the space shown follows the tab in front. */
+  const settleLibrary = () => {
+    const ids = new Set(state.tabs.map((tab) => tab.id));
+    for (const id of Object.keys(library.tabSpaces)) if (!ids.has(id)) delete library.tabSpaces[id];
+    for (const id of Object.keys(library.tabItems))
+      if (!ids.has(id) || !findItem(library.tabItems[id]!)) delete library.tabItems[id];
+    const known = new Set(library.spaces.map((space) => space.id));
+    if (!library.currentSpaceId || !known.has(library.currentSpaceId))
+      library.currentSpaceId = library.spaces[0]?.id ?? null;
+    for (const tab of state.tabs)
+      if (!library.tabSpaces[tab.id] || !known.has(library.tabSpaces[tab.id]!))
+        library.tabSpaces[tab.id] = library.currentSpaceId ?? "";
+    if (state.activeId) library.currentSpaceId = spaceOf(state.activeId);
+    for (const space of library.spaces)
+      space.tabCount = state.tabs.filter((tab) => spaceOf(tab.id) === space.id).length;
+  };
+  const emitLibrary = () => {
+    settleLibrary();
+    const sent = copyOf(library);
+    for (const listener of libraryListeners) listener(sent);
+  };
   const emit = () => {
     const sent = copyOf(state);
     for (const listener of listeners) listener(sent);
+    emitLibrary();
   };
+  settleLibrary();
   const find = (id: string) => {
     const found = state.tabs.find((item) => item.id === id);
     if (!found) throw new Error("no such tab");
@@ -180,6 +316,226 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     else finish();
   };
 
+  const warning = (command: LibraryCommand): DeleteWarning => {
+    const paired = state.sync.paired;
+    const devices = paired ? library.devices.map((device) => device.name) : [];
+    const careful = library.carefulDeletes;
+    if (command.kind === "checkDeleteSpace") {
+      const space = library.spaces.find((each) => each.id === command.id);
+      if (!space) throw new Error("that space no longer exists");
+      const items = space.essentials.length + space.pinned.length;
+      const tabsHere = state.tabs.filter((tab) => spaceOf(tab.id) === space.id).length;
+      const refusal =
+        library.spaces.length === 1
+          ? "lastSpace"
+          : careful && (items > 0 || tabsHere > 0)
+            ? "notEmpty"
+            : null;
+      return {
+        target: { kind: "space", id: space.id, name: space.name },
+        refusal,
+        spreads: paired && refusal === null,
+        carefulDeletes: careful,
+        devices,
+        items,
+        tabsHere,
+        restoreDays: 30,
+      };
+    }
+    if (command.kind !== "checkRemoveItem") throw new Error("not a check");
+    const found = findItem(command.id);
+    if (!found) throw new Error("that page is no longer kept");
+    return {
+      target: {
+        kind: "item",
+        id: found.item.id,
+        title: found.item.title,
+        url: found.item.url,
+        shelf: found.shelf,
+        spaceId: found.space.id,
+        spaceName: found.space.name,
+      },
+      spreads: paired && !careful,
+      carefulDeletes: careful,
+      devices,
+      items: 0,
+      tabsHere: 0,
+      restoreDays: 30,
+    };
+  };
+  const record = (entry: Omit<TrashView, "id" | "removedAt" | "by">) => {
+    const id = nextRecord++;
+    if (state.sync.paired)
+      library.trash.unshift({ ...entry, id, removedAt: now(), by: state.device ?? "iPhone" });
+    return id;
+  };
+  const openTab = (url: string, title: string, space: string | null) => {
+    const opened = tab(url, title);
+    state.tabs.push(opened);
+    state.activeId = opened.id;
+    if (space) library.tabSpaces[opened.id] = space;
+    return opened;
+  };
+  const runLibrary = (command: LibraryCommand): LibraryReply => {
+    const done = (): LibraryReply => {
+      emit();
+      return { kind: "done" };
+    };
+    switch (command.kind) {
+      case "state":
+        settleLibrary();
+        return { kind: "state", state: copyOf(library) };
+      case "selectSpace": {
+        if (!library.spaces.some((space) => space.id === command.id))
+          throw new Error("that space no longer exists");
+        library.currentSpaceId = command.id;
+        const mates = state.tabs.filter((each) => spaceOf(each.id) === command.id);
+        if (!mates.some((each) => each.id === state.activeId))
+          state.activeId = mates.at(-1)?.id ?? null;
+        return done();
+      }
+      case "createSpace": {
+        if (!command.name.trim()) throw new Error("a space needs a name");
+        const id = `space-${nextItem++}`;
+        library.spaces.push({
+          id,
+          name: command.name.trim(),
+          look: command.look ?? {},
+          essentials: [],
+          pinned: [],
+          tabCount: 0,
+        });
+        emit();
+        return { kind: "created", id };
+      }
+      case "renameSpace":
+      case "setSpaceLook": {
+        const space = library.spaces.find((each) => each.id === command.id);
+        if (!space) throw new Error("that space no longer exists");
+        if (command.kind === "renameSpace") {
+          if (!command.name.trim()) throw new Error("a space needs a name");
+          space.name = command.name.trim();
+        } else space.look = command.look;
+        return done();
+      }
+      case "reorderSpace": {
+        const at = library.spaces.findIndex((each) => each.id === command.id);
+        if (at < 0) throw new Error("that space no longer exists");
+        const [space] = library.spaces.splice(at, 1);
+        const before = command.before
+          ? library.spaces.findIndex((each) => each.id === command.before)
+          : -1;
+        library.spaces.splice(before < 0 ? library.spaces.length : before, 0, space!);
+        return done();
+      }
+      case "checkDeleteSpace":
+      case "checkRemoveItem":
+        return { kind: "warning", warning: warning(command) };
+      case "deleteSpace": {
+        const check = warning({ kind: "checkDeleteSpace", id: command.id });
+        if (check.refusal === "lastSpace") throw new Error("every device keeps at least one space");
+        if (check.refusal) throw new Error("in careful mode only an empty space can be deleted");
+        const at = library.spaces.findIndex((each) => each.id === command.id);
+        const [space] = library.spaces.splice(at, 1);
+        const id = record({
+          kind: "space",
+          name: space!.name,
+          spaceName: space!.name,
+          count: space!.essentials.length + space!.pinned.length,
+        });
+        removed.set(id, { kind: "space", space: space!, at });
+        for (const each of state.tabs.filter((tab) => spaceOf(tab.id) === command.id))
+          handlers.tab_close({ id: each.id });
+        return done();
+      }
+      case "addItem": {
+        const spaceId = command.spaceId ?? library.currentSpaceId;
+        const space = library.spaces.find((each) => each.id === spaceId);
+        if (!space) throw new Error("that space no longer exists");
+        if (!/^https?:/u.test(command.url)) throw new Error("only web pages can be kept");
+        let kept = space[command.shelf].find((each) => each.url === command.url);
+        if (!kept) {
+          kept = {
+            ...item(`item-${nextItem++}`, command.url, command.title),
+            pending: state.sync.paired,
+          };
+          space[command.shelf].push(kept);
+        }
+        if (command.tabId) {
+          library.tabItems[command.tabId] = kept.id;
+          library.tabSpaces[command.tabId] = space.id;
+        }
+        emit();
+        return { kind: "created", id: kept.id };
+      }
+      case "moveItem": {
+        const found = findItem(command.id);
+        const to = library.spaces.find((each) => each.id === command.spaceId);
+        if (!found || !to) throw new Error("that page is no longer kept");
+        found.space[found.shelf].splice(found.at, 1);
+        to[command.shelf].push(found.item);
+        return done();
+      }
+      case "unkeepItem":
+      case "removeItem": {
+        const found = findItem(command.id);
+        if (!found) throw new Error("that page is no longer kept");
+        found.space[found.shelf].splice(found.at, 1);
+        if (command.kind === "removeItem") {
+          const id = record({
+            kind: "item",
+            name: found.item.title || found.item.url,
+            url: found.item.url,
+            spaceName: found.space.name,
+            count: 1,
+          });
+          removed.set(id, {
+            kind: "item",
+            spaceId: found.space.id,
+            shelf: found.shelf,
+            item: found.item,
+          });
+        }
+        return done();
+      }
+      case "openItem": {
+        const found = findItem(command.id);
+        if (!found) throw new Error("that page is no longer kept");
+        const bound = Object.entries(library.tabItems).find(([, id]) => id === command.id)?.[0];
+        if (bound) state.activeId = bound;
+        else
+          library.tabItems[openTab(found.item.url, found.item.title, found.space.id).id] =
+            command.id;
+        library.currentSpaceId = found.space.id;
+        return done();
+      }
+      case "moveTab": {
+        if (!state.tabs.some((each) => each.id === command.tabId))
+          throw new Error("that tab is closed");
+        library.tabSpaces[command.tabId] = command.spaceId;
+        return done();
+      }
+      case "openRemoteTab":
+        openTab(command.url, command.title, library.currentSpaceId);
+        return done();
+      case "setCarefulDeletes":
+        library.carefulDeletes = command.careful;
+        return done();
+      case "restoreTrash": {
+        const entry = removed.get(command.entry);
+        const at = library.trash.findIndex((each) => each.id === command.entry);
+        if (at < 0) throw new Error("that page is no longer kept");
+        const [kept] = library.trash.splice(at, 1);
+        if (entry?.kind === "space") library.spaces.splice(entry.at, 0, entry.space);
+        if (entry?.kind === "item")
+          library.spaces.find((each) => each.id === entry.spaceId)?.[entry.shelf].push(entry.item);
+        if (!entry && kept?.url)
+          library.spaces[0]?.pinned.push(item(`item-${nextItem++}`, kept.url, kept.name));
+        return done();
+      }
+    }
+  };
+
   const handlers: { [C in Command]: (args: Args<C>) => Reply<C> } = {
     mobile_bootstrap: () => copyOf(state),
     tab_open: ({ url, private: isPrivate }) => {
@@ -198,9 +554,11 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     tab_close: ({ id }) => {
       const at = state.tabs.findIndex((item) => item.id === id);
       if (at < 0) throw new Error("no such tab");
+      const space = spaceOf(id);
+      const mates = state.tabs.filter((tab) => spaceOf(tab.id) === space);
+      const mate = mates.findIndex((tab) => tab.id === id);
       state.tabs.splice(at, 1);
-      if (state.activeId === id)
-        state.activeId = (state.tabs[at] ?? state.tabs[at - 1])?.id ?? null;
+      if (state.activeId === id) state.activeId = (mates[mate + 1] ?? mates[mate - 1])?.id ?? null;
       emit();
     },
     tab_activate: ({ id }) => {
@@ -305,15 +663,12 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       state.sync = { ...state.sync, enabled };
       emit();
     },
-    mac_session: () => {
-      if (!state.sync.paired) throw new Error("not paired");
-      return copyOf(MAC);
-    },
     settings_set: ({ settings }) => {
       if (settings.pageLayout !== state.settings.pageLayout) state.navigation = false;
       state.settings = { ...settings };
       emit();
     },
+    library: ({ command }) => runLibrary(command),
     applets_list: () => applets.map((applet) => ({ ...applet })),
     applet_pair: ({ link }) => {
       const name = new URLSearchParams(link.slice(link.indexOf("?") + 1)).get("name");
@@ -357,6 +712,14 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
   return {
     calls,
     emit,
+    library: () => {
+      settleLibrary();
+      return copyOf(library);
+    },
+    remote(change) {
+      change(library);
+      emitLibrary();
+    },
     snapshot: () => copyOf(state),
     failNext: (command) => void failing.add(command),
     async invoke(command, args) {
@@ -368,6 +731,10 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     async onState(handler) {
       listeners.add(handler);
       return () => void listeners.delete(handler);
+    },
+    async onLibrary(handler) {
+      libraryListeners.add(handler);
+      return () => void libraryListeners.delete(handler);
     },
     notify(message) {
       for (const listener of noticeListeners) listener(message);

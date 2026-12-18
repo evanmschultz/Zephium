@@ -284,6 +284,7 @@ pub struct Shell {
     closed_projected: Vec<(ProfileId, zephium_core::ids::ClosedSessionId)>,
     roster: profile_roster::RosterState,
     space_memory: spaces::SpaceMemory,
+    sync_watch: sync_library::SyncWatch,
     /// Kinds of application link each profile's sites may open without
     /// asking, as (site, scheme). Saved profiles read theirs from the store;
     /// a private profile keeps them only until the session ends.
@@ -558,6 +559,7 @@ impl Shell {
             closed_projected: Vec::new(),
             roster: profile_roster::RosterState::default(),
             space_memory: spaces::SpaceMemory::default(),
+            sync_watch: Default::default(),
             app_link_sites: std::collections::HashMap::new(),
             popup_sites: std::collections::HashMap::new(),
             download_sites: std::collections::HashMap::new(),

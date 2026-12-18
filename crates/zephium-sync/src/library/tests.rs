@@ -63,6 +63,7 @@ fn add(n: u32, space: u32, section: Section, url: &str) -> Op {
         url: url.into(),
         title: "T".into(),
         before: None,
+        folder: None,
     }
 }
 
@@ -291,6 +292,7 @@ fn additions_land_once_and_in_the_first_space_when_theirs_is_gone() {
         url: "https://first.example/".into(),
         title: "T".into(),
         before: Some(id(11)),
+        folder: None,
     };
     assert_eq!(run(&mut lib, &first), Outcome::Applied);
     assert_eq!(lib.spaces[0].essentials[0].url, "https://first.example/");
@@ -336,13 +338,39 @@ fn a_move_applies_only_from_the_space_the_sender_saw() {
         apply(&mut lib, &moved(2, Section::Pinned), false, Some(&mut open)).outcome,
         Outcome::Unchanged
     );
-    // Out to the open tabs: it leaves the library, nothing closes.
+    // Out to the open tabs: it leaves the library, nothing closes. The
+    // devices drop it, so it is recorded, under a new id.
+    let unkept = apply(&mut lib, &moved(2, Section::Open), false, Some(&mut open));
+    assert_eq!(unkept.outcome, Outcome::Applied);
+    let Some(Removed::Item {
+        space,
+        space_name,
+        section,
+        item,
+    }) = unkept.removed
+    else {
+        panic!("an unkept page is recorded: {unkept:?}");
+    };
     assert_eq!(
-        apply(&mut lib, &moved(2, Section::Open), false, Some(&mut open)).outcome,
-        Outcome::Applied
+        (space, space_name.as_str(), section),
+        (id(2), "Home", Section::Pinned)
     );
+    assert_eq!(item.url, "https://docs.example/");
+    assert_ne!(item.id, id(12));
     assert!(lib.spaces[1].pinned.is_empty());
     assert_eq!(open.len(), 1);
+    // In the careful mode the devices keep it open: no record.
+    let mut careful = library();
+    let kept_open = apply(
+        &mut careful,
+        &moved(1, Section::Open),
+        true,
+        Some(&mut Vec::new()),
+    );
+    assert_eq!(
+        (kept_open.outcome, kept_open.removed),
+        (Outcome::Applied, None)
+    );
     // And back in from the open tabs.
     assert_eq!(
         apply(
@@ -483,6 +511,7 @@ fn edits_use_tagged_json() {
             url: "https://a.example/".into(),
             title: "A".into(),
             before: None,
+            folder: None,
         }
     );
 }
@@ -645,6 +674,112 @@ fn removals_elsewhere_are_reported_and_own_removals_are_not() {
     assert!(report.changed);
     assert_eq!(phone.view().spaces[0].essentials.len(), 2);
     assert_eq!(report.declined[0].1, Outcome::Refused);
+}
+
+#[test]
+fn an_essential_the_mac_closed_under_a_new_id_is_not_removed_elsewhere() {
+    let mut phone = phone();
+    // Closing an Essential on the Mac only unloads it, under a new id; the
+    // pinned tab the Mac closed for good is gone.
+    let mut mac = library();
+    mac.spaces[0].essentials[0].id = id(19);
+    mac.spaces[0].pinned.clear();
+    let report = phone.merge("v2".into(), Some(mac), &[]);
+    assert_eq!(
+        report
+            .removed
+            .iter()
+            .map(|removed| removed.item.id.clone())
+            .collect::<Vec<_>>(),
+        [id(13)]
+    );
+}
+
+#[test]
+fn edits_naming_an_item_the_mac_reloaded_follow_its_new_id() {
+    let mut phone = phone();
+    // Sent: a move of the Essential; made meanwhile: a removal of the kept
+    // tab. On the Mac both were closed, and so only unloaded, under new ids.
+    phone
+        .edit(Op::ItemMove {
+            id: id(11),
+            space: id(2),
+            section: Section::Essentials,
+            before: None,
+            expect_space: id(1),
+        })
+        .unwrap();
+    let sent = answered(&phone, Outcome::Refused);
+    phone
+        .edit(Op::ItemRemove {
+            id: id(13),
+            expect_url: "https://wiki.example/".into(),
+        })
+        .unwrap();
+    let mut mac = library();
+    mac.spaces[0].essentials[0].id = id(19);
+    mac.spaces[0].pinned[0].id = id(18);
+    let report = phone.merge("v2".into(), Some(mac.clone()), &sent);
+    assert_eq!(
+        sorted(report.rebound.clone()),
+        [(id(11), id(19)), (id(13), id(18))]
+    );
+    assert!(report.declined.is_empty(), "{:?}", report.declined);
+    assert!(report.removed.is_empty(), "{:?}", report.removed);
+    // Both go to the Mac again under the new ids, the older first.
+    assert_eq!(phone.queue.len(), 2);
+    assert_ne!(phone.queue[0].id, sent[0].id, "a new edit, not a resend");
+    assert!(matches!(&phone.queue[0].op, Op::ItemMove { id: moved, .. } if *moved == id(19)));
+    assert!(matches!(&phone.queue[1].op, Op::ItemRemove { id: gone, .. } if *gone == id(18)));
+    let view = phone.view();
+    assert!(view.spaces[1]
+        .essentials
+        .iter()
+        .any(|item| item.id == id(19)));
+    assert!(view.spaces[0].pinned.is_empty());
+
+    // An edit the Mac applied is not sent again.
+    let applied = answered(&phone, Outcome::Applied);
+    let mut later = mac;
+    later.spaces[1].essentials[0].id = id(17);
+    phone.merge("v3".into(), Some(later), &applied);
+    assert!(phone.queue.is_empty());
+}
+
+fn sorted(mut pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+    pairs.sort();
+    pairs
+}
+
+#[test]
+fn a_restore_puts_kept_tabs_back_in_their_folder() {
+    let mut lib = library();
+    lib.spaces[0].pinned[0].folder = Some("Reading".into());
+    let before = lib.spaces[0].clone();
+    let removed = apply(&mut lib, &Op::SpaceDelete { id: id(1) }, false, None)
+        .removed
+        .unwrap();
+    let ops = removed.restore_ops();
+    assert!(ops.iter().all(Op::is_valid));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        Op::ItemAdd { folder: Some(name), .. } if name == "Reading"
+    )));
+    for op in &ops {
+        assert_eq!(run(&mut lib, op), Outcome::Applied);
+    }
+    assert_eq!(lib.spaces[1], before, "the folder came back with its tab");
+
+    // A folder name out of bounds makes the edit invalid.
+    let mut bad = add(40, 1, Section::Pinned, "https://a.example/");
+    if let Op::ItemAdd { folder, .. } = &mut bad {
+        *folder = Some("x".repeat(MAX_FOLDER_NAME_CHARS + 1));
+    }
+    assert!(!bad.is_valid());
+    if let Op::ItemAdd { folder, .. } = &mut bad {
+        *folder = Some(" ".into());
+    }
+    assert!(!bad.is_valid());
 }
 
 #[test]

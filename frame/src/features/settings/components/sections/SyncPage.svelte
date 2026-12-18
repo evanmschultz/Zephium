@@ -1,17 +1,20 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
     commands,
     type SyncDevice,
     type SyncLinkRequest,
+    type SyncRemoved,
     type SyncStatus,
   } from "$shared/ipc/bindings";
+  import { devices } from "$domain/devices";
   import * as notices from "$session/notice.svelte";
   import Button from "$shared/ui/Button";
   import Icon from "$shared/ui/Icon";
   import SettingsGroup from "$shared/ui/SettingsGroup";
   import SettingsRow from "$shared/ui/SettingsRow";
   import Switch from "$shared/ui/Switch";
+  import Delete02Icon from "@hugeicons/core-free-icons/Delete02Icon";
   import Link01Icon from "@hugeicons/core-free-icons/Link01Icon";
   import SmartPhone01Icon from "@hugeicons/core-free-icons/SmartPhone01Icon";
   import AccountDialog from "../account/AccountDialog.svelte";
@@ -29,7 +32,42 @@
   let removePending = $state(false);
   let removeFailed = $state(false);
   let deciding = $state<string | null>(null);
+  let removed = $state.raw<SyncRemoved[]>([]);
+  let restoring = $state<string | null>(null);
+  let restoreFailed = $state<string | null>(null);
+  let restoreButtons: Record<string, HTMLButtonElement | undefined> = $state({});
+  let removedEmpty = $state<HTMLElement | undefined>();
   let epoch = 0;
+  let removedEpoch = 0;
+
+  async function readRemoved() {
+    const at = ++removedEpoch;
+    try {
+      const next = await commands.syncRemoved();
+      if (at === removedEpoch) removed = next;
+    } catch {
+      // The last known list stands.
+    }
+  }
+
+  async function restore(entry: SyncRemoved) {
+    if (restoring) return;
+    const at = removed.findIndex((held) => held.id === entry.id);
+    const next = removed[at + 1] ?? removed[at - 1];
+    restoring = entry.id;
+    restoreFailed = null;
+    const done = await commands.syncRestore(entry.id).catch(() => false);
+    restoring = null;
+    if (!done) {
+      restoreFailed = entry.id;
+      return;
+    }
+    notices.show(copy.restored(entry.name));
+    await readRemoved();
+    await tick();
+    // The row is gone: focus goes to the row that took its place.
+    (next ? restoreButtons[next.id] : removedEmpty)?.focus();
+  }
 
   async function read() {
     const at = ++epoch;
@@ -108,9 +146,18 @@
 
   onMount(() => {
     void read();
-    const reread = () => void read();
+    void readRemoved();
+    const reread = () => {
+      void read();
+      void readRemoved();
+    };
+    const rereadRemoved = () => void readRemoved();
     window.addEventListener("focus", reread);
-    return () => window.removeEventListener("focus", reread);
+    window.addEventListener(devices.DEVICES_CHANGED, rereadRemoved);
+    return () => {
+      window.removeEventListener("focus", reread);
+      window.removeEventListener(devices.DEVICES_CHANGED, rereadRemoved);
+    };
   });
 
   const connected = $derived(status?.tailscale === "connected");
@@ -246,6 +293,42 @@
       >
     </div>
   </SettingsGroup>
+
+  <SettingsGroup title={copy.removedGroup} description={copy.removedNote}>
+    {#if removed.length}
+      <ul class="removed-list" aria-label={copy.removedGroup}>
+        {#each removed as entry (entry.id)}
+          <li class="device-row">
+            <span class="tile" aria-hidden="true"
+              ><Icon
+                icon={entry.kind === "space" ? Delete02Icon : Link01Icon}
+                size={17}
+                strokeWidth={1.5}
+              /></span
+            >
+            <div class="copy">
+              <h3>{entry.name}</h3>
+              <p>{copy.removedRow(entry, ago(entry.removed_at ?? 0, now))}</p>
+              {#if restoreFailed === entry.id}<p class="sync-error" role="alert">
+                  {copy.restoreFailed}
+                </p>{/if}
+            </div>
+            <Button
+              size="compact"
+              variant="ghost"
+              bind:ref={restoreButtons[entry.id]}
+              aria-label={copy.restoreLabel(entry.name)}
+              pending={restoring === entry.id}
+              disabled={!!restoring}
+              onclick={() => void restore(entry)}>{copy.restore}</Button
+            >
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="device-empty" tabindex="-1" bind:this={removedEmpty}>{copy.removedEmpty}</p>
+    {/if}
+  </SettingsGroup>
 {/if}
 
 {#if status}
@@ -338,6 +421,12 @@
     padding: 14px 18px;
     color: var(--color-muted);
     font-size: var(--text-label);
+  }
+
+  .removed-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
   }
 
   .tile {

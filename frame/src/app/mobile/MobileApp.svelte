@@ -3,11 +3,13 @@
   import { MediaQuery } from "svelte/reactivity";
   import AddressSheet from "./components/AddressSheet.svelte";
   import HistorySheet from "./components/HistorySheet.svelte";
-  import MacSheet from "./components/MacSheet.svelte";
+  import ConfirmSheet from "./components/ConfirmSheet.svelte";
   import MenuSheet from "./components/MenuSheet.svelte";
+  import MoveSheet from "./components/MoveSheet.svelte";
   import PhoneBar from "./components/PhoneBar.svelte";
   import SettingsSheet from "./components/SettingsSheet.svelte";
   import Sidebar from "./components/Sidebar.svelte";
+  import SpaceSheet from "./components/SpaceSheet.svelte";
   import StartPage from "./components/StartPage.svelte";
   import TabGrid from "./components/TabGrid.svelte";
   import WideBar from "./components/WideBar.svelte";
@@ -196,8 +198,12 @@
     <HistorySheet {app} {transport} {wide} />
   {:else if app.sheet === "settings"}
     <SettingsSheet {app} {transport} {wide} />
-  {:else if app.sheet === "mac"}
-    <MacSheet {app} {wide} />
+  {:else if app.sheet === "space"}
+    {#key app.editing}<SpaceSheet {app} {wide} />{/key}
+  {:else if app.sheet === "move"}
+    <MoveSheet {app} {wide} />
+  {:else if app.sheet === "confirm"}
+    <ConfirmSheet {app} {wide} />
   {/if}
 </div>
 

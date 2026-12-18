@@ -917,6 +917,7 @@ mod tests {
             url: url.into(),
             title: "T".into(),
             before: None,
+            folder: None,
         };
         phone_lib.edit(rename("Job")).unwrap();
         phone_lib.edit(add(40, "https://phone.example/")).unwrap();
@@ -971,6 +972,7 @@ mod tests {
             url: "https://a.example/".into(),
             title: "A".into(),
             before: None,
+            folder: None,
         })
         .unwrap();
         let kept = lib.queue.clone();

@@ -175,6 +175,9 @@ pub enum Op {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<String>,
+        /// The folder it goes back into, named: only a restore sends one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     /// Moves an item, if it is still in the space the sender saw it in.
     ItemMove {
@@ -275,6 +278,7 @@ impl Removed {
             url: item.url.clone(),
             title: item.title.clone(),
             before: None,
+            folder: item.folder.clone(),
         };
         match self {
             Self::Space { space, open } => {
@@ -379,6 +383,9 @@ pub trait LibraryHost: Send + Sync {
     /// `careful` is the owner's careful mode. The hub handles
     /// [`Op::SetCarefulDeletes`] and [`Op::TrashRestore`] itself.
     fn apply(&self, op: &Op, careful: bool) -> Result<Applied, HostError>;
+    /// What [`Self::apply`] would do with `op` now, changing nothing: the
+    /// hub keeps what a delete will remove before the delete is made.
+    fn preview(&self, op: &Op, careful: bool) -> Result<Applied, HostError>;
     /// Another device's open tabs, or the library, changed.
     fn devices_changed(&self);
 }
@@ -404,6 +411,12 @@ fn valid_title(title: &str) -> bool {
     title.len() <= MAX_TITLE_BYTES && !title.chars().any(char::is_control)
 }
 
+fn valid_folder(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.chars().count() <= MAX_FOLDER_NAME_CHARS
+        && !name.chars().any(char::is_control)
+}
+
 fn valid_item(item: &LibItem) -> bool {
     valid_id(&item.id)
         && !item.url.is_empty()
@@ -423,6 +436,35 @@ fn valid_space(space: &LibSpace) -> bool {
 }
 
 impl Op {
+    /// Names each item `rebound` lists by its new id: `(old, new)`. True
+    /// when the item the edit acts on was renamed.
+    pub fn rebind(&mut self, rebound: &[(String, String)]) -> bool {
+        let renamed = |id: &mut String| match rebound.iter().find(|(old, _)| old == id) {
+            Some((_, new)) => {
+                id.clone_from(new);
+                true
+            }
+            None => false,
+        };
+        match self {
+            Self::ItemAdd {
+                before: Some(before),
+                ..
+            } => {
+                renamed(before);
+                false
+            }
+            Self::ItemMove { id, before, .. } => {
+                if let Some(before) = before {
+                    renamed(before);
+                }
+                renamed(id)
+            }
+            Self::ItemRemove { id, .. } => renamed(id),
+            _ => false,
+        }
+    }
+
     /// The edit keeps every bound: ids made by [`new_id`], web addresses,
     /// trimmed space names and valid looks.
     pub fn is_valid(&self) -> bool {
@@ -450,6 +492,7 @@ impl Op {
                 url,
                 title,
                 before,
+                folder,
                 ..
             } => {
                 valid_ulid(id)
@@ -457,6 +500,7 @@ impl Op {
                     && valid_web_url(url)
                     && valid_title(title)
                     && before_ok(before)
+                    && folder.as_deref().is_none_or(valid_folder)
             }
             Self::ItemMove {
                 id,
@@ -714,6 +758,7 @@ pub fn apply(
             url,
             title,
             before,
+            folder,
         } => {
             if library.find_item(id).is_some() || in_open(&open, id).is_some() {
                 return Applied::outcome(Outcome::Unchanged);
@@ -730,7 +775,7 @@ pub fn apply(
                 id: id.clone(),
                 url: url.clone(),
                 title: title.clone(),
-                folder: None,
+                folder: folder.clone(),
             };
             if *section == Section::Open {
                 if let Some(tabs) = open {
@@ -799,6 +844,22 @@ pub fn apply(
                 return Applied::outcome(Outcome::Refused);
             }
             let was = (library.clone(), open.as_deref().cloned());
+            // An Essential or kept tab that becomes an open tab leaves the
+            // other devices; the record names it under a new id, as the open
+            // tab keeps its own.
+            let unkept = (from_section != Section::Open && *section == Section::Open && !careful)
+                .then(|| Removed::Item {
+                    space: from_space.clone(),
+                    space_name: library
+                        .space(&from_space)
+                        .map(|held| held.name.clone())
+                        .unwrap_or_default(),
+                    section: from_section,
+                    item: LibItem {
+                        id: new_id(),
+                        ..item.clone()
+                    },
+                });
             // Take it out, then put it in its new place.
             if from_section == Section::Open {
                 if let Some(tabs) = open.as_deref_mut() {
@@ -827,11 +888,13 @@ pub fn apply(
                 insert_before(list, item, at);
             }
             let moved = was.0 != *library || was.1 != open.as_deref().cloned();
-            Applied::outcome(if moved {
-                Outcome::Applied
-            } else {
-                Outcome::Unchanged
-            })
+            if !moved {
+                return Applied::outcome(Outcome::Unchanged);
+            }
+            Applied {
+                outcome: Outcome::Applied,
+                removed: unkept,
+            }
         }
         Op::ItemRemove { id, expect_url } => {
             if let Some((at, section, index)) = library.find_item(id) {
@@ -961,6 +1024,30 @@ pub struct MergeReport {
     pub declined: Vec<(QueuedOp, Outcome)>,
     /// The careful mode, as the merged document says.
     pub careful: bool,
+    /// Items the Mac closed and kept unloaded, under a new id at the same
+    /// place, as `(old, new)`. Queued edits already name the new id.
+    pub rebound: Vec<(String, String)>,
+}
+
+/// Items of `was` that `now` holds at the same place and address under an
+/// id `was` did not have, as `(old, new)`: closing an Essential or kept tab
+/// on the Mac only unloads it, under a new id.
+fn reloaded(was: &Library, now: &Library) -> Vec<(String, String)> {
+    let had = was.placements();
+    let holds = now.placements();
+    let fresh: HashMap<(&str, Section, &str), &str> = holds
+        .iter()
+        .filter(|(id, _)| !had.contains_key(*id))
+        .map(|(id, (space, section, item))| ((space.id.as_str(), *section, item.url.as_str()), *id))
+        .collect();
+    had.iter()
+        .filter(|(id, _)| !holds.contains_key(*id))
+        .filter_map(|(id, (space, section, item))| {
+            fresh
+                .get(&(space.id.as_str(), *section, item.url.as_str()))
+                .map(|new| ((*id).to_owned(), (*new).to_owned()))
+        })
+        .collect()
 }
 
 impl PhoneLibrary {
@@ -1026,15 +1113,36 @@ impl PhoneLibrary {
         results: &[OpResult],
     ) -> MergeReport {
         let before = self.view();
-        let mut report = MergeReport::default();
+        let mut report = MergeReport {
+            rebound: library
+                .as_ref()
+                .map(|next| reloaded(&self.confirmed, next))
+                .unwrap_or_default(),
+            ..MergeReport::default()
+        };
+        let mut again = Vec::new();
         for result in results {
             if let Some(at) = self.queue.iter().position(|queued| queued.id == result.id) {
-                let queued = self.queue.remove(at);
+                let mut queued = self.queue.remove(at);
+                // It reached the Mac under an id the Mac had just replaced:
+                // it goes again, as a new edit, under the new one.
+                if result.outcome != Outcome::Applied && queued.op.rebind(&report.rebound) {
+                    again.push(QueuedOp {
+                        id: new_id(),
+                        op: queued.op,
+                    });
+                    continue;
+                }
                 if matches!(result.outcome, Outcome::Conflict | Outcome::Refused) {
                     report.declined.push((queued, result.outcome));
                 }
             }
         }
+        for queued in &mut self.queue {
+            queued.op.rebind(&report.rebound);
+        }
+        again.append(&mut self.queue);
+        self.queue = again;
         if let Some(library) = library {
             self.confirmed = library;
         }
@@ -1054,8 +1162,20 @@ impl PhoneLibrary {
             })
             .collect();
         let kept = after.placements();
-        for (id, (space, section, item)) in before.placements() {
-            if kept.contains_key(id) || own.contains(id) {
+        let had = before.placements();
+        // Closing an Essential on the Mac only unloads it, under a new id: an
+        // address its space and section still hold under an id this phone
+        // did not have was not removed.
+        let reloaded: HashSet<(&str, Section, &str)> = kept
+            .iter()
+            .filter(|(id, _)| !had.contains_key(*id))
+            .map(|(_, (space, section, item))| (space.id.as_str(), *section, item.url.as_str()))
+            .collect();
+        for (id, (space, section, item)) in had {
+            if kept.contains_key(id)
+                || own.contains(id)
+                || reloaded.contains(&(space.id.as_str(), section, item.url.as_str()))
+            {
                 continue;
             }
             report.removed.push(RemovedItem {

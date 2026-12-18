@@ -71,6 +71,8 @@ export type State = {
    * shows or a sheet is open.
    */
   navigation: boolean;
+  /** What this device is ("iPhone", "iPad"), as the system says. */
+  device?: string | null;
 };
 
 export type HistoryEntry = {
@@ -80,16 +82,163 @@ export type HistoryEntry = {
   visitedAt: number;
 };
 
-export type Link = { url: string; title: string };
+/* Spaces, mirrored from the crate's library_contract.rs. */
 
-type MacSpace = {
-  name: string;
-  favorites: Link[];
-  pinned: Link[];
-  today: Link[];
+/** A space's mark: one of the Mac's curated symbols by index, or an emoji. */
+export type SpaceIcon = { symbol: number } | { emoji: string };
+/** A theme of the space's own, kept as the Mac sent it. */
+type SpaceTheme = { preset: string } | { custom: string };
+/** A space's icon, hue (0 to 9, 0 none) and theme, in the Mac's own shape. */
+export type SpaceLook = { icon?: SpaceIcon | null; color?: number; theme?: SpaceTheme | null };
+
+/** Where a kept page sits in its space. */
+export type Shelf = "essentials" | "pinned";
+
+/** An Essential or kept tab. */
+export type ItemView = {
+  id: string;
+  url: string;
+  title: string;
+  /** The Mac folder it is kept in; shown only. */
+  folder?: string | null;
+  /** Made here and not yet confirmed by the Mac. */
+  pending: boolean;
 };
 
-export type MacSession = { spaces: MacSpace[] };
+export type SpaceView = {
+  id: string;
+  name: string;
+  look: SpaceLook;
+  essentials: ItemView[];
+  pinned: ItemView[];
+  /** This device's open tabs in the space. */
+  tabCount: number;
+};
+
+/** A tab open on another device. */
+export type RemoteTab = {
+  url: string;
+  title: string;
+  /** The shared space it is in there, when that device says. */
+  spaceId?: string | null;
+  /** The tab in front on that device. */
+  active: boolean;
+};
+
+/** Another linked device, the Mac first, with what is open on it. */
+export type DeviceTabs = {
+  id: string;
+  name: string;
+  /** "Mac", "iPhone" or "iPad". */
+  kind: string;
+  /** When the Mac last heard from it; the Mac's own list is as old as the last exchange. */
+  lastSeen?: number | null;
+  tabs: RemoteTab[];
+};
+
+/** A record of what a synced delete removed, restorable for some days. */
+export type TrashView = {
+  id: number;
+  removedAt: number;
+  /** The device the delete came from. */
+  by: string;
+  kind: "space" | "item";
+  name: string;
+  url?: string | null;
+  spaceName: string;
+  /** Pages the record puts back. */
+  count: number;
+};
+
+type LibrarySyncView = {
+  /** Edits made here that the Mac has not answered yet. */
+  pendingEdits: number;
+  /** False when the Mac is from before shared spaces. */
+  macSupported?: boolean | null;
+  lastExchangeAt?: number | null;
+  saveError?: string | null;
+  /** Why the last exchange did not go through, in plain words. */
+  lastError?: string | null;
+};
+
+export type LibraryState = {
+  spaces: SpaceView[];
+  currentSpaceId: string | null;
+  /** This device's tabs by id, with the space each shows in; a tab missing shows in the current space. */
+  tabSpaces: Record<string, string>;
+  /** Tabs opened from an Essential or kept tab: tab id to item id. */
+  tabItems: Record<string, string>;
+  devices: DeviceTabs[];
+  /** The careful mode, a setting every device shares. */
+  carefulDeletes: boolean;
+  /** What synced deletes removed, newest first. */
+  trash: TrashView[];
+  sync: LibrarySyncView;
+};
+
+type DeleteTarget =
+  | { kind: "space"; id: string; name: string }
+  | {
+      kind: "item";
+      id: string;
+      title: string;
+      url: string;
+      shelf: Shelf;
+      spaceId: string;
+      spaceName: string;
+    };
+
+/** What a delete would do, asked before it is made. */
+export type DeleteWarning = {
+  target: DeleteTarget;
+  /** The delete would be refused: say why instead of asking. */
+  refusal?: "lastSpace" | "notEmpty" | null;
+  /** It removes the thing on every linked device: confirm first and say so. */
+  spreads: boolean;
+  carefulDeletes: boolean;
+  /** The linked devices it reaches, by name, the Mac first. */
+  devices: string[];
+  /** Essentials and kept tabs a space holds. */
+  items: number;
+  /** This device's open tabs in a space; they close with it. */
+  tabsHere: number;
+  restoreDays: number;
+};
+
+export type LibraryCommand =
+  | { kind: "state" }
+  | { kind: "selectSpace"; id: string }
+  | { kind: "createSpace"; name: string; look?: SpaceLook }
+  | { kind: "renameSpace"; id: string; name: string }
+  | { kind: "setSpaceLook"; id: string; look: SpaceLook }
+  | { kind: "reorderSpace"; id: string; before?: string | null }
+  | { kind: "checkDeleteSpace"; id: string }
+  | { kind: "deleteSpace"; id: string }
+  | {
+      kind: "addItem";
+      url: string;
+      title: string;
+      shelf: Shelf;
+      spaceId?: string | null;
+      before?: string | null;
+      tabId?: string | null;
+    }
+  | { kind: "moveItem"; id: string; spaceId: string; shelf: Shelf; before?: string | null }
+  | { kind: "unkeepItem"; id: string }
+  | { kind: "checkRemoveItem"; id: string }
+  | { kind: "removeItem"; id: string }
+  | { kind: "openItem"; id: string }
+  | { kind: "moveTab"; tabId: string; spaceId: string }
+  | { kind: "openRemoteTab"; url: string; title: string }
+  | { kind: "setCarefulDeletes"; careful: boolean }
+  | { kind: "restoreTrash"; entry: number };
+
+export type LibraryReply =
+  | { kind: "done" }
+  | { kind: "unchanged" }
+  | { kind: "created"; id: string }
+  | { kind: "warning"; warning: DeleteWarning }
+  | { kind: "state"; state: LibraryState };
 
 /** A paired applet as Settings shows it; times are epoch milliseconds. */
 export type AppletInfo = {
@@ -160,12 +309,13 @@ type Commands = {
   sync_unpair: [Record<string, never>, void];
   sync_now: [Record<string, never>, SyncStatus];
   sync_set_enabled: [{ enabled: boolean }, void];
-  mac_session: [Record<string, never>, MacSession];
   settings_set: [{ settings: Settings }, void];
   /** Opens the built-in Apple Pencil test page in a new tab; returns its id. */
   pencil_test_open: [Record<string, never>, string];
   /** Opens the built-in keyboard and trackpad test page in a new tab; returns its id. */
   keyboard_test_open: [Record<string, never>, string];
+  /** Spaces, Essentials and other devices' tabs: one command, many kinds. */
+  library: [{ command: LibraryCommand }, LibraryReply];
   applets_list: [Record<string, never>, AppletInfo[]];
   /** Checks a pasted applet pairing link; native then asks the person to confirm. */
   applet_pair: [{ link: string }, void];
@@ -182,6 +332,9 @@ export type Reply<C extends Command> = Commands[C][1];
 
 /** The native event that carries the whole state after every change. */
 const STATE_EVENT = "mobile://state";
+
+/** The native event that carries the whole {@link LibraryState} after every change. */
+const LIBRARY_EVENT = "mobile://library";
 
 /** The native event that carries a short message to show as a notice. */
 const NOTICE_EVENT = "mobile://notice";
@@ -209,6 +362,8 @@ export type Transport = {
   invoke<C extends Command>(command: C, args: Args<C>): Promise<Reply<C>>;
   /** Resolves once the listener is installed; the result removes it. */
   onState(handler: (state: State) => void): Promise<() => void>;
+  /** The spaces and other devices, after every change. */
+  onLibrary(handler: (library: LibraryState) => void): Promise<() => void>;
   /** Native's own notices, such as a pairing confirmed in a native dialog. */
   onNotice(handler: (message: string) => void): Promise<() => void>;
   /** Native's requests, such as Command-L or Command-T pressed. */
@@ -219,6 +374,7 @@ export function tauriTransport(): Transport {
   return {
     invoke: (command, args) => invoke(command, args),
     onState: (handler) => listen<State>(STATE_EVENT, (event) => handler(event.payload)),
+    onLibrary: (handler) => listen<LibraryState>(LIBRARY_EVENT, (event) => handler(event.payload)),
     onNotice: (handler) => listen<string>(NOTICE_EVENT, (event) => handler(event.payload)),
     onCommand: (handler) => listen<ChromeCommand>(COMMAND_EVENT, (event) => handler(event.payload)),
   };

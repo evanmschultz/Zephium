@@ -50,9 +50,15 @@ fn tabs_from_before_spaces_go_to_the_first_space_once_spaces_arrive() {
     ];
     model.restore_tabs(&refs(&tabs), Some("t2"));
     let state = model.state();
-    assert!(state.spaces.is_empty() && state.current_space_id.is_none());
-    assert!(state.tab_spaces.is_empty(), "no space yet");
-    assert!(model.presence().tabs.iter().all(|tab| tab.space.is_none()));
+    // Not linked yet: one local space holds every tab.
+    let names: Vec<&str> = state.spaces.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Personal"]);
+    assert_eq!(state.current_space_id.as_deref(), Some(LOCAL_SPACE_ID));
+    assert_eq!(
+        state.tab_spaces.get("t1").map(String::as_str),
+        Some(LOCAL_SPACE_ID)
+    );
+    assert_eq!(state.spaces[0].tab_count, 2);
 
     let mut mac = FakeMac::sample();
     let outcome = exchange(&mut model, &mut mac);
@@ -140,7 +146,8 @@ fn new_tabs_open_in_the_current_space_and_private_tabs_stay_here() {
         .tabs
         .iter()
         .all(|tab| tab.url != "https://secret.test/"));
-    // A title change reaches other devices but needs no save.
+    // A title change needs no save, and goes with the next sync rather
+    // than hurrying one.
     let change = model.sync_tabs(
         &[
             TabRef {
@@ -158,13 +165,8 @@ fn new_tabs_open_in_the_current_space_and_private_tabs_stay_here() {
         ],
         Some("t1"),
     );
-    assert_eq!(
-        change,
-        TabsChange {
-            placement: false,
-            presence: true
-        }
-    );
+    assert_eq!(change, TabsChange::default());
+    assert_eq!(model.presence().tabs[0].title, "Now titled");
     // A private tab closing reaches nobody and changes no saved place.
     let change = model.sync_tabs(
         &[TabRef {
@@ -242,22 +244,244 @@ fn edits_show_at_once_as_pending_and_are_confirmed_by_the_mac() {
 }
 
 #[test]
-fn an_edit_with_no_space_yet_is_refused_but_a_new_space_waits_for_the_mac() {
-    let mut model = LibraryModel::default();
-    assert_eq!(
-        model.add_item("https://a.test/", "A", Shelf::Pinned, None, None, None),
-        Err(LibraryModelError::NoSpace)
-    );
+fn an_unlinked_device_works_in_its_own_space_and_brings_it_to_the_mac_at_linking() {
+    let mut model = LibraryModel::from_saved(SavedLibrary::default());
+    model.restore_tabs(&refs(&[("t1", "https://a.test/", false)]), Some("t1"));
+    let essential = model
+        .add_item(
+            "https://kept.test/",
+            "Kept",
+            Shelf::Essentials,
+            None,
+            None,
+            Some("t1"),
+        )
+        .unwrap();
     let space = model.create_space("Mine", Default::default()).unwrap();
     model
-        .add_item("https://a.test/", "A", Shelf::Pinned, None, None, None)
+        .add_item("https://pin.test/", "Pin", Shelf::Pinned, None, None, None)
+        .unwrap();
+    model.select_space(LOCAL_SPACE_ID).unwrap();
+    let state = model.state();
+    assert_eq!(
+        state.sync.pending_edits, 0,
+        "nothing waits: there is no Mac"
+    );
+    assert!(state
+        .spaces
+        .iter()
+        .flat_map(|s| &s.essentials)
+        .all(|item| !item.pending));
+    assert_eq!(state.tab_items.get("t1"), Some(&essential));
+
+    let mut mac = FakeMac::sample();
+    let mut ticket = model.begin_exchange(&mac.mac_id);
+    let presence = ticket.presence();
+    let result = mac
+        .exchange(ticket.library_mut(), presence, Some("iPhone"))
+        .unwrap();
+    // A page kept while the first exchange ran goes with the next one.
+    let late = model
+        .add_item(
+            "https://late.test/",
+            "Late",
+            Shelf::Pinned,
+            Some(&space),
+            None,
+            None,
+        )
+        .unwrap();
+    let outcome = model.finish_exchange(ticket, result, NOW);
+    assert!(outcome.notices.is_empty(), "{:?}", outcome.notices);
+    let names: Vec<&str> = mac.library.spaces.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Work", "Home", "Mine"], "no local space on the Mac");
+    assert!(mac.library.spaces[0]
+        .essentials
+        .iter()
+        .any(|item| item.id == essential && item.url == "https://kept.test/"));
+    assert_eq!(mac.library.spaces[2].pinned.len(), 1);
+    let state = model.state();
+    assert_eq!(
+        state.current_space_id,
+        Some(work()),
+        "the local space became Work"
+    );
+    assert_eq!(state.tab_spaces.get("t1"), Some(&work()));
+    assert_eq!(
+        state.tab_items.get("t1"),
+        Some(&essential),
+        "the tab kept its page"
+    );
+    assert_eq!(state.sync.pending_edits, 1, "the late page waits");
+    exchange(&mut model, &mut mac);
+    assert!(mac.library.spaces[2]
+        .pinned
+        .iter()
+        .any(|item| item.id == late));
+    assert_eq!(model.state().sync.pending_edits, 0);
+    assert!(model.state().spaces.iter().all(|s| s.id != LOCAL_SPACE_ID));
+}
+
+#[test]
+fn edits_made_while_the_first_exchange_runs_reach_the_mac() {
+    let mut model = LibraryModel::from_saved(SavedLibrary::default());
+    let space = model.create_space("Mine", Default::default()).unwrap();
+    let kept = model
+        .add_item(
+            "https://pin.test/",
+            "Pin",
+            Shelf::Pinned,
+            Some(&space),
+            None,
+            None,
+        )
         .unwrap();
     let mut mac = FakeMac::sample();
+    let mut ticket = model.begin_exchange(&mac.mac_id);
+    let presence = ticket.presence();
+    let result = mac
+        .exchange(ticket.library_mut(), presence, Some("iPhone"))
+        .unwrap();
+    // While the Mac answers: the page it is taking is removed here, and the
+    // space it is making renamed.
+    model.remove_item(&kept).unwrap();
+    model.rename_space(&space, "Ours").unwrap();
+    model.finish_exchange(ticket, result, NOW);
+    let shown = model.state();
+    assert_eq!(
+        shown.sync.pending_edits, 2,
+        "both wait for the next exchange"
+    );
+    let mine = shown.spaces.iter().find(|s| s.id == space).unwrap();
+    assert_eq!((mine.name.as_str(), mine.pinned.len()), ("Ours", 0));
     exchange(&mut model, &mut mac);
-    let names: Vec<&str> = mac.library.spaces.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["Work", "Home", "Mine"]);
-    assert_eq!(mac.library.spaces[2].pinned.len(), 1);
-    assert_eq!(model.current_space(), Some(space));
+    let mine = mac.library.spaces.iter().find(|s| s.id == space).unwrap();
+    assert_eq!(mine.name, "Ours");
+    assert!(mine.pinned.is_empty(), "the removal was not lost");
+    assert_eq!(model.state().sync.pending_edits, 0);
+}
+
+#[test]
+fn edits_made_while_a_first_exchange_fails_stay_this_devices_own() {
+    let mut model = LibraryModel::from_saved(SavedLibrary::default());
+    let space = model.create_space("Mine", Default::default()).unwrap();
+    let mut mac = FakeMac::sample();
+    mac.offline = true;
+    let mut ticket = model.begin_exchange(&mac.mac_id);
+    assert!(mac
+        .exchange(ticket.library_mut(), None, Some("iPhone"))
+        .is_err());
+    model.rename_space(&space, "Ours").unwrap();
+    model.abandon_exchange();
+    let state = model.state();
+    assert_eq!(state.sync.pending_edits, 0, "still unlinked: nothing waits");
+    assert!(state.spaces.iter().any(|s| s.name == "Ours"));
+    // Unlinked, a delete goes nowhere else, and says so.
+    let warning = model.check_delete_space(&space, true).unwrap();
+    assert!(!warning.spreads);
+    mac.offline = false;
+    exchange(&mut model, &mut mac);
+    assert!(mac.library.spaces.iter().any(|s| s.name == "Ours"));
+}
+
+#[test]
+fn a_device_not_linked_yet_warns_of_nothing_that_spreads() {
+    let mut model = LibraryModel::from_saved(SavedLibrary::default());
+    let kept = model
+        .add_item("https://pin.test/", "Pin", Shelf::Pinned, None, None, None)
+        .unwrap();
+    let space = model.create_space("Mine", Default::default()).unwrap();
+    // Paired, but no exchange yet, or a Mac from before spaces.
+    assert!(!model.check_remove_item(&kept, true).unwrap().spreads);
+    assert!(!model.check_delete_space(&space, true).unwrap().spreads);
+    let mut old = FakeMac::sample();
+    old.supported = false;
+    exchange(&mut model, &mut old);
+    assert!(!model.check_remove_item(&kept, true).unwrap().spreads);
+}
+
+#[test]
+fn a_tab_follows_its_essential_when_the_mac_closes_and_keeps_it() {
+    let mut mac = FakeMac::sample();
+    let mut model = synced(&mut mac);
+    model.sync_tabs(&refs(&[("t1", "https://mail.example/", false)]), Some("t1"));
+    model.place_tab("t1", Some(work()), Some(fixed_id(11)));
+    // Closing it on the Mac unloads it under a new id at the same place.
+    mac.edit_on_mac(&Op::ItemRemove {
+        id: fixed_id(11),
+        expect_url: "https://mail.example/".into(),
+    });
+    mac.edit_on_mac(&Op::ItemAdd {
+        id: fixed_id(19),
+        space: work(),
+        section: zephium_sync::library::Section::Essentials,
+        url: "https://mail.example/".into(),
+        title: "Mail".into(),
+        before: Some(fixed_id(12)),
+        folder: None,
+    });
+    // Meanwhile it was moved here.
+    model
+        .move_item(&fixed_id(11), &home(), Shelf::Essentials, None)
+        .unwrap();
+    let outcome = exchange(&mut model, &mut mac);
+    assert!(outcome.notices.is_empty(), "{:?}", outcome.notices);
+    assert_eq!(
+        model.state().tab_items.get("t1"),
+        Some(&fixed_id(19)),
+        "still the Essential's tab, not a tab beside it"
+    );
+    exchange(&mut model, &mut mac);
+    assert!(mac.library.spaces[1]
+        .essentials
+        .iter()
+        .any(|item| item.id == fixed_id(19)));
+    assert_eq!(model.state().sync.pending_edits, 0);
+}
+
+#[test]
+fn a_new_title_alone_does_not_hurry_a_sync() {
+    let mut model = LibraryModel::default();
+    let first = model.sync_tabs(&refs(&[("t1", "https://a.test/", false)]), Some("t1"));
+    assert!(first.presence);
+    let retitled = [TabRef {
+        id: "t1",
+        url: "https://a.test/",
+        title: "(3) Chat",
+        private: false,
+    }];
+    assert!(!model.sync_tabs(&retitled, Some("t1")).presence);
+    assert_eq!(model.presence().tabs[0].title, "(3) Chat", "it still goes");
+    let moved = model.sync_tabs(&refs(&[("t1", "https://b.test/", false)]), Some("t1"));
+    assert!(moved.presence);
+}
+
+#[test]
+fn the_space_shown_follows_the_tab_in_front() {
+    let mut mac = FakeMac::sample();
+    let mut model = synced(&mut mac);
+    model.sync_tabs(&refs(&[("t1", "https://a.test/", false)]), Some("t1"));
+    model.select_space(&home()).unwrap();
+    model.sync_tabs(
+        &refs(&[
+            ("t1", "https://a.test/", false),
+            ("t2", "https://b.test/", false),
+        ]),
+        Some("t2"),
+    );
+    assert!(!model.follow_active(), "t2 opened in Home, which shows");
+    assert_eq!(model.tabs_in_space(&home()), ["t2"]);
+    assert_eq!(model.tabs_in_space(&work()), ["t1"]);
+    model.sync_tabs(
+        &refs(&[
+            ("t1", "https://a.test/", false),
+            ("t2", "https://b.test/", false),
+        ]),
+        Some("t1"),
+    );
+    assert!(model.follow_active());
+    assert_eq!(model.current_space(), Some(work()));
+    assert!(!model.follow_active());
 }
 
 #[test]
@@ -530,7 +754,17 @@ fn unkeeping_and_opening_items() {
             .any(|tab| tab.item.url == "https://wiki.example/"),
         "the Mac keeps it open"
     );
-    assert!(mac.library.trash.is_empty(), "nothing was deleted");
+    // The other devices drop both, so each is kept for 30 days.
+    let names: Vec<&str> = mac
+        .library
+        .trash
+        .iter()
+        .map(|entry| match &entry.removed {
+            zephium_sync::library::Removed::Item { item, .. } => item.url.as_str(),
+            other @ zephium_sync::library::Removed::Space { .. } => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(names, ["https://wiki.example/", "https://news.example/"]);
 }
 
 #[test]
@@ -604,16 +838,21 @@ fn moving_an_item_checks_the_space_it_was_seen_in() {
 }
 
 #[test]
-fn an_old_mac_is_noted_and_the_queue_is_kept() {
+fn an_old_mac_is_noted_and_an_unlinked_device_keeps_its_spaces() {
     let mut mac = FakeMac::sample();
     mac.supported = false;
-    let mut model = LibraryModel::default();
+    let mut model = LibraryModel::from_saved(SavedLibrary::default());
     model.create_space("Mine", Default::default()).unwrap();
     let outcome = exchange(&mut model, &mut mac);
     assert!(outcome.unsupported && outcome.changed);
     let state = model.state();
     assert_eq!(state.sync.mac_supported, Some(false));
-    assert_eq!(state.sync.pending_edits, 1);
+    let names: Vec<&str> = state.spaces.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Personal", "Mine"]);
+    // Once the Mac learns spaces, they go to it.
+    mac.supported = true;
+    exchange(&mut model, &mut mac);
+    assert!(mac.library.spaces.iter().any(|space| space.name == "Mine"));
 }
 
 #[test]

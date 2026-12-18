@@ -79,6 +79,12 @@ impl LibraryHost for MemoryHost {
         Ok(library::apply(library, op, careful, Some(open)))
     }
 
+    fn preview(&self, op: &Op, careful: bool) -> Result<Applied, HostError> {
+        self.check()?;
+        let (mut library, mut open) = self.state.lock().unwrap().clone();
+        Ok(library::apply(&mut library, op, careful, Some(&mut open)))
+    }
+
     fn devices_changed(&self) {
         self.changes.fetch_add(1, Ordering::SeqCst);
     }

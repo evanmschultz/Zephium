@@ -8,6 +8,8 @@
     titleHidden = false,
     wide,
     kind = "full",
+    alert = false,
+    describedby,
     onclose,
     header,
     footer,
@@ -19,6 +21,10 @@
     wide: boolean;
     /** Full covers the screen on a phone; action rises from the bottom. */
     kind?: "full" | "action";
+    /** A question that needs an answer (a delete's confirm): an alert dialog. */
+    alert?: boolean;
+    /** The id of the text that says what the dialog asks. */
+    describedby?: string;
     onclose: () => void;
     /** Replaces the title row, for a sheet led by a field. */
     header?: Snippet;
@@ -52,9 +58,10 @@
   <div
     bind:this={panel}
     class="sheet"
-    role="dialog"
+    role={alert ? "alertdialog" : "dialog"}
     aria-modal="true"
     aria-labelledby={uid}
+    aria-describedby={describedby}
     tabindex="-1"
     onkeydown={keydown}
   >

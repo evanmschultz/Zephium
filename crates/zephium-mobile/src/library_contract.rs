@@ -169,6 +169,10 @@ pub struct LibrarySyncView {
     /// Why the library could not be saved on this device, when it could not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_error: Option<String>,
+    /// Why the last exchange with the Mac did not go through, in plain
+    /// words; None after one that did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// What the chrome asks of the library. Ids are the ones [`LibraryState`]

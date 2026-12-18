@@ -8,6 +8,7 @@ mod commands;
 #[cfg(debug_assertions)]
 mod debug;
 mod keys;
+mod library;
 mod observer;
 mod ops;
 mod page_host;
@@ -28,6 +29,8 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::backend::{self, AppFiles, Backend, Prefs};
 use crate::contract::{NOTICE_EVENT, STATE_EVENT};
+use crate::library_model::TabRef;
+use crate::library_sync::LibraryService;
 use crate::model::{Model, SavedTabs, NEW_TAB_URL};
 use crate::schedule::Trigger;
 
@@ -46,6 +49,9 @@ pub(crate) struct Shared {
     /// The tabs last written to disk, so an unchanged list is not written.
     saved: Mutex<Option<SavedTabs>>,
     pub(crate) sync: sync::SyncControl,
+    /// The shared spaces, once `library.json` is read.
+    library: OnceLock<LibraryService>,
+    library_view: library::LibraryView,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -65,6 +71,11 @@ impl Shared {
     /// History, once it has opened.
     pub(crate) fn backend(&self) -> Option<Arc<Backend>> {
         self.backend.get().cloned()
+    }
+
+    /// The shared spaces, once they are read at launch.
+    pub(crate) fn library(&self) -> Option<&LibraryService> {
+        self.library.get()
     }
 
     pub(crate) fn prefs(&self) -> Prefs {
@@ -99,6 +110,7 @@ pub(crate) fn emit_state(app: &AppHandle) {
         (model.snapshot(), model.saved_tabs())
     };
     shared.save_tabs(tabs);
+    library::after_tabs(app, &state);
     if let Err(error) = app.emit(STATE_EVENT, state) {
         eprintln!("zephium-mobile: state event not sent: {error}");
     }
@@ -140,10 +152,10 @@ pub fn run() {
             commands::sync_unpair,
             commands::sync_now,
             commands::sync_set_enabled,
-            commands::mac_session,
             commands::settings_set,
             commands::pencil_test_open,
             commands::keyboard_test_open,
+            library::library,
             applet_host::applets_list,
             applet_host::applet_pair,
             applet_host::applet_sync_now,
@@ -200,6 +212,7 @@ fn setup(app: &AppHandle) -> Result<(), String> {
         let mut model = shared.model();
         model.settings = prefs.settings;
         model.button = prefs.button;
+        model.device = device_model();
         model.sync = backend::sync_status(link.as_ref(), prefs.sync_enabled, None, None);
         model.restore(saved.clone());
         if model.active_id().is_none() {
@@ -207,6 +220,25 @@ fn setup(app: &AppHandle) -> Result<(), String> {
         }
     }
     *lock(&shared.saved) = Some(saved);
+    // The spaces, and the space each restored tab was in; tabs from before
+    // spaces go to the first space.
+    let library = LibraryService::open(&dir);
+    {
+        let model = shared.model();
+        let tabs = model.snapshot().tabs;
+        let refs: Vec<TabRef<'_>> = tabs
+            .iter()
+            .map(|tab| TabRef {
+                id: &tab.id,
+                url: &tab.url,
+                title: &tab.title,
+                private: tab.private,
+            })
+            .collect();
+        library.restore_tabs(&refs, model.active_id());
+    }
+    library.follow_active();
+    let _ = shared.library.set(library);
     let pending = files.pending();
     let _ = shared.files.set(files);
     shared.sync.foreground(true);

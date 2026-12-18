@@ -1,13 +1,14 @@
 <script lang="ts">
   import {
     Add01Icon,
+    ArrowRight01Icon,
     Copy01Icon,
     HistoryIcon,
     IncognitoIcon,
-    LaptopIcon,
     Search01Icon,
     Settings02Icon,
     Share01Icon,
+    StarIcon,
   } from "@hugeicons/core-free-icons";
   import type { IconSvgElement } from "@hugeicons/svelte";
   import Icon from "$shared/ui/Icon";
@@ -35,10 +36,23 @@
       list.push({ label: copy.copyLink, icon: Copy01Icon, run: () => oncopy(tab.url) });
       if (!tab.error)
         list.push({ label: copy.findInPage, icon: Search01Icon, run: () => void app.findInPage() });
+      if (!tab.private && !app.library.tabItems[tab.id])
+        list.push({
+          label: copy.addToEssentials,
+          icon: StarIcon,
+          run: () => {
+            app.close();
+            void app.keepTab(tab.id);
+          },
+        });
     }
+    if (tab && app.library.spaces.length > 1)
+      list.push({
+        label: copy.moveToSpace,
+        icon: ArrowRight01Icon,
+        run: () => app.startMove({ kind: "tab", id: tab.id }),
+      });
     list.push({ label: copy.history, icon: HistoryIcon, run: () => app.open("history") });
-    if (app.state.sync.paired)
-      list.push({ label: copy.onYourMac, icon: LaptopIcon, run: () => app.open("mac") });
     list.push({ label: copy.settings, icon: Settings02Icon, run: () => app.open("settings") });
     return list;
   });

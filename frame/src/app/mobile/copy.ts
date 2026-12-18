@@ -1,3 +1,8 @@
+/** "1 page", "3 pages". */
+function count(n: number, one: string, many: string): string {
+  return n === 1 ? `1 ${one}` : `${n} ${many}`;
+}
+
 /*
  * The mobile chrome's words, in one place. English only for now: the frame's
  * catalogs (messages/*.json) carry the desktop's copy, and these move there
@@ -84,7 +89,8 @@ export const copy = {
   appletUnsent: (n: number) => (n === 1 ? "1 change waits to sync" : `${n} changes wait to sync`),
   appletNotReady: "Not on this device yet: opens once fetched",
   sync: "Sync with your Mac",
-  syncHelp: "History syncs with Zephium on your Mac over Tailscale. Nothing goes through a cloud.",
+  syncHelp:
+    "History, spaces and open tabs sync with Zephium on your Mac over Tailscale. Nothing goes through a cloud.",
   pairTitle: "Pair with your Mac",
   pairScan:
     "On your Mac: Zephium → Settings → Sync → Link a device. Then scan the code it shows, here or with the Camera app.",
@@ -111,14 +117,95 @@ export const copy = {
   neverSynced: "Not synced yet",
   syncOff: "Sync is off",
   macUnreachable: "Mac not reachable. Is Tailscale on?",
-  onYourMac: "On your Mac",
-  onYourMacHelp: "Tabs from your Mac's last saved session.",
-  showMacTabs: "Show tabs from your Mac",
-  refresh: "Refresh",
-  macEmpty: "Your Mac has no saved tabs yet.",
-  favorites: "Favorites",
-  pinned: "Pinned",
-  todayTabs: "Today",
+  spaces: "Spaces",
+  space: "Space",
+  newSpace: "New space",
+  newSpaceTitle: "New space",
+  editSpaceTitle: "Edit space",
+  editSpace: (name: string) => `Edit space ${name}`,
+  showSpace: (name: string) => `Show space ${name}`,
+  spaceName: "Name",
+  spaceColor: "Colour",
+  spaceIcon: "Icon",
+  noColor: "No colour",
+  colorN: (n: number) => `Colour ${n}`,
+  noIcon: "No icon",
+  iconN: (n: number) => `Icon ${n}`,
+  keepsEmoji: "The emoji set on your Mac",
+  create: "Create",
+  save: "Save",
+  moveEarlier: "Move earlier",
+  moveLater: "Move later",
+  deleteSpace: "Delete space",
+  deleteSpaceAsk: "Delete space…",
+  essentials: "Essentials",
+  kept: "Kept",
+  openTabs: "Open tabs",
+  notSynced: "Not synced yet",
+  waitingToSync: "Waiting to sync",
+  thisDevice: (kind: string | null | undefined) => (kind ? `This ${kind}` : "This device"),
+  devices: "Devices",
+  showDevice: (name: string) => `${name}`,
+  seen: (when: string) => `Seen ${when}`,
+  noTabsThere: "No tabs open in this space.",
+  showAllTabs: (count: number, device: string) => `Show all ${count} tabs on ${device}`,
+  showFewerTabs: (device: string) => `Show fewer tabs on ${device}`,
+  noDevicesYet: "Your other devices show here after the first sync with your Mac.",
+  linkFirst:
+    "Link this device with your Mac to see the tabs open on your Mac and your other devices, and to share spaces. Until then, everything stays on this device.",
+  linkInSettings: "Link with your Mac",
+  openOnDevice: (title: string, device: string) => `${title}, open on ${device}`,
+  addToEssentials: "Add to Essentials",
+  keep: "Keep in space",
+  keptIn: (shelf: "essentials" | "pinned", space: string) =>
+    shelf === "essentials" ? `Added to Essentials of ${space}` : `Kept in ${space}`,
+  moveToSpace: "Move to space…",
+  moveTitle: "Move to space",
+  open: "Open",
+  remove: "Remove",
+  itemActions: (title: string) => `Actions for ${title}`,
+  deleteSpaceTitle: (name: string) => `Delete “${name}”?`,
+  removeItemTitle: (name: string, shelf: "essentials" | "pinned") =>
+    shelf === "essentials"
+      ? `Remove “${name}” from Essentials?`
+      : `Remove “${name}” from kept pages?`,
+  cannotDelete: (name: string) => `“${name}” cannot be deleted`,
+  lastSpace: "It is your only space. Every device keeps at least one.",
+  notEmpty: (items: number, tabs: number) =>
+    `Careful deletes is on, so only an empty space can be deleted. This one still has ${count(items, "kept page", "kept pages")} and ${count(tabs, "tab", "tabs")} here. Remove them first, or turn careful deletes off in Settings › Sync.`,
+  spreadsTo: (devices: readonly string[]) =>
+    devices.length
+      ? `It is removed on all your linked devices: ${devices.join(", ")}.`
+      : "It is removed on your Mac and all your linked devices.",
+  spaceContents: (items: number, tabs: number) =>
+    [
+      items ? `${count(items, "kept page goes", "kept pages go")} with it` : "",
+      tabs ? `${count(tabs, "tab here closes", "tabs here close")}` : "",
+    ]
+      .filter(Boolean)
+      .join(", and ")
+      .replace(/^./u, (first) => first.toUpperCase())
+      .replace(/.$/u, (last) => `${last}.`),
+  restoreHint: (days: number) =>
+    `You can restore it for ${days} days from Settings › Sync › Recently removed.`,
+  careful: "Careful deletes",
+  carefulHelp:
+    "On: a page or space removed on another device stays here as an open tab, and only an empty space can be deleted. Off: a delete on any device removes it everywhere, after a warning. Every linked device shares this setting.",
+  recentlyRemoved: "Recently removed by sync",
+  recentlyRemovedHelp: (days: number) =>
+    `What a delete on any device removed. Your Mac keeps it for ${days} days.`,
+  nothingRemoved: "Nothing was removed recently.",
+  restore: "Restore",
+  restoreNamed: (name: string) => `Restore ${name}`,
+  removedOn: (device: string, when: string) => `Removed on ${device}, ${when}`,
+  inSpace: (space: string) => `in ${space}`,
+  spaceCount: (pages: number) => count(pages, "page", "pages"),
+  spacesSynced: (when: string) => `Spaces last synced ${when}`,
+  spacesNotSynced: "Spaces have not synced yet.",
+  macTooOld:
+    "Zephium on your Mac is from before shared spaces. Update it there to share spaces and tabs; history still syncs.",
+  editsWaiting: (n: number) =>
+    n === 1 ? "1 change waits to reach your Mac." : `${n} changes wait to reach your Mac.`,
   copyLink: "Copy link",
   share: "Share…",
   findInPage: "Find on page",

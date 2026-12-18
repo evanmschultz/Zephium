@@ -7,11 +7,14 @@
   import { copy } from "../copy";
   import type { HistoryEntry, Transport } from "../ipc";
   import { hostOf, titleOf } from "../model/format";
+  import KeptItems from "./KeptItems.svelte";
   import TabMark from "./TabMark.svelte";
 
   let { app, transport }: { app: MobileController; transport: Transport } = $props();
 
+  const uid = $props.id();
   const isPrivate = $derived(app.activeTab?.private ?? false);
+  const space = $derived(app.currentSpace);
   let recent = $state<HistoryEntry[]>([]);
 
   onMount(() => {
@@ -35,6 +38,12 @@
       <span>{isPrivate ? copy.privateAddressPlaceholder : copy.startSearch}</span>
     </button>
   </div>
+  {#if space?.essentials.length && !isPrivate}
+    <section aria-labelledby={`${uid}-essentials`}>
+      <h2 id={`${uid}-essentials`}>{copy.essentials} · {space.name}</h2>
+      <KeptItems {app} shelf="essentials" items={space.essentials} layout="tiles" />
+    </section>
+  {/if}
   {#if recent.length && !isPrivate}
     <section aria-label={copy.recent}>
       <h2>{copy.recent}</h2>

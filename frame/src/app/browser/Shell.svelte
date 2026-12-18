@@ -28,7 +28,7 @@
   import { loadWebExtensionManager, StoreInstallRail } from "$features/webext";
   import { sidebarTree } from "$features/tabs";
   import { SidebarBody } from "$features/tabs";
-  import { DeviceTabs } from "$features/devices";
+  import { DeviceTabs, SyncUndo } from "$features/devices";
   import { TabList } from "$features/tabs";
   import { TabRail } from "$features/tabs";
   import { loadNavigationError, loadTabCapacityState } from "$features/tabs";
@@ -506,7 +506,7 @@
               switcher={besideRail && !inWork ? openSwitcher : undefined}
               spaces={!inWork}
               roomy={besideRail || inWork}
-            />
+            /><SyncUndo compact />
           {:else}
             <!--
             The switch sits above the address field because it governs the
@@ -556,6 +556,7 @@
             </SidebarBody>
             <!-- Brief notices and downloads sit at the foot of the column, by the dock. -->
             <SidebarNotice />
+            <SyncUndo />
             {#if tabs.profile()?.id}<DownloadStatus
                 profile={tabs.profile()!.id}
                 onopen={() => toolHost.open("downloads")}

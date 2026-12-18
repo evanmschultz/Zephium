@@ -20,8 +20,8 @@ use zephium_core::item::MAX_PAGE_TITLE_CHARS;
 use zephium_core::spaces::SpaceLook;
 use zephium_sync::client::StateSync;
 use zephium_sync::library::{
-    self, Change, LibItem, LibSpace, Library, LibraryError, Op, Outcome, PhoneLibrary, Removed,
-    Section,
+    self, Change, LibItem, LibSpace, Library, LibraryError, Op, Outcome, PhoneLibrary, QueuedOp,
+    Removed, Section,
 };
 use zephium_sync::presence::{DeviceView, Presence, PresenceTab};
 
@@ -33,6 +33,12 @@ use crate::library_store::{SavedLibrary, SavedTabPlace};
 
 /// Longest address kept, as the sync wire bounds it.
 const MAX_URL_BYTES: usize = 8 * 1024;
+
+/// The id of the one space a device has before it links with a Mac. Its
+/// pages go to the Mac's first space at linking, and its tabs with them.
+pub const LOCAL_SPACE_ID: &str = "local";
+/// The local space's name, as a new profile's first space on the Mac.
+const LOCAL_SPACE_NAME: &str = "Personal";
 
 /// One of this device's tabs as the app's tab list has it, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +89,9 @@ pub enum TabEffect {
 pub struct TabsChange {
     /// What `library.json` keeps changed: save it.
     pub placement: bool,
-    /// The open tabs other devices see changed: sync soon.
+    /// The open tabs other devices see changed, beyond their titles: sync
+    /// soon. A title alone goes with the next sync, so a page that keeps
+    /// retitling itself does not keep the phone syncing.
     pub presence: bool,
 }
 
@@ -193,6 +201,18 @@ pub struct LibraryModel {
     last_exchange_at: Option<i64>,
     /// The open tabs the Mac took last, in this run of the app.
     published: Option<Presence>,
+    /// The first exchange with a Mac runs: edits made meanwhile queue, so
+    /// they reach the Mac after what this device sent it.
+    linking: bool,
+}
+
+/// Open tabs without their titles.
+fn untitled(presence: &Presence) -> Vec<(&str, Option<&str>, bool)> {
+    presence
+        .tabs
+        .iter()
+        .map(|tab| (tab.url.as_str(), tab.space.as_deref(), tab.active))
+        .collect()
 }
 
 fn clean_title(title: &str) -> String {
@@ -355,25 +375,95 @@ impl LibraryModel {
         resolve(&view, tab.space.as_deref())
     }
 
-    /// Puts tabs that have no space yet in the first space, once one exists.
+    /// Gives a device that never linked its one local space, and puts tabs
+    /// that have no space yet, or are in the local space once a Mac's spaces
+    /// replaced it, in the first space.
     fn settle(&mut self) {
+        if self.library.mac_id.is_none() && self.library.view().spaces.is_empty() {
+            self.library.confirmed.spaces.push(LibSpace {
+                id: LOCAL_SPACE_ID.to_owned(),
+                name: LOCAL_SPACE_NAME.to_owned(),
+                look: SpaceLook::default(),
+                essentials: Vec::new(),
+                pinned: Vec::new(),
+            });
+        }
         let view = self.view();
         let Some(first) = view.spaces.first().map(|space| space.id.clone()) else {
             return;
         };
+        let local_gone = !has_space(&view, LOCAL_SPACE_ID);
+        let unplaced = |space: &Option<String>| match space.as_deref() {
+            None => true,
+            Some(id) => local_gone && id == LOCAL_SPACE_ID,
+        };
         for tab in &mut self.tabs {
-            if tab.space.is_none() {
+            if unplaced(&tab.space) {
                 tab.space = Some(first.clone());
             }
         }
         for place in &mut self.restoring {
-            if place.space.is_none() {
+            if unplaced(&place.space) {
                 place.space = Some(first.clone());
             }
         }
-        if self.current_space.is_none() {
+        for (space, _) in self.pending.values_mut() {
+            if local_gone && space.as_deref() == Some(LOCAL_SPACE_ID) {
+                *space = Some(first.clone());
+            }
+        }
+        if unplaced(&self.current_space) {
             self.current_space = Some(first);
         }
+    }
+
+    /// Whether this device has never exchanged with a Mac: its edits are
+    /// its own until it links, and then go to the Mac
+    /// ([`Self::begin_exchange`]).
+    fn unlinked(&self) -> bool {
+        self.library.mac_id.is_none() && self.library.queue.is_empty() && !self.linking
+    }
+
+    /// The first exchange ended without the Mac's document: what this device
+    /// queued meanwhile is its own again.
+    fn end_linking(&mut self) {
+        self.linking = false;
+        if self.library.mac_id.is_some() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.library.queue);
+        for queued in queued {
+            let careful = self.library.confirmed.settings.careful_deletes;
+            library::apply(&mut self.library.confirmed, &queued.op, careful, None);
+        }
+    }
+
+    /// The exchange [`Self::begin_exchange`] started failed.
+    pub fn abandon_exchange(&mut self) {
+        self.end_linking();
+        self.settle();
+    }
+
+    /// Shows the space of the tab in front when that tab is in another
+    /// space, as after a tab of another space was opened or switched to.
+    /// Returns whether the space shown changed.
+    pub fn follow_active(&mut self) -> bool {
+        let Some(active) = self.active_tab.clone() else {
+            return false;
+        };
+        let Some(space) = self.space_of(&active) else {
+            return false;
+        };
+        if self.current_space().as_deref() == Some(space.as_str()) {
+            return false;
+        }
+        self.current_space = Some(space);
+        true
+    }
+
+    /// This device's tabs in space `space`, in the tab list's order.
+    pub fn tabs_in_space(&self, space: &str) -> Vec<String> {
+        self.tabs_in(&self.view(), space)
     }
 
     pub fn select_space(&mut self, id: &str) -> Result<Edited, LibraryModelError> {
@@ -450,7 +540,7 @@ impl LibraryModel {
             .map(str::to_owned);
         TabsChange {
             placement: before_places != self.saved_places(),
-            presence: before_presence != self.presence_in(&view),
+            presence: untitled(&before_presence) != untitled(&self.presence_in(&view)),
         }
     }
 
@@ -506,7 +596,18 @@ impl LibraryModel {
     }
 
     fn edit(&mut self, op: Op) -> Result<Outcome, LibraryModelError> {
-        match self.library.edit(op)? {
+        let outcome = if self.unlinked() {
+            // No Mac yet: the change is this device's own, made at once
+            // with nothing to wait for.
+            if !op.is_valid() {
+                return Err(LibraryModelError::Invalid);
+            }
+            let careful = self.library.confirmed.settings.careful_deletes;
+            library::apply(&mut self.library.confirmed, &op, careful, None).outcome
+        } else {
+            self.library.edit(op)?
+        };
+        match outcome {
             Outcome::Conflict => Err(LibraryModelError::Conflict),
             Outcome::Refused => Err(LibraryModelError::Refused),
             outcome => Ok(outcome),
@@ -650,7 +751,7 @@ impl LibraryModel {
             refusal,
             // A space goes from every device in both modes; the careful
             // mode only lets an empty one go.
-            spreads: paired && refusal.is_none(),
+            spreads: paired && !self.unlinked() && refusal.is_none(),
             careful_deletes: careful,
             devices: if paired {
                 self.linked_names()
@@ -717,6 +818,7 @@ impl LibraryModel {
             url: url.to_owned(),
             title: clean_title(title),
             before: before.map(str::to_owned),
+            folder: None,
         })?;
         let view = self.view();
         let kept = view
@@ -818,7 +920,7 @@ impl LibraryModel {
             },
             refusal: None,
             // In the careful mode it stays open as a tab elsewhere.
-            spreads: paired && !careful,
+            spreads: paired && !self.unlinked() && !careful,
             careful_deletes: careful,
             devices: if paired {
                 self.linked_names()
@@ -902,13 +1004,19 @@ impl LibraryModel {
 
     /// Starts an exchange with the Mac `mac_id`: a copy of the library and
     /// the open tabs, sent only when the Mac does not have them yet.
-    pub fn begin_exchange(&self, mac_id: &str) -> ExchangeTicket {
+    pub fn begin_exchange(&mut self, mac_id: &str) -> ExchangeTicket {
+        self.linking = self.library.mac_id.is_none();
         let published = self.presence();
         let same_mac = self.library.mac_id.as_deref() == Some(mac_id);
         let presence =
             (!same_mac || self.published.as_ref() != Some(&published)).then(|| published.clone());
+        let library = if self.library.mac_id.is_none() {
+            self.linking_copy()
+        } else {
+            self.library.clone()
+        };
         ExchangeTicket {
-            library: self.library.clone(),
+            library,
             presence,
             published,
             queued: self
@@ -916,6 +1024,55 @@ impl LibraryModel {
                 .queue
                 .iter()
                 .map(|queued| queued.id.clone())
+                .collect(),
+        }
+    }
+
+    /// What a device that never linked sends the first Mac it links with:
+    /// every space it made, then every page it keeps, as new edits; the
+    /// local space's pages go to the Mac's first space, as an addition to a
+    /// space the Mac does not have does. Ids stay, so tabs keep their pages.
+    fn linking_copy(&self) -> PhoneLibrary {
+        let view = self.view();
+        let spaces = view
+            .spaces
+            .iter()
+            .filter(|space| space.id != LOCAL_SPACE_ID)
+            .map(|space| Op::SpaceCreate {
+                id: space.id.clone(),
+                name: space.name.clone(),
+                look: space.look.clone(),
+                before: None,
+            });
+        let items = view.spaces.iter().flat_map(|space| {
+            [
+                (Section::Essentials, &space.essentials),
+                (Section::Pinned, &space.pinned),
+            ]
+            .into_iter()
+            .flat_map(move |(section, list)| {
+                list.iter().map(move |item| Op::ItemAdd {
+                    id: item.id.clone(),
+                    space: space.id.clone(),
+                    section,
+                    url: item.url.clone(),
+                    title: item.title.clone(),
+                    before: None,
+                    folder: item.folder.clone(),
+                })
+            })
+        });
+        PhoneLibrary {
+            mac_id: None,
+            version: None,
+            confirmed: Library::default(),
+            queue: spaces
+                .chain(items)
+                .map(|op| QueuedOp {
+                    id: library::new_id(),
+                    op,
+                })
+                .filter(QueuedOp::is_valid)
                 .collect(),
         }
     }
@@ -930,12 +1087,18 @@ impl LibraryModel {
     ) -> ExchangeOutcome {
         let (report, devices) = match result {
             StateSync::Unsupported => {
+                self.end_linking();
                 let changed = self.mac_supported != Some(false);
                 self.mac_supported = Some(false);
                 self.last_exchange_at = Some(now);
-                if let Some(mac) = ticket.library.mac_id.as_deref() {
-                    self.library.bind(mac);
+                // A device that never linked keeps its own spaces: a Mac
+                // from before spaces has none to give it.
+                if self.library.mac_id.is_some() {
+                    if let Some(mac) = ticket.library.mac_id.as_deref() {
+                        self.library.bind(mac);
+                    }
                 }
+                self.settle();
                 return ExchangeOutcome {
                     changed,
                     unsupported: true,
@@ -944,15 +1107,21 @@ impl LibraryModel {
             }
             StateSync::Synced { report, devices } => (report, devices),
         };
+        self.linking = false;
         let before = self.state();
         let mut library = ticket.library;
-        let made_meanwhile: Vec<_> = self
+        // Edits made while the exchange ran, linking included, go with the
+        // next one; an item the Mac reloaded is named by its new id.
+        let made_meanwhile = self
             .library
             .queue
             .iter()
             .filter(|queued| !ticket.queued.contains(&queued.id))
             .cloned()
-            .collect();
+            .map(|mut queued| {
+                queued.op.rebind(&report.rebound);
+                queued
+            });
         library.queue.extend(made_meanwhile);
         self.library = library;
         self.devices = devices;
@@ -962,6 +1131,19 @@ impl LibraryModel {
             self.published = Some(ticket.published);
         }
 
+        // A tab of an item the Mac closed and kept stays that item's tab.
+        for (old, new) in &report.rebound {
+            for item in self
+                .tabs
+                .iter_mut()
+                .map(|tab| &mut tab.item)
+                .chain(self.pending.values_mut().map(|(_, item)| item))
+                .chain(self.restoring.iter_mut().map(|place| &mut place.item))
+                .filter(|item| item.as_deref() == Some(old.as_str()))
+            {
+                *item = Some(new.clone());
+            }
+        }
         let mut outcome = ExchangeOutcome::default();
         let mut reopened = 0;
         for removed in &report.removed {
@@ -1107,6 +1289,7 @@ impl LibraryModel {
                 mac_supported: self.mac_supported,
                 last_exchange_at: self.last_exchange_at,
                 save_error: None,
+                last_error: None,
             },
         }
     }

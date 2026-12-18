@@ -66,6 +66,7 @@ impl Shell {
         self.capture_departed_tab_preview();
         self.drop_divider();
         let mut native = self.apply(effects);
+        self.watch_sync_library();
         self.schedule_persist();
         // Visibility has to land before dormancy. WebView2 only accepts a
         // suspend request for an already-hidden controller; recording the

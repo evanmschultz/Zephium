@@ -7,16 +7,14 @@ use tauri::{AppHandle, Manager};
 use tauri::Emitter;
 
 use super::pages::{self, PageAction};
-use super::{approval, emit_state, sync, Shared};
+use super::{approval, emit_state, library, sync, Shared};
 use crate::backend;
-use crate::contract::{
-    ChromeCommand, HistoryEntry, MacSession, Settings, SyncStatus, COMMAND_EVENT,
-};
+use crate::contract::{ChromeCommand, HistoryEntry, Settings, SyncStatus, COMMAND_EVENT};
 use crate::input;
 use crate::model::NEW_TAB_URL;
 use crate::nav_button::{Anchor, DeviceClass};
 use crate::pencil_event::PENCIL_TEST_URL;
-use crate::schedule::Trigger;
+use crate::schedule::{Scope, Trigger};
 use crate::shortcuts::{self, Shortcut};
 use crate::test_pages::KEYBOARD_TEST_URL;
 
@@ -110,27 +108,30 @@ pub(crate) fn reopen_tab(app: &AppHandle) -> Reply<()> {
     Ok(())
 }
 
-/// Shows the next or the previous tab, wrapping around.
-pub(crate) fn step_tab(app: &AppHandle, forward: bool) -> Reply<()> {
-    let id = {
+/// The tabs the tab shortcuts walk: the space shown's, in order.
+pub(crate) fn shown_tabs(app: &AppHandle) -> Vec<String> {
+    library::shown_tabs(app).unwrap_or_else(|| {
         let shared = app.state::<Shared>();
         let model = shared.model();
-        shortcuts::step_tab(model.tab_count(), model.active_index(), forward)
-            .and_then(|index| model.id_at(index))
-            .map(str::to_owned)
-    };
+        (0..model.tab_count())
+            .filter_map(|index| model.id_at(index).map(str::to_owned))
+            .collect()
+    })
+}
+
+/// Shows the next or the previous tab of the space shown, wrapping around.
+pub(crate) fn step_tab(app: &AppHandle, forward: bool) -> Reply<()> {
+    let tabs = shown_tabs(app);
+    let active = app.state::<Shared>().model().active_id().map(str::to_owned);
+    let current = active.and_then(|active| tabs.iter().position(|id| *id == active));
+    let id = shortcuts::step_tab(tabs.len(), current, forward).map(|index| tabs[index].clone());
     show(app, id)
 }
 
-/// Shows tab `number` (1 to 8), or the last tab for 9.
+/// Shows tab `number` (1 to 8) of the space shown, or its last tab for 9.
 pub(crate) fn show_tab(app: &AppHandle, number: u8) -> Reply<()> {
-    let id = {
-        let shared = app.state::<Shared>();
-        let model = shared.model();
-        shortcuts::numbered_tab(model.tab_count(), number)
-            .and_then(|index| model.id_at(index))
-            .map(str::to_owned)
-    };
+    let tabs = shown_tabs(app);
+    let id = shortcuts::numbered_tab(tabs.len(), number).map(|index| tabs[index].clone());
     show(app, id)
 }
 
@@ -173,11 +174,22 @@ pub(crate) fn chrome_command(app: &AppHandle, command: ChromeCommand) {
     }
 }
 
+/// Closes a tab. When it was in front, its neighbour in its own space
+/// comes to the front, or none (the start page of that space).
 pub(crate) fn close_tab(app: &AppHandle, id: String) -> Reply<()> {
-    app.state::<Shared>()
-        .model()
-        .close(&id)
-        .map_err(|e| e.to_string())?;
+    let next = library::next_after_close(app, &id);
+    {
+        let shared = app.state::<Shared>();
+        let mut model = shared.model();
+        model.close(&id).map_err(|e| e.to_string())?;
+        match next {
+            Some(Some(next)) => {
+                let _ = model.activate(&next);
+            }
+            Some(None) => model.deactivate(),
+            None => {}
+        }
+    }
     pages::close(app, id);
     emit_state(app);
     Ok(())
@@ -370,17 +382,7 @@ pub(crate) fn sync_now(app: &AppHandle) -> Reply<SyncStatus> {
         return Err("sync is turned off".into());
     }
     let backend = shared.backend().ok_or(HISTORY_NOT_OPEN)?;
-    Ok(sync::run(app, &backend, &link))
-}
-
-/// The Mac's spaces; read only when a person asks. Blocks.
-pub(crate) fn mac_session(app: &AppHandle) -> Reply<MacSession> {
-    let link = app
-        .state::<Shared>()
-        .files()
-        .and_then(|files| files.link())
-        .ok_or("pair this device with your Mac first")?;
-    backend::mac_session(&link)
+    Ok(sync::run(app, Some(&backend), &link, Scope::Full))
 }
 
 pub(crate) fn history_search(app: &AppHandle, query: &str, limit: u32) -> Vec<HistoryEntry> {

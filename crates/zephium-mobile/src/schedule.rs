@@ -114,6 +114,9 @@ impl Schedule {
         foreground: bool,
     ) -> bool {
         if !paired || !enabled {
+            // A change noted now cannot go; pairing or turning sync on
+            // starts a run that carries everything.
+            self.change = None;
             return false;
         }
         let since = self
@@ -314,6 +317,12 @@ mod tests {
         let mut schedule = Schedule::default();
         schedule.changed(base);
         assert!(!schedule.should_run(Trigger::Changed, base + s(5), false, true, true));
+        assert_eq!(
+            schedule.change_due(),
+            None,
+            "nothing can go, so nothing waits"
+        );
+        schedule.changed(base);
         assert!(!schedule.should_run(Trigger::Changed, base + s(5), true, false, true));
         assert!(schedule.should_run(Trigger::Manual, base + s(1), true, true, true));
         assert_eq!(schedule.change_due(), None);

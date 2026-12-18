@@ -10,7 +10,7 @@ mod host;
 #[cfg(target_os = "macos")]
 pub(crate) use host::ShellLibrary;
 #[cfg(target_os = "macos")]
-use host::{removal_record, shared_profile};
+use host::{restore, shared_profile, undo, undo_offer};
 
 /// No hub runs here, so no space is shared.
 #[cfg(not(target_os = "macos"))]
@@ -19,8 +19,42 @@ fn shared_profile() -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn removal_record(_space: &str) -> Option<(String, zephium_sync::library::Removed)> {
+fn undo_offer() -> Option<SyncUndo> {
     None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn undo(_key: &str) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restore(_entry: i64) -> bool {
+    false
+}
+
+/// What a change made here that spread to the linked devices did.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SyncUndoKind {
+    /// Essentials became open tabs: still open here, gone from the devices.
+    Essentials,
+    /// Kept tabs became open tabs.
+    Pinned,
+    /// Kept tabs closed for good, kept for 30 days.
+    Removed,
+}
+
+/// A change made here that removed something on the linked devices, which
+/// the sidebar offers to undo for a few seconds.
+#[derive(Clone, Debug, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
+pub(crate) struct SyncUndo {
+    /// New for each offer; undo names it.
+    pub(crate) key: String,
+    pub(crate) kind: SyncUndoKind,
+    /// The page's title, the first one's when there are more.
+    pub(crate) title: String,
+    pub(crate) count: u32,
 }
 
 /// One open tab of another device.
@@ -56,6 +90,8 @@ pub(crate) struct SyncDevicesView {
     pub(crate) careful: bool,
     /// The profile linked devices share, when the browser is up.
     pub(crate) profile: Option<String>,
+    /// A change made here that the sidebar offers to undo now.
+    pub(crate) undo: Option<SyncUndo>,
 }
 
 fn devices_of(sidecar: &zephium_sync::sidecar::Sidecar) -> SyncDevicesView {
@@ -87,6 +123,7 @@ fn devices_of(sidecar: &zephium_sync::sidecar::Sidecar) -> SyncDevicesView {
         devices,
         careful: sidecar.careful_deletes().unwrap_or(false),
         profile: None,
+        undo: None,
     }
 }
 
@@ -100,6 +137,7 @@ fn devices_now() -> SyncDevicesView {
     }
     SyncDevicesView {
         profile: shared_profile(),
+        undo: undo_offer(),
         ..view
     }
 }
@@ -116,36 +154,176 @@ pub(crate) async fn sync_devices(caller: WebviewWindow) -> SyncDevicesView {
         .unwrap_or_default()
 }
 
-fn note_space_delete(space: &str) -> bool {
-    let Some(sidecar) = sync_settings::sidecar() else {
-        return false;
-    };
-    let linked = sidecar
-        .devices()
-        .is_ok_and(|devices| devices.iter().any(zephium_sync::sidecar::Device::linked));
-    if !linked {
-        return false;
-    }
-    let Some((by, removed)) = removal_record(space) else {
-        return false;
-    };
-    sidecar
-        .add_trash(&by, &removed, zephium_sync::auth::now_unix())
-        .is_ok()
-}
-
-/// Keeps what deleting `space_id` here will remove, restorable from any
-/// linked device for 30 days. The frame calls it after the owner confirmed
-/// and before the delete; false when nothing was kept (no device linked).
+/// Undoes the change the sidebar offers as `key`: Essentials and kept tabs
+/// go back in place, and what was closed for good comes back. False when
+/// the offer is over.
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn sync_note_space_delete(caller: WebviewWindow, space_id: String) -> bool {
-    if !authorize(&caller, CallerPolicy::Main, "sync_note_space_delete")
-        || space_id.len() > zephium_sync::wire::MAX_ID_CHARS
-    {
+pub(crate) async fn sync_undo(caller: WebviewWindow, key: String) -> bool {
+    if !authorize(&caller, CallerPolicy::Main, "sync_undo") || key.len() > 64 {
         return false;
     }
-    tauri::async_runtime::spawn_blocking(move || note_space_delete(&space_id))
+    tauri::async_runtime::spawn_blocking(move || undo(&key))
         .await
         .unwrap_or(false)
+}
+
+/// What a record of a synced delete held.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SyncRemovedKind {
+    Space,
+    Page,
+}
+
+/// One record of a synced delete, for Settings › Sync.
+#[derive(Clone, Debug, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
+pub(crate) struct SyncRemoved {
+    /// The record's number, as text; restore names it.
+    pub(crate) id: String,
+    pub(crate) kind: SyncRemovedKind,
+    /// The space's name, or the page's title (its address when it has none).
+    pub(crate) name: String,
+    /// The space a page was in.
+    pub(crate) space_name: Option<String>,
+    /// The pages a space held, its open tabs too; 1 for a page.
+    pub(crate) pages: u32,
+    /// The device the delete was made on.
+    pub(crate) by: String,
+    /// When, in Unix seconds.
+    #[specta(type = f64)]
+    pub(crate) removed_at: i64,
+}
+
+fn removed_of(entry: zephium_sync::library::TrashEntry) -> SyncRemoved {
+    use zephium_sync::library::Removed;
+    let (kind, name, space_name, pages) = match entry.removed {
+        Removed::Space { space, open } => {
+            let pages = space.essentials.len() + space.pinned.len() + open.len();
+            (SyncRemovedKind::Space, space.name, None, pages)
+        }
+        Removed::Item {
+            space_name, item, ..
+        } => {
+            let name = if item.title.trim().is_empty() {
+                item.url
+            } else {
+                item.title
+            };
+            (SyncRemovedKind::Page, name, Some(space_name), 1)
+        }
+    };
+    SyncRemoved {
+        id: entry.id.to_string(),
+        kind,
+        name,
+        space_name: space_name.filter(|name| !name.is_empty()),
+        pages: u32::try_from(pages).unwrap_or(u32::MAX),
+        by: entry.by,
+        removed_at: entry.removed_at,
+    }
+}
+
+fn removed_now() -> Vec<SyncRemoved> {
+    sync_settings::sidecar()
+        .and_then(|sidecar| sidecar.trash(zephium_sync::auth::now_unix()).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(removed_of)
+        .collect()
+}
+
+/// What synced deletes removed in the last 30 days, newest first, from any
+/// device or this Mac.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn sync_removed(caller: WebviewWindow) -> Vec<SyncRemoved> {
+    if !authorize(&caller, CallerPolicy::Main, "sync_removed") {
+        return Vec::new();
+    }
+    tauri::async_runtime::spawn_blocking(removed_now)
+        .await
+        .unwrap_or_default()
+}
+
+/// Puts back what record `id` of a synced delete holds, on every device.
+/// False when the record is gone or the browser could not.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn sync_restore(caller: WebviewWindow, id: String) -> bool {
+    if !authorize(&caller, CallerPolicy::Main, "sync_restore") {
+        return false;
+    }
+    let Some(entry) = id.parse::<i64>().ok().filter(|entry| *entry > 0) else {
+        return false;
+    };
+    tauri::async_runtime::spawn_blocking(move || restore(entry))
+        .await
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zephium_sync::library::{LibItem, LibSpace, Removed, Section, TrashEntry};
+
+    fn item(url: &str, title: &str) -> LibItem {
+        LibItem {
+            id: "01J00000000000000000000011".into(),
+            url: url.into(),
+            title: title.into(),
+            folder: None,
+        }
+    }
+
+    #[test]
+    fn records_read_as_settings_lists_them() {
+        let page = removed_of(TrashEntry {
+            id: 7,
+            removed_at: 100,
+            by: "iPhone".into(),
+            removed: Removed::Item {
+                space: "s".into(),
+                space_name: "Work".into(),
+                section: Section::Pinned,
+                item: item("https://wiki.example/", " "),
+            },
+        });
+        assert_eq!(
+            page,
+            SyncRemoved {
+                id: "7".into(),
+                kind: SyncRemovedKind::Page,
+                name: "https://wiki.example/".into(),
+                space_name: Some("Work".into()),
+                pages: 1,
+                by: "iPhone".into(),
+                removed_at: 100,
+            }
+        );
+        let space = removed_of(TrashEntry {
+            id: 8,
+            removed_at: 200,
+            by: "Studio".into(),
+            removed: Removed::Space {
+                space: LibSpace {
+                    id: "s".into(),
+                    name: "Play".into(),
+                    look: Default::default(),
+                    essentials: vec![item("https://a.example/", "A")],
+                    pinned: vec![item("https://b.example/", "B")],
+                },
+                open: vec![item("https://c.example/", "C")],
+            },
+        });
+        assert_eq!(
+            (
+                space.kind,
+                space.name.as_str(),
+                space.pages,
+                space.space_name
+            ),
+            (SyncRemovedKind::Space, "Play", 3, None)
+        );
+    }
 }

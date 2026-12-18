@@ -16,7 +16,7 @@ use zephium_sync::client::{self, PairingLink, SyncError, SyncReport};
 use zephium_sync::SharedStore;
 
 use crate::approval::PendingPairing;
-use crate::contract::{HistoryEntry, Link, MacSession, MacSpace, Settings, SyncStatus};
+use crate::contract::{HistoryEntry, Settings, SyncStatus};
 use crate::files;
 use crate::model::SavedTabs;
 use crate::nav_button::ButtonPlaces;
@@ -348,31 +348,6 @@ fn remove(path: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
-}
-
-/// The Mac's saved spaces, asked for when a person opens them.
-pub fn mac_session(link: &PairingLink) -> Result<MacSession, String> {
-    let session = client::fetch_mac_session(link).map_err(|error| error.to_string())?;
-    let links = |tabs: Vec<zephium_sync::wire::MacTab>| {
-        tabs.into_iter()
-            .map(|tab| Link {
-                url: tab.url,
-                title: tab.title,
-            })
-            .collect()
-    };
-    Ok(MacSession {
-        spaces: session
-            .spaces
-            .into_iter()
-            .map(|space| MacSpace {
-                name: space.name,
-                favorites: links(space.favorites),
-                pinned: links(space.pinned),
-                today: links(space.today),
-            })
-            .collect(),
-    })
 }
 
 /// The Mac's short name: the first label of its MagicDNS name.

@@ -6,7 +6,7 @@ use tauri::{AppHandle, Manager};
 
 use super::pages::{self, PageAction};
 use super::{ops, Shared};
-use crate::contract::{HistoryEntry, MacSession, Settings, State, SyncStatus};
+use crate::contract::{HistoryEntry, Settings, State, SyncStatus};
 use crate::layout::Layout;
 
 type Reply<T> = Result<T, String>;
@@ -153,11 +153,6 @@ pub(crate) async fn sync_now(app: AppHandle) -> Reply<SyncStatus> {
 #[tauri::command]
 pub(crate) fn sync_set_enabled(app: AppHandle, enabled: bool) {
     ops::set_sync_enabled(&app, enabled);
-}
-
-#[tauri::command]
-pub(crate) async fn mac_session(app: AppHandle) -> Reply<MacSession> {
-    blocking(move || ops::mac_session(&app)).await
 }
 
 /// Opens the built-in Apple Pencil test page in a new tab.

@@ -186,19 +186,9 @@ fn apply_op(
             sidecar.set_careful_deletes(*wanted)?;
             Ok(Outcome::Applied)
         }
-        Op::TrashRestore { entry } => {
-            let Some(record) = sidecar.trash_entry(*entry, now)? else {
-                return Ok(Outcome::Refused);
-            };
-            let mut outcome = Outcome::Unchanged;
-            for op in record.removed.restore_ops() {
-                let applied = host.apply(&op, careful).map_err(|_| HubError::Library)?;
-                if applied.outcome == Outcome::Applied {
-                    outcome = Outcome::Applied;
-                }
-            }
-            sidecar.remove_trash(*entry)?;
-            Ok(outcome)
+        Op::TrashRestore { entry } => restore(host, sidecar, *entry, careful, now),
+        Op::SpaceDelete { .. } | Op::ItemRemove { .. } => {
+            remove_kept(host, sidecar, by, op, careful, now)
         }
         _ => {
             let applied = host.apply(op, careful).map_err(|_| HubError::Library)?;
@@ -208,6 +198,90 @@ fn apply_op(
             Ok(applied.outcome)
         }
     }
+}
+
+/// A device's delete, kept before the browser makes it: a crash between the
+/// two then leaves a record of a delete that may not have happened (putting
+/// back what is still there changes nothing), never a delete that spread with
+/// no record. Once the browser answered, the record is made true to what went,
+/// or dropped when nothing went.
+fn remove_kept(
+    host: &dyn LibraryHost,
+    sidecar: &Sidecar,
+    by: &str,
+    op: &Op,
+    careful: bool,
+    now: i64,
+) -> Result<Outcome, HubError> {
+    let foreseen = host.preview(op, careful).map_err(|_| HubError::Library)?;
+    let kept = match &foreseen.removed {
+        Some(removed) => Some(sidecar.add_trash(by, removed, now)?),
+        None => None,
+    };
+    let applied = match host.apply(op, careful) {
+        Ok(applied) => applied,
+        Err(_) => {
+            // The host answers an error only for an edit it did not make.
+            if let Some(id) = kept {
+                sidecar.remove_trash(id)?;
+            }
+            return Err(HubError::Library);
+        }
+    };
+    let went = applied
+        .removed
+        .as_ref()
+        .filter(|_| applied.outcome == Outcome::Applied);
+    match (kept, went) {
+        (Some(id), Some(removed)) => {
+            if foreseen.removed.as_ref() != Some(removed) {
+                sidecar.replace_trash(id, removed)?;
+            }
+        }
+        (None, Some(removed)) => {
+            sidecar.add_trash(by, removed, now)?;
+        }
+        (Some(id), None) => {
+            sidecar.remove_trash(id)?;
+        }
+        (None, None) => {}
+    }
+    Ok(applied.outcome)
+}
+
+/// Puts back what record `entry` holds, then drops the record. A record
+/// that is gone or older than its time is refused.
+fn restore(
+    host: &dyn LibraryHost,
+    sidecar: &Sidecar,
+    entry: i64,
+    careful: bool,
+    now: i64,
+) -> Result<Outcome, HubError> {
+    let Some(record) = sidecar.trash_entry(entry, now)? else {
+        return Ok(Outcome::Refused);
+    };
+    let mut outcome = Outcome::Unchanged;
+    for op in record.removed.restore_ops() {
+        let applied = host.apply(&op, careful).map_err(|_| HubError::Library)?;
+        if applied.outcome == Outcome::Applied {
+            outcome = Outcome::Applied;
+        }
+    }
+    sidecar.remove_trash(entry)?;
+    Ok(outcome)
+}
+
+/// Puts back what record `entry` of a synced delete holds, as a device's
+/// [`Op::TrashRestore`] does; the Mac's own Settings ask through this.
+pub fn restore_trash(
+    host: &dyn LibraryHost,
+    sidecar: &Sidecar,
+    entry: i64,
+    now: i64,
+) -> Result<Outcome, HubError> {
+    let careful = sidecar.careful_deletes()?;
+    restore(host, sidecar, entry, careful, now)
 }
 
 /// The newest records that fit one document.
@@ -483,6 +557,7 @@ mod tests {
                     url: "https://game.example/".into(),
                     title: "Game".into(),
                     before: None,
+                    folder: None,
                 },
             ),
         ];
@@ -606,6 +681,170 @@ mod tests {
             .trash(NOW + crate::library::TRASH_KEEP_SECS)
             .unwrap()
             .is_empty());
+    }
+
+    /// A Mac whose browser may do one thing more before it applies an
+    /// edit, or lose its answer; it notes how many records the sync file
+    /// held when the browser was asked.
+    struct Racing {
+        inner: MemoryHost,
+        dir: std::path::PathBuf,
+        kept_when_asked: std::sync::Mutex<Vec<usize>>,
+        meanwhile: Option<OpenTab>,
+        lost: bool,
+        refused: bool,
+    }
+
+    impl LibraryHost for Racing {
+        fn read(&self) -> Result<crate::library::HostView, crate::library::HostError> {
+            self.inner.read()
+        }
+
+        fn apply(
+            &self,
+            op: &Op,
+            careful: bool,
+        ) -> Result<crate::library::Applied, crate::library::HostError> {
+            let held = Sidecar::open(&self.dir).unwrap().trash(NOW).unwrap().len();
+            self.kept_when_asked.lock().unwrap().push(held);
+            if let Some(tab) = &self.meanwhile {
+                self.inner.state.lock().unwrap().1.push(tab.clone());
+            }
+            if self.lost {
+                return Err(crate::library::HostError);
+            }
+            if self.refused {
+                return Ok(crate::library::Applied::outcome(Outcome::Refused));
+            }
+            self.inner.apply(op, careful)
+        }
+
+        fn preview(
+            &self,
+            op: &Op,
+            careful: bool,
+        ) -> Result<crate::library::Applied, crate::library::HostError> {
+            self.inner.preview(op, careful)
+        }
+
+        fn devices_changed(&self) {}
+    }
+
+    fn racing(dir: &std::path::Path) -> (Racing, Sidecar, String) {
+        let mac = Sidecar::open(dir).unwrap();
+        let phone = mac.add_device("iPhone", 1).unwrap().id;
+        let host = Racing {
+            inner: fixture().host,
+            dir: dir.to_path_buf(),
+            kept_when_asked: std::sync::Mutex::new(Vec::new()),
+            meanwhile: None,
+            lost: false,
+            refused: false,
+        };
+        (host, mac, phone)
+    }
+
+    fn delete_work(phone: &str, n: u32) -> StateRequest {
+        request(phone, None, vec![queued(n, Op::SpaceDelete { id: id(1) })])
+    }
+
+    #[test]
+    fn a_devices_delete_is_kept_before_the_browser_makes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, mac, phone) = racing(dir.path());
+        let response = handle_state(&host, &mac, &phone, delete_work(&phone, 900), NOW)
+            .unwrap()
+            .response;
+        assert_eq!(outcomes(&response), [Outcome::Applied]);
+        assert_eq!(
+            *host.kept_when_asked.lock().unwrap(),
+            [1],
+            "the record was there before the browser deleted"
+        );
+        let trash = mac.trash(NOW).unwrap();
+        assert_eq!(trash.len(), 1);
+        assert!(matches!(
+            &trash[0].removed,
+            Removed::Space { space, open } if space.id == id(1) && open.len() == 1
+        ));
+    }
+
+    #[test]
+    fn the_record_holds_what_went_when_more_went_than_foreseen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mac, phone) = racing(dir.path());
+        // The owner opened a tab in the space just before the delete.
+        host.meanwhile = Some(OpenTab {
+            space: id(1),
+            item: crate::library::LibItem {
+                id: id(32),
+                url: "https://late.example/".into(),
+                title: "Late".into(),
+                folder: None,
+            },
+        });
+        handle_state(&host, &mac, &phone, delete_work(&phone, 900), NOW).unwrap();
+        let trash = mac.trash(NOW).unwrap();
+        assert_eq!(trash.len(), 1, "made true, not kept twice");
+        let Removed::Space { open, .. } = &trash[0].removed else {
+            panic!("a space record");
+        };
+        assert_eq!(
+            open.iter().map(|item| item.id.clone()).collect::<Vec<_>>(),
+            [id(31), id(32)]
+        );
+    }
+
+    #[test]
+    fn a_delete_the_browser_did_not_make_leaves_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mac, phone) = racing(dir.path());
+        host.refused = true;
+        let response = handle_state(&host, &mac, &phone, delete_work(&phone, 900), NOW)
+            .unwrap()
+            .response;
+        assert_eq!(outcomes(&response), [Outcome::Refused]);
+        assert!(mac.trash(NOW).unwrap().is_empty());
+
+        // The browser's answer is lost: the device tries again later.
+        host.refused = false;
+        host.lost = true;
+        assert!(matches!(
+            handle_state(&host, &mac, &phone, delete_work(&phone, 901), NOW),
+            Err(HubError::Library)
+        ));
+        assert_eq!(*host.kept_when_asked.lock().unwrap(), [1, 1]);
+        assert!(mac.trash(NOW).unwrap().is_empty());
+        assert_eq!(
+            mac.applied_op(&phone, &id(901)).unwrap(),
+            None,
+            "not answered, so sent again"
+        );
+    }
+
+    #[test]
+    fn the_mac_puts_back_a_record_itself() {
+        let fx = fixture();
+        exchange(
+            &fx,
+            &fx.phone,
+            request(
+                &fx.phone,
+                None,
+                vec![queued(900, remove(13, "https://wiki.example/"))],
+            ),
+        );
+        let entry = fx.mac.trash(NOW).unwrap()[0].id;
+        assert_eq!(
+            restore_trash(&fx.host, &fx.mac, entry, NOW).unwrap(),
+            Outcome::Applied
+        );
+        assert_eq!(fx.host.library(), library());
+        assert!(fx.mac.trash(NOW).unwrap().is_empty());
+        assert_eq!(
+            restore_trash(&fx.host, &fx.mac, entry, NOW).unwrap(),
+            Outcome::Refused
+        );
     }
 
     #[test]

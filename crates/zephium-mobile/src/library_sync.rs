@@ -87,6 +87,7 @@ pub struct Handled {
 struct Inner {
     model: LibraryModel,
     save_error: Option<String>,
+    exchange_error: Option<String>,
 }
 
 /// The library as the app holds it: the model behind a lock, saved to
@@ -118,6 +119,7 @@ impl LibraryService {
             inner: Mutex::new(Inner {
                 model,
                 save_error: None,
+                exchange_error: None,
             }),
             exchanging: Mutex::new(()),
         }
@@ -136,7 +138,29 @@ impl LibraryService {
         let inner = lock(&self.inner);
         let mut state = inner.model.state();
         state.sync.save_error.clone_from(&inner.save_error);
+        state.sync.last_error.clone_from(&inner.exchange_error);
         state
+    }
+
+    /// Shows the space of the tab in front when it is in another space
+    /// ([`LibraryModel::follow_active`]); true when the space changed.
+    pub fn follow_active(&self) -> bool {
+        let mut inner = lock(&self.inner);
+        let moved = inner.model.follow_active();
+        if moved {
+            self.save(&mut inner);
+        }
+        moved
+    }
+
+    /// This device's tabs in space `space`, in the tab list's order.
+    pub fn tabs_in_space(&self, space: &str) -> Vec<String> {
+        lock(&self.inner).model.tabs_in_space(space)
+    }
+
+    /// The space tab `tab_id` shows in.
+    pub fn space_of(&self, tab_id: &str) -> Option<String> {
+        lock(&self.inner).model.space_of(tab_id)
     }
 
     /// The tabs restored at launch, once, before any [`Self::sync_tabs`].
@@ -278,8 +302,17 @@ impl LibraryService {
         let _one = lock(&self.exchanging);
         let mut ticket = lock(&self.inner).model.begin_exchange(exchange.mac_id());
         let presence = ticket.presence();
-        let result = exchange.exchange(ticket.library_mut(), presence, kind)?;
+        let result = match exchange.exchange(ticket.library_mut(), presence, kind) {
+            Ok(result) => result,
+            Err(error) => {
+                let mut inner = lock(&self.inner);
+                inner.model.abandon_exchange();
+                inner.exchange_error = Some(error.to_string());
+                return Err(error);
+            }
+        };
         let mut inner = lock(&self.inner);
+        inner.exchange_error = None;
         let outcome = inner.model.finish_exchange(ticket, result, now);
         self.save(&mut inner);
         Ok(outcome)
@@ -387,7 +420,10 @@ mod tests {
             service.sync(&mut mac, None, NOW + 1),
             Err(SyncError::Unreachable)
         ));
-        assert_eq!(service.state(), before);
+        // Nothing changed but the reason, which Settings shows.
+        let mut failed = before.clone();
+        failed.sync.last_error = Some(SyncError::Unreachable.to_string());
+        assert_eq!(service.state(), failed);
         mac.offline = false;
         service
             .handle(
@@ -401,6 +437,11 @@ mod tests {
         service.sync(&mut mac, None, NOW + 2).unwrap();
         assert!(mac.library.spaces.iter().any(|space| space.name == "Trips"));
         assert_eq!(service.state().sync.pending_edits, 0);
+        assert_eq!(
+            service.state().sync.last_error,
+            None,
+            "a good exchange clears it"
+        );
     }
 
     #[test]

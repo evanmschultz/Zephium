@@ -693,11 +693,21 @@ export const commands = {
 	/**  The other linked devices and the tabs each has open. */
 	syncDevices: () => __TAURI_INVOKE<SyncDevicesView>("sync_devices"),
 	/**
-	 *  Keeps what deleting `space_id` here will remove, restorable from any
-	 *  linked device for 30 days. The frame calls it after the owner confirmed
-	 *  and before the delete; false when nothing was kept (no device linked).
+	 *  Undoes the change the sidebar offers as `key`: Essentials and kept tabs
+	 *  go back in place, and what was closed for good comes back. False when
+	 *  the offer is over.
 	 */
-	syncNoteSpaceDelete: (spaceId: string) => __TAURI_INVOKE<boolean>("sync_note_space_delete", { spaceId }),
+	syncUndo: (key: string) => __TAURI_INVOKE<boolean>("sync_undo", { key }),
+	/**
+	 *  What synced deletes removed in the last 30 days, newest first, from any
+	 *  device or this Mac.
+	 */
+	syncRemoved: () => __TAURI_INVOKE<SyncRemoved[]>("sync_removed"),
+	/**
+	 *  Puts back what record `id` of a synced delete holds, on every device.
+	 *  False when the record is gone or the browser could not.
+	 */
+	syncRestore: (id: string) => __TAURI_INVOKE<boolean>("sync_restore", { id }),
 	haptic: (kind: HapticKind) => __TAURI_INVOKE<void>("haptic", { kind }),
 	/**  The Bookmarks panel's reads and writes, scoped to the focused profile. */
 	bookmarkCall: (expectedProfile: string, call: BookmarkCall) => __TAURI_INVOKE<BookmarkResponse>("bookmark_call", { expectedProfile, call }),
@@ -3388,6 +3398,8 @@ export type SyncDevicesView = {
 	careful: boolean,
 	/**  The profile linked devices share, when the browser is up. */
 	profile: string | null,
+	/**  A change made here that the sidebar offers to undo now. */
+	undo: SyncUndo | null,
 };
 
 /**  A code made for one device, shown until it links or the dialog closes. */
@@ -3449,6 +3461,26 @@ export type SyncLinkState =
 /**  Cancelled, rejected, removed or unknown. */
 { state: "gone" };
 
+/**  One record of a synced delete, for Settings › Sync. */
+export type SyncRemoved = {
+	/**  The record's number, as text; restore names it. */
+	id: string,
+	kind: SyncRemovedKind,
+	/**  The space's name, or the page's title (its address when it has none). */
+	name: string,
+	/**  The space a page was in. */
+	space_name: string | null,
+	/**  The pages a space held, its open tabs too; 1 for a page. */
+	pages: number,
+	/**  The device the delete was made on. */
+	by: string,
+	/**  When, in Unix seconds. */
+	removed_at: number | null,
+};
+
+/**  What a record of a synced delete held. */
+export type SyncRemovedKind = "space" | "page";
+
 export type SyncStatus = {
 	/**  False where this build serves no sync, such as off macOS. */
 	available: boolean,
@@ -3478,6 +3510,28 @@ export type SyncStatus = {
 export type SyncTailscale =
 /**  This Mac holds a tailnet address; a device can reach it. */
 "connected" | "signed_out" | "off" | "missing";
+
+/**
+ *  A change made here that removed something on the linked devices, which
+ *  the sidebar offers to undo for a few seconds.
+ */
+export type SyncUndo = {
+	/**  New for each offer; undo names it. */
+	key: string,
+	kind: SyncUndoKind,
+	/**  The page's title, the first one's when there are more. */
+	title: string,
+	count: number,
+};
+
+/**  What a change made here that spread to the linked devices did. */
+export type SyncUndoKind =
+/**  Essentials became open tabs: still open here, gone from the devices. */
+"essentials" |
+/**  Kept tabs became open tabs. */
+"pinned" |
+/**  Kept tabs closed for good, kept for 30 days. */
+"removed";
 
 export type TabAudioView = {
 	muted: boolean,

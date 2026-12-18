@@ -417,7 +417,8 @@ impl Shell {
         let item = self.items.get(id)?;
         let tab = item.tab()?;
         if item.parent.is_some()
-            || !matches!(item.placement, Placement::Favorites { .. })
+            || !(matches!(item.placement, Placement::Favorites { .. })
+                || self.sync_keeps(item.placement))
             || tab.content != zephium_core::item::TabContent::Web
         {
             return None;

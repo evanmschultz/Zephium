@@ -17,7 +17,8 @@
 
   const tab = $derived(app.activeTab);
   const host = $derived(tab && !isBlank(tab.url) ? hostOf(tab.url) : "");
-  const count = $derived(app.state.tabs.length);
+  /** The space shown's tabs: the grid this opens shows them. */
+  const count = $derived(app.spaceTabs.length);
 </script>
 
 <nav class="bar" aria-label={copy.appName} data-private={tab?.private ?? false}>

@@ -1,23 +1,65 @@
 <script lang="ts">
-  import { Add01Icon, Cancel01Icon, IncognitoIcon } from "@hugeicons/core-free-icons";
+  import { Add01Icon, Cancel01Icon, HistoryIcon, IncognitoIcon } from "@hugeicons/core-free-icons";
   import EmptyState from "$shared/ui/EmptyState";
   import Icon from "$shared/ui/Icon";
+  import SegmentedControl from "$shared/ui/SegmentedControl";
   import type { MobileController } from "../controller.svelte";
   import { copy } from "../copy";
-  import { hostOf, titleOf } from "../model/format";
-  import { arrowMove } from "../model/keyboard";
+  import { longPress, swipe } from "../gestures";
+  import { hostOf, isBlank, titleOf } from "../model/format";
+  import { arrowMove, opensContextMenu } from "../model/keyboard";
+  import DevicesList from "./DevicesList.svelte";
+  import KeptItems from "./KeptItems.svelte";
   import Sheet from "./Sheet.svelte";
+  import SpaceSwitcher from "./SpaceSwitcher.svelte";
   import TabMark from "./TabMark.svelte";
+  import TabMenu, { type MenuItem } from "./TabMenu.svelte";
 
   let { app, wide }: { app: MobileController; wide: boolean } = $props();
-  const tabs = $derived(app.state.tabs);
+  /** The space shown's tabs, but those its kept pages show above them. */
+  const tabs = $derived(app.openTabs);
+  const space = $derived(app.currentSpace);
+  const views = $derived([
+    { value: "here", label: copy.thisDevice(app.state.device) },
+    { value: "devices", label: copy.devices },
+  ]);
   let grid: HTMLElement | undefined = $state();
+  let menu = $state<{ id: string; at: { x: number; y: number }; bounds: DOMRect } | null>(null);
+  const menuTab = $derived(menu ? (tabs.find((tab) => tab.id === menu?.id) ?? null) : null);
+
+  function openMenu(id: string, at: { x: number; y: number }) {
+    const panel = grid?.closest<HTMLElement>(".sheet");
+    if (panel) menu = { id, at, bounds: panel.getBoundingClientRect() };
+  }
+
+  /** A tab's actions: a long press, a secondary click, the menu key or Shift-F10. */
+  function actions(tab: NonNullable<typeof menuTab>): MenuItem[] {
+    const list: MenuItem[] = [];
+    if (!isBlank(tab.url) && !tab.private)
+      list.push({ label: copy.addToEssentials, run: () => void app.keepTab(tab.id) });
+    if (app.library.spaces.length > 1)
+      list.push({ label: copy.moveToSpace, run: () => app.startMove({ kind: "tab", id: tab.id }) });
+    if (!isBlank(tab.url))
+      list.push({ label: copy.duplicateTab, run: () => void app.duplicate(tab.id) });
+    list.push({
+      label: copy.closeTab(titleOf(tab, copy.untitled)),
+      run: () => void app.closeTab(tab.id),
+      destructive: true,
+    });
+    return list;
+  }
 
   /** The arrow keys, Home and End move between the cards, a row at a time for Up and Down. */
   function keydown(event: KeyboardEvent) {
     const cards = [...(grid?.querySelectorAll<HTMLElement>("button.open") ?? [])];
     const index = cards.indexOf(event.target as HTMLElement);
     if (index < 0) return;
+    if (opensContextMenu(event)) {
+      event.preventDefault();
+      const rect = cards[index]!.getBoundingClientRect();
+      openMenu(tabs[index]!.id, { x: rect.left + 12, y: rect.bottom });
+      return;
+    }
     const top = cards[0]?.getBoundingClientRect().top;
     const columns = Math.max(
       1,
@@ -30,41 +72,96 @@
   }
 </script>
 
-<Sheet title={`${copy.tabs} (${tabs.length})`} {wide} onclose={() => app.close()}>
-  {#if tabs.length}
-    <ul class="grid" aria-label={copy.tabs} bind:this={grid}>
-      {#each tabs as tab (tab.id)}
-        {@const title = titleOf(tab, copy.untitled)}
-        <li class="card" data-active={tab.id === app.state.activeId} data-private={tab.private}>
-          <button
-            type="button"
-            class="open"
-            aria-current={tab.id === app.state.activeId ? "page" : undefined}
-            onclick={() => void app.activate(tab.id)}
-            onkeydown={keydown}
-          >
-            <span class="top">
-              <TabMark item={tab} isPrivate={tab.private} />
-              <span class="host">{tab.private ? copy.privateTab : hostOf(tab.url)}</span>
-            </span>
-            <span class="title">{title}</span>
-          </button>
-          <button
-            type="button"
-            class="close"
-            aria-label={copy.closeTab(title)}
-            onclick={() => void app.closeTab(tab.id)}
-          >
-            <Icon icon={Cancel01Icon} size={14} strokeWidth={2.2} />
-          </button>
-        </li>
-      {/each}
-    </ul>
+<Sheet title={`${copy.tabs} (${app.spaceTabs.length})`} {wide} onclose={() => app.close()}>
+  <div class="top" {@attach swipe((forward) => void app.stepSpace(forward))}>
+    <SpaceSwitcher {app} />
+    <SegmentedControl
+      label={copy.tabs}
+      options={views}
+      value={app.gridView}
+      full
+      onchange={(value) => (app.gridView = value === "devices" ? "devices" : "here")}
+    />
+  </div>
+  {#if app.gridView === "devices"}
+    <div class="devices"><DevicesList {app} /></div>
   {:else}
-    <EmptyState title={copy.noTabsTitle} description={copy.noTabsBody} />
+    {#if space?.essentials.length}
+      <section class="kept" aria-label={copy.essentials}>
+        <KeptItems {app} shelf="essentials" items={space.essentials} layout="tiles" />
+      </section>
+    {/if}
+    {#if space?.pinned.length}
+      <section class="kept" aria-label={copy.kept}>
+        <KeptItems {app} shelf="pinned" items={space.pinned} layout="rows" />
+      </section>
+    {/if}
+    {#if tabs.length}
+      <ul
+        class="grid"
+        aria-label={space ? `${copy.openTabs}, ${space.name}` : copy.tabs}
+        bind:this={grid}
+      >
+        {#each tabs as tab (tab.id)}
+          {@const title = titleOf(tab, copy.untitled)}
+          <li class="card" data-active={tab.id === app.state.activeId} data-private={tab.private}>
+            <button
+              type="button"
+              class="open"
+              aria-current={tab.id === app.state.activeId ? "page" : undefined}
+              aria-haspopup="menu"
+              aria-keyshortcuts="Shift+F10"
+              onclick={() => void app.activate(tab.id)}
+              onkeydown={keydown}
+              onpointerdown={(event) => {
+                if (event.button !== 2) return;
+                event.preventDefault();
+                openMenu(tab.id, { x: event.clientX, y: event.clientY });
+              }}
+              oncontextmenu={(event) => event.preventDefault()}
+              {@attach longPress((at) => openMenu(tab.id, at))}
+            >
+              <span class="top-line">
+                <TabMark item={tab} isPrivate={tab.private} />
+                <span class="host">{tab.private ? copy.privateTab : hostOf(tab.url)}</span>
+              </span>
+              <span class="title">{title}</span>
+            </button>
+            <button
+              type="button"
+              class="close"
+              aria-label={copy.closeTab(title)}
+              onclick={() => void app.closeTab(tab.id)}
+            >
+              <Icon icon={Cancel01Icon} size={14} strokeWidth={2.2} />
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <EmptyState title={copy.noTabsTitle} description={copy.noTabsBody} />
+    {/if}
+  {/if}
+  {#if menu && menuTab}
+    <TabMenu
+      label={copy.tabActions(titleOf(menuTab, copy.untitled))}
+      items={actions(menuTab)}
+      at={menu.at}
+      bounds={menu.bounds}
+      onclose={() => (menu = null)}
+    />
   {/if}
 
   {#snippet footer()}
+    <button
+      type="button"
+      class="action icon"
+      aria-label={copy.history}
+      title={copy.history}
+      onclick={() => app.open("history")}
+    >
+      <Icon icon={HistoryIcon} size={18} />
+    </button>
     <button type="button" class="action" onclick={() => app.startNewTab(true)}>
       <Icon icon={IncognitoIcon} size={18} />
       <span>{copy.newPrivateTab}</span>
@@ -77,6 +174,21 @@
 </Sheet>
 
 <style>
+  .top {
+    display: grid;
+    gap: 8px;
+    padding: 0 16px 12px;
+    touch-action: pan-y;
+  }
+
+  .kept {
+    padding: 0 16px 12px;
+  }
+
+  .devices {
+    padding: 0 8px 16px;
+  }
+
   .grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(9.5rem, 100%), 1fr));
@@ -117,7 +229,7 @@
     background: var(--row-pressed);
   }
 
-  .top {
+  .top-line {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -186,6 +298,12 @@
     color: var(--color-on-control);
     font-weight: 600;
     box-shadow: var(--shadow-control);
+  }
+
+  .action.icon {
+    flex: none;
+    width: 44px;
+    padding: 0;
   }
 
   .action.primary {

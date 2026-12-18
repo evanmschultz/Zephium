@@ -135,7 +135,6 @@
     deleting = true;
     deleteFailed = false;
     try {
-      await devices.noteSpaceDelete(id, owner);
       const { outcome } = await tabs.deleteSpace(id);
       if (disposed || !sameProfile()) return;
       if (outcome === "applied") onclose(true);

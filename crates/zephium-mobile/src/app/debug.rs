@@ -21,8 +21,11 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use super::pages::{self, on_main, PageAction};
-use super::{keys, ops, page_host, pencil, pencil_page, scene, ui, Shared, MAIN_WINDOW};
+use super::{
+    keys, library, ops, page_host, pencil, pencil_page, scene, sync, ui, Shared, MAIN_WINDOW,
+};
 use crate::pencil_event::{Kind, Phase};
+use crate::schedule::Scope;
 use crate::shortcuts::Shortcut;
 
 const IN_FILE: &str = "debug-in.json";
@@ -135,7 +138,24 @@ fn run_step(app: &AppHandle, dir: &Path, step: &Value) -> Value {
             json!("queued")
         }
         "sync" => reply(ops::sync_now(app)),
-        "mac" => reply(ops::mac_session(app)),
+        // Spaces, as the chrome asks for them: `command` is a library
+        // command in the chrome's shape.
+        "library" => match step.get("command").cloned().map(serde_json::from_value) {
+            Some(Ok(command)) => reply(library::run(app, command)),
+            _ => json!({"error": "bad library command"}),
+        },
+        "library_state" => match app.state::<Shared>().library() {
+            Some(service) => json!(service.state()),
+            None => json!({"error": "spaces are not open"}),
+        },
+        // One exchange of spaces and open tabs, as a change starts it.
+        "sync_state" => {
+            let shared = app.state::<Shared>();
+            match shared.files().and_then(|files| files.link()) {
+                Some(link) => json!({"ok": sync::run(app, None, &link, Scope::State)}),
+                None => json!({"error": "not paired"}),
+            }
+        }
         "settings" => match step.get("settings").cloned().map(serde_json::from_value) {
             Some(Ok(settings)) => {
                 ops::set_settings(app, settings);

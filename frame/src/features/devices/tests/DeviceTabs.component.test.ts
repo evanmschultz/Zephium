@@ -36,6 +36,7 @@ function view(tabs: SyncDeviceTab[], name = "iPhone"): SyncDevicesView {
   return {
     careful: false,
     profile: "p1",
+    undo: null,
     devices: [
       {
         id: `dev-${name}`,
@@ -60,7 +61,7 @@ afterEach(() => {
 });
 
 test("nothing is drawn while no device is linked", async () => {
-  native.devices.mockResolvedValue({ devices: [], careful: false, profile: null });
+  native.devices.mockResolvedValue({ devices: [], careful: false, profile: null, undo: null });
   render(DeviceTabs);
   await vi.waitFor(() => expect(native.devices).toHaveBeenCalled());
   expect(page.getByRole("region").elements()).toHaveLength(0);

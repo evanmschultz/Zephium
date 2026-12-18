@@ -38,6 +38,10 @@ pub enum Shortcut {
     PreviousTab,
     /// Tab 1 to 8 by place; 9 is the last tab, as in Safari.
     ShowTab(u8),
+    /// Space 1 to 9 by place, as on the Mac.
+    ShowSpace(u8),
+    NextSpace,
+    PreviousSpace,
     Settings,
     /// Escape while a chrome sheet is open, wherever the focus is.
     CloseSheet,
@@ -293,6 +297,85 @@ pub const BINDINGS: &[Binding] = &[
         COMMAND,
         Menu::Window,
     ),
+    // The Mac's keys for spaces. Option-Command-Arrow has no meaning in a
+    // page or a text field on iPad.
+    shown(
+        Shortcut::NextSpace,
+        "Next Space",
+        "UIKeyInputRightArrow",
+        OPTION | COMMAND,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::PreviousSpace,
+        "Previous Space",
+        "UIKeyInputLeftArrow",
+        OPTION | COMMAND,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::ShowSpace(1),
+        "Switch to Space 1",
+        "1",
+        CONTROL,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::ShowSpace(2),
+        "Switch to Space 2",
+        "2",
+        CONTROL,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::ShowSpace(3),
+        "Switch to Space 3",
+        "3",
+        CONTROL,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::ShowSpace(4),
+        "Switch to Space 4",
+        "4",
+        CONTROL,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::ShowSpace(5),
+        "Switch to Space 5",
+        "5",
+        CONTROL,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::ShowSpace(6),
+        "Switch to Space 6",
+        "6",
+        CONTROL,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::ShowSpace(7),
+        "Switch to Space 7",
+        "7",
+        CONTROL,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::ShowSpace(8),
+        "Switch to Space 8",
+        "8",
+        CONTROL,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::ShowSpace(9),
+        "Switch to Space 9",
+        "9",
+        CONTROL,
+        Menu::Window,
+    ),
     shown(Shortcut::Settings, "Settings…", ",", COMMAND, Menu::App),
     // Escape is the page's own key; it is taken only while a sheet of the
     // chrome is open (see `available`), and is in no menu.
@@ -331,6 +414,9 @@ impl Shortcut {
             Self::NextTab => "next-tab".into(),
             Self::PreviousTab => "previous-tab".into(),
             Self::ShowTab(number) => format!("tab-{number}"),
+            Self::ShowSpace(number) => format!("space-{number}"),
+            Self::NextSpace => "next-space".into(),
+            Self::PreviousSpace => "previous-space".into(),
             Self::Settings => "settings".into(),
             Self::CloseSheet => "close-sheet".into(),
         }
@@ -376,6 +462,8 @@ pub struct Context {
     pub closed: bool,
     /// A sheet of the chrome is open.
     pub sheet: bool,
+    /// Spaces there are to switch between.
+    pub spaces: usize,
 }
 
 /// Whether `shortcut` can act now. One that cannot is greyed in the menu
@@ -395,6 +483,10 @@ pub fn available(shortcut: Shortcut, now: Context) -> bool {
         Shortcut::Forward => now.can_go_forward,
         Shortcut::NextTab | Shortcut::PreviousTab => now.tabs > 1,
         Shortcut::ShowTab(number) => numbered_tab(now.tabs, number).is_some(),
+        Shortcut::ShowSpace(number) => {
+            (1..=9).contains(&number) && usize::from(number) <= now.spaces
+        }
+        Shortcut::NextSpace | Shortcut::PreviousSpace => now.spaces > 1,
         Shortcut::NewTab
         | Shortcut::NewPrivateTab
         | Shortcut::OpenAddress
@@ -511,9 +603,13 @@ mod tests {
                 "{input:?} with {modifiers:#x} is taken"
             );
         }
+        // An arrow only with Option and Command, which no page or field uses
+        // on iPad (the Mac's keys for spaces); never a function key.
         for binding in BINDINGS {
+            let arrow = binding.input.ends_with("Arrow");
             assert!(
-                !binding.input.starts_with("UIKeyInput"),
+                !binding.input.starts_with("UIKeyInput")
+                    || (arrow && binding.modifiers == OPTION | COMMAND),
                 "{} takes an arrow or a function key",
                 binding.title
             );
@@ -622,6 +718,28 @@ mod tests {
     }
 
     #[test]
+    fn spaces_take_the_macs_keys() {
+        let keys = |shortcut: Shortcut| {
+            BINDINGS
+                .iter()
+                .filter(|b| b.shortcut == shortcut)
+                .map(|b| (b.input, b.modifiers))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(Shortcut::ShowSpace(1)), [("1", CONTROL)]);
+        assert_eq!(keys(Shortcut::ShowSpace(9)), [("9", CONTROL)]);
+        assert_eq!(
+            keys(Shortcut::NextSpace),
+            [("UIKeyInputRightArrow", OPTION | COMMAND)]
+        );
+        assert_eq!(
+            keys(Shortcut::PreviousSpace),
+            [("UIKeyInputLeftArrow", OPTION | COMMAND)]
+        );
+        assert_eq!(Shortcut::from_id("space-4"), Some(Shortcut::ShowSpace(4)));
+    }
+
+    #[test]
     fn available_cases() {
         let page = Context {
             tabs: 3,
@@ -631,6 +749,7 @@ mod tests {
             can_go_forward: false,
             closed: false,
             sheet: false,
+            spaces: 3,
         };
         let start = Context {
             tabs: 1,
@@ -684,6 +803,10 @@ mod tests {
             ("new tab always", Shortcut::NewTab, none, true),
             ("settings always", Shortcut::Settings, none, true),
             ("sidebar always", Shortcut::ToggleSidebar, none, true),
+            ("space 3 of 3", Shortcut::ShowSpace(3), page, true),
+            ("space 4 of 3", Shortcut::ShowSpace(4), page, false),
+            ("next of three spaces", Shortcut::NextSpace, page, true),
+            ("next of one space", Shortcut::PreviousSpace, start, false),
             ("escape is the page's", Shortcut::CloseSheet, page, false),
             (
                 "escape closes a sheet",

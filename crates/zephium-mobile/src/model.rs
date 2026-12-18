@@ -36,6 +36,8 @@ pub struct Model {
     pub button: ButtonPlaces,
     /// Closed tabs, newest last; never written to disk.
     closed: Vec<ClosedTab>,
+    /// What this device is ("iPhone", "iPad"), read once at launch.
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +101,7 @@ impl Model {
             sync: self.sync.clone(),
             settings: self.settings,
             navigation: self.navigation,
+            device: self.device.clone(),
         }
     }
 
@@ -230,6 +233,12 @@ impl Model {
             self.active_id = next.map(|t| t.id.clone());
         }
         Ok(())
+    }
+
+    /// Leaves no tab in front, so the start page shows: a space with no
+    /// tab of its own was switched to.
+    pub fn deactivate(&mut self) {
+        self.active_id = None;
     }
 
     pub fn activate(&mut self, id: &str) -> Result<(), ModelError> {
@@ -377,6 +386,18 @@ mod tests {
             let expected_id = expected.map(|i: usize| model.tabs[i].id.clone());
             assert_eq!(model.active_id().map(str::to_owned), expected_id, "{name}");
         }
+    }
+
+    #[test]
+    fn deactivate_shows_the_start_page_and_keeps_every_tab() {
+        let mut model = Model::default();
+        let a = model.open("https://a.test/", false).unwrap();
+        model.deactivate();
+        assert_eq!(model.active_id(), None);
+        assert_eq!(ids(&model), [a.as_str()]);
+        assert_eq!(model.saved_tabs().active, None);
+        model.activate(&a).unwrap();
+        assert_eq!(model.active_id(), Some(a.as_str()));
     }
 
     #[test]

@@ -80,7 +80,8 @@ pub enum SyncLibraryEdit {
     /// Deletes the space with every tab in it, as the person deleting it
     /// here would.
     DeleteSpace(SpaceId),
-    /// A new unloaded tab, before `before` or last.
+    /// A new unloaded tab, before `before` or last; with a `folder`, last
+    /// in the folder of that name, made when the section has none.
     AddTab {
         id: ItemId,
         space: SpaceId,
@@ -88,6 +89,7 @@ pub enum SyncLibraryEdit {
         url: String,
         title: String,
         before: Option<ItemId>,
+        folder: Option<String>,
     },
     MoveTab {
         id: ItemId,
@@ -110,8 +112,37 @@ pub struct SyncLibraryApplied {
     pub failed: usize,
 }
 
-/// A request from the sync hub. Each answers `None` while the shell has no
-/// shared profile to offer (starting, or none).
+/// What the person removed here from the shared spaces, as the shell saw it
+/// go. A device's own edits are not told: the hub keeps their record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncLibraryLoss {
+    /// A space deleted, with its Essentials, kept tabs and open tabs as they
+    /// were just before.
+    Space(SyncSpace),
+    /// An Essential or kept tab gone for good.
+    Tab {
+        space: SpaceId,
+        space_name: String,
+        section: SyncSection,
+        tab: SyncTab,
+    },
+    /// An Essential or kept tab that became an open tab: still open here,
+    /// no longer kept on any device. `before` is the tab it stood before.
+    Unkept {
+        space: SpaceId,
+        space_name: String,
+        section: SyncSection,
+        before: Option<ItemId>,
+        tab: SyncTab,
+    },
+}
+
+/// Told, in the shell's turn, what each change removed from the shared
+/// spaces; it must not block.
+pub type SyncLibraryWatcher = dyn Fn(Vec<SyncLibraryLoss>) + Send + Sync;
+
+/// A request from the sync hub. `Read` and `Apply` answer `None` while the
+/// shell has no shared profile to offer (starting, or none).
 #[derive(Clone)]
 pub enum SyncLibraryRequest {
     Read {
@@ -121,6 +152,9 @@ pub enum SyncLibraryRequest {
         decide: Arc<SyncLibraryDecider>,
         reply: SyncSender<Option<SyncLibraryApplied>>,
     },
+    /// From now on, tell `watcher` what the person removes from the shared
+    /// spaces here.
+    Watch { watcher: Arc<SyncLibraryWatcher> },
 }
 
 impl std::fmt::Debug for SyncLibraryRequest {
@@ -128,8 +162,102 @@ impl std::fmt::Debug for SyncLibraryRequest {
         f.write_str(match self {
             Self::Read { .. } => "SyncLibraryRequest::Read",
             Self::Apply { .. } => "SyncLibraryRequest::Apply",
+            Self::Watch { .. } => "SyncLibraryRequest::Watch",
         })
     }
+}
+
+/// The shell's watch on the shared spaces: what they held at the last
+/// commit, so the next one can tell what went.
+#[derive(Default)]
+pub(super) struct SyncWatch {
+    watcher: Option<Arc<SyncLibraryWatcher>>,
+    seen: Option<SyncLibrarySnapshot>,
+    /// Set while a device's edits apply.
+    quiet: bool,
+    /// A space being deleted here, told whole before its tabs close.
+    going: Option<SpaceId>,
+}
+
+fn loss_space(loss: &SyncLibraryLoss) -> SpaceId {
+    match loss {
+        SyncLibraryLoss::Space(space) => space.id,
+        SyncLibraryLoss::Tab { space, .. } | SyncLibraryLoss::Unkept { space, .. } => *space,
+    }
+}
+
+/// What went from `before` to `after` by the person's doing: deleted spaces,
+/// Essentials and kept tabs closed for good, and ones that became open tabs.
+/// Closing an Essential only unloads it, under a new id at the same place:
+/// that is not a loss.
+pub fn sync_library_losses(
+    before: &SyncLibrarySnapshot,
+    after: &SyncLibrarySnapshot,
+) -> Vec<SyncLibraryLoss> {
+    if before.profile != after.profile {
+        return Vec::new();
+    }
+    let mut now: std::collections::HashMap<ItemId, SyncSection> = std::collections::HashMap::new();
+    for space in &after.spaces {
+        for (section, list) in sections(space) {
+            now.extend(list.iter().map(|tab| (tab.id, section)));
+        }
+    }
+    let had: std::collections::HashSet<ItemId> = before
+        .spaces
+        .iter()
+        .flat_map(|space| sections(space).into_iter().flat_map(|(_, list)| list))
+        .map(|tab| tab.id)
+        .collect();
+    let mut lost = Vec::new();
+    for space in &before.spaces {
+        let Some(kept) = after.spaces.iter().find(|held| held.id == space.id) else {
+            lost.push(SyncLibraryLoss::Space(space.clone()));
+            continue;
+        };
+        for (section, list) in [
+            (SyncSection::Essentials, &space.essentials),
+            (SyncSection::Pinned, &space.pinned),
+        ] {
+            for (at, tab) in list.iter().enumerate() {
+                match now.get(&tab.id) {
+                    Some(SyncSection::Open) => lost.push(SyncLibraryLoss::Unkept {
+                        space: space.id,
+                        space_name: space.name.clone(),
+                        section,
+                        before: list.get(at + 1).map(|next| next.id),
+                        tab: tab.clone(),
+                    }),
+                    Some(_) => {}
+                    None => {
+                        let reloaded = sections(kept).into_iter().any(|(held, list)| {
+                            held == section
+                                && list
+                                    .iter()
+                                    .any(|new| new.url == tab.url && !had.contains(&new.id))
+                        });
+                        if !reloaded {
+                            lost.push(SyncLibraryLoss::Tab {
+                                space: space.id,
+                                space_name: space.name.clone(),
+                                section,
+                                tab: tab.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    lost
+}
+
+fn sections(space: &SyncSpace) -> [(SyncSection, &Vec<SyncTab>); 3] {
+    [
+        (SyncSection::Essentials, &space.essentials),
+        (SyncSection::Pinned, &space.pinned),
+        (SyncSection::Open, &space.open),
+    ]
 }
 
 fn placement(space: SpaceId, section: SyncSection) -> Placement {
@@ -153,13 +281,83 @@ impl Shell {
                 let _ = reply.send(self.sync_library_snapshot());
             }
             SyncLibraryRequest::Apply { decide, reply } => {
+                // The hub keeps the record of what a device removes.
+                self.sync_watch.quiet = true;
                 let applied = self.sync_library_snapshot().map(|snapshot| {
                     let edits = decide(&snapshot);
                     self.apply_sync_edits(snapshot.profile, edits)
                 });
+                self.sync_watch.quiet = false;
                 let _ = reply.send(applied);
             }
+            SyncLibraryRequest::Watch { watcher } => {
+                self.sync_watch.watcher = Some(watcher);
+                self.sync_watch.seen = self.sync_library_snapshot();
+            }
         }
+    }
+
+    /// At each commit, once something watches: tells it what the person
+    /// removed from the shared spaces since the last commit.
+    pub(super) fn watch_sync_library(&mut self) {
+        let Some(watcher) = self.sync_watch.watcher.clone() else {
+            return;
+        };
+        let now = self.sync_library_snapshot();
+        let seen = std::mem::replace(&mut self.sync_watch.seen, now);
+        if self.sync_watch.quiet {
+            return;
+        }
+        let (Some(before), Some(after)) = (seen, self.sync_watch.seen.as_ref()) else {
+            return;
+        };
+        let mut lost = sync_library_losses(&before, after);
+        if let Some(going) = self.sync_watch.going {
+            lost.retain(|loss| loss_space(loss) != going);
+            if after.spaces.iter().all(|space| space.id != going) {
+                self.sync_watch.going = None;
+            }
+        }
+        if !lost.is_empty() {
+            watcher(lost);
+        }
+    }
+
+    /// Just before space `id` is deleted here: tells the watcher of the
+    /// space with all it holds, then nothing more of it as its tabs close.
+    pub(super) fn watch_space_delete(&mut self, id: SpaceId) {
+        if self.sync_watch.watcher.is_none() || self.sync_watch.quiet {
+            return;
+        }
+        self.watch_sync_library();
+        let space = self
+            .sync_watch
+            .seen
+            .as_ref()
+            .and_then(|seen| seen.spaces.iter().find(|space| space.id == id))
+            .cloned();
+        if let (Some(space), Some(watcher)) = (space, self.sync_watch.watcher.clone()) {
+            self.sync_watch.going = Some(id);
+            watcher(vec![SyncLibraryLoss::Space(space)]);
+        }
+    }
+
+    /// Whether a tab at `placement` is kept as an Essential is: a kept tab of
+    /// a shared space, once the hub watches them. Closing it here only
+    /// unloads it, so a close never takes it from every linked device.
+    pub(super) fn sync_keeps(&self, placement: Placement) -> bool {
+        let Placement::Space {
+            space,
+            section: SpaceSection::Pinned,
+        } = placement
+        else {
+            return false;
+        };
+        self.sync_watch.watcher.is_some()
+            && self
+                .spaces
+                .get(space)
+                .is_some_and(|held| Some(held.profile) == self.synced_profile())
     }
 
     /// The oldest persistent profile, as history sync picks it.
@@ -299,6 +497,50 @@ impl Shell {
         count
     }
 
+    /// Moves new root tab `id` last into the folder named `name` among
+    /// `placement`'s roots, made there when there is none. False, and the
+    /// tab gone again, when the folder cannot hold it.
+    fn move_into_folder(&mut self, id: ItemId, placement: Placement, name: &str) -> bool {
+        let found = self.items.roots(placement).iter().copied().find(|root| {
+            self.items.get(*root).is_some_and(
+                |item| matches!(&item.kind, ItemKind::Folder { name: held } if held == name),
+            )
+        });
+        let folder = match found {
+            Some(folder) => folder,
+            None => {
+                let folder = ItemId::generate();
+                let made = self.items.insert(zephium_core::item::Item {
+                    id: folder,
+                    parent: None,
+                    placement,
+                    kind: ItemKind::Folder {
+                        name: name.to_owned(),
+                    },
+                });
+                if !made {
+                    let _ = self.items.remove(id);
+                    return false;
+                }
+                folder
+            }
+        };
+        // Items has no way to move a tab into a folder: the new, unloaded tab
+        // is taken out and put back as the folder's last child.
+        let Some(mut tab) = self.items.get(id).cloned() else {
+            return false;
+        };
+        let _ = self.items.remove(id);
+        tab.parent = Some(folder);
+        if self.items.insert(tab) {
+            return true;
+        }
+        if found.is_none() {
+            let _ = self.items.remove(folder);
+        }
+        false
+    }
+
     fn synced_space(&self, profile: ProfileId, space: SpaceId) -> bool {
         self.spaces
             .get(space)
@@ -373,6 +615,7 @@ impl Shell {
                 url,
                 title,
                 before,
+                folder,
             } => {
                 let Ok(url) = url::Url::parse(&url) else {
                     return false;
@@ -386,6 +629,9 @@ impl Shell {
                 let placement = placement(space, section);
                 if !self.items.insert_unloaded_tab(id, placement, url, &title) {
                     return false;
+                }
+                if let Some(name) = folder {
+                    return self.move_into_folder(id, placement, &name);
                 }
                 if before.is_some() {
                     self.items.move_tab_to_root(id, placement, before);

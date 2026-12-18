@@ -3,15 +3,21 @@ import type {
   Args,
   ChromeCommand,
   Command,
-  MacSession,
+  DeleteWarning,
+  LibraryCommand,
+  LibraryReply,
+  LibraryState,
   PageLayoutMode,
   Reply,
   SearchEngine,
   Settings,
+  Shelf,
+  SpaceLook,
   State,
   Transport,
 } from "./ipc";
 import { isBlank } from "./model/format";
+import { asksToConfirm, openTabsInSpace, sameLook, tabsInSpace } from "./model/spaces";
 import {
   LayoutReporter,
   shortcutOf,
@@ -22,14 +28,20 @@ import {
 } from "./model/layout";
 import { isPairingLink } from "./model/pairing";
 
-/** A full-screen sheet on the phone, a panel on the iPad. */
-export type Sheet = "search" | "tabs" | "history" | "settings" | "menu" | "mac";
+/**
+ * A full-screen sheet on the phone, a panel on the iPad. "space" edits or
+ * makes a space, "move" moves a tab or a kept page to another space, and
+ * "confirm" asks before a delete; each opens over the sheet it came from
+ * and goes back to it.
+ */
+export type Sheet =
+  "search" | "tabs" | "history" | "settings" | "menu" | "space" | "move" | "confirm";
+
+/** What Move to space moves: one of this device's tabs, or a kept page. */
+export type Moving = { kind: "tab"; id: string } | { kind: "item"; id: string; shelf: Shelf };
 
 /** Where a submitted address goes: the current tab, or a tab opened for it. */
 export type SearchTarget = { kind: "active" } | { kind: "new"; private: boolean };
-
-type MacView =
-  { status: "idle" | "loading" } | { status: "ready"; session: MacSession } | { status: "error" };
 
 const NOTICE_MS = 4000;
 
@@ -40,6 +52,25 @@ const initial = (): State => ({
   settings: { searchEngine: "duckduckgo", contentBlocking: true, pageLayout: "whole" },
   navigation: false,
 });
+
+const emptyLibrary = (): LibraryState => ({
+  spaces: [],
+  currentSpaceId: null,
+  tabSpaces: {},
+  tabItems: {},
+  devices: [],
+  carefulDeletes: false,
+  trash: [],
+  sync: { pendingEdits: 0 },
+});
+
+/** Native's refusal in plain words, as it sent them, or the general one. */
+function refusalOf(error: unknown): string {
+  const text = typeof error === "string" ? error : error instanceof Error ? error.message : "";
+  return text
+    ? text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?]$/u.test(text) ? "" : ".")
+    : copy.failed;
+}
 
 /**
  * The mobile chrome's one store. It projects native's state, which arrives
@@ -54,13 +85,33 @@ export class MobileController {
   target = $state<SearchTarget>({ kind: "active" });
   notice = $state<string | null>(null);
   syncing = $state(false);
-  mac = $state<MacView>({ status: "idle" });
+  /** The shared spaces and the other devices, as native last sent them. */
+  library = $state<LibraryState>(emptyLibrary());
+  /** The delete the confirm sheet asks about. */
+  warning = $state<DeleteWarning | null>(null);
+  /** The space the space sheet edits; null while it makes a new one. */
+  editing = $state<string | null>(null);
+  moving = $state<Moving | null>(null);
+  /** The phone's tab grid shows this device's tabs, or the other devices'. */
+  gridView = $state<"here" | "devices">("here");
+  /** Devices whose tabs are folded away, by id. */
+  folded = $state<Record<string, boolean>>({});
   /** The iPad layout (the view measures it); a phone has no sidebar. */
   wide = $state(false);
   /** The iPad sidebar is open while the bars show. */
   sidebar = $state(true);
 
   activeTab = $derived(this.state.tabs.find((tab) => tab.id === this.state.activeId) ?? null);
+  currentSpace = $derived(
+    this.library.spaces.find((space) => space.id === this.library.currentSpaceId) ?? null,
+  );
+  /** Every tab of this device in the space shown, those opened from a kept page too. */
+  spaceTabs = $derived(tabsInSpace(this.state.tabs, this.library, this.library.currentSpaceId));
+  /** The space shown's open tabs, drawn as tabs: not those its kept pages show. */
+  openTabs = $derived(openTabsInSpace(this.state.tabs, this.library, this.library.currentSpaceId));
+  paired = $derived(this.state.sync.paired);
+  /** Edits made here wait for the Mac. */
+  waitingToSync = $derived(this.state.sync.paired && this.library.sync.pendingEdits > 0);
   overlay = $derived(this.sheet !== null);
   /** No page to show: no tab, or a new tab with nothing loaded. */
   blank = $derived(!this.activeTab || isBlank(this.activeTab.url));
@@ -80,6 +131,9 @@ export class MobileController {
   readonly #transport: Transport;
   readonly #layout: LayoutReporter;
   #heard = false;
+  #heardLibrary = false;
+  /** The sheets a nested sheet goes back to, innermost last. */
+  #under: Sheet[] = [];
   #unlisten: Array<() => void> = [];
   #noticeTimer: ReturnType<typeof setTimeout> | undefined;
   #disposed = false;
@@ -100,6 +154,10 @@ export class MobileController {
         this.#project(state);
         this.ready = true;
       }),
+      this.#transport.onLibrary((library) => {
+        this.#heardLibrary = true;
+        this.library = library;
+      }),
       this.#transport.onNotice((message) => this.#say(message)),
       this.#transport.onCommand((command) => this.#command(command)),
     ]);
@@ -114,6 +172,13 @@ export class MobileController {
       if (!this.#heard && !this.#disposed) this.#project(state);
     } catch {
       this.#say(copy.failed);
+    }
+    try {
+      const reply = await this.#transport.invoke("library", { command: { kind: "state" } });
+      if (reply.kind === "state" && !this.#heardLibrary && !this.#disposed)
+        this.library = reply.state;
+    } catch {
+      // Spaces open with the app; the event brings them.
     }
     if (!this.#disposed) this.ready = true;
   }
@@ -182,6 +247,13 @@ export class MobileController {
 
   open(sheet: Sheet): void {
     if (sheet === "search") this.target = { kind: "active" };
+    this.#under = [];
+    this.sheet = sheet;
+  }
+
+  /** Opens a sheet over the one open now, which it goes back to. */
+  #over(sheet: Sheet): void {
+    if (this.sheet && this.sheet !== sheet) this.#under.push(this.sheet);
     this.sheet = sheet;
   }
 
@@ -191,7 +263,18 @@ export class MobileController {
     this.sheet = "search";
   }
 
+  /** Closes the sheet on top: a nested one goes back to the one under it. */
   close(): void {
+    if (this.sheet === "confirm") this.warning = null;
+    if (this.sheet === "move") this.moving = null;
+    this.sheet = this.#under.pop() ?? null;
+  }
+
+  /** Closes every sheet, as opening a page does. */
+  #closeAll(): void {
+    this.#under = [];
+    this.warning = null;
+    this.moving = null;
     this.sheet = null;
   }
 
@@ -211,7 +294,7 @@ export class MobileController {
     if (!text) return;
     const target = this.target;
     const active = this.activeTab;
-    this.close();
+    this.#closeAll();
     await this.#attempt(async () => {
       if (target.kind === "active" && active) {
         await this.#call("tab_navigate", { id: active.id, input: text });
@@ -228,7 +311,7 @@ export class MobileController {
   /** Opens a known address, in the current tab or a new one. */
   async visit(url: string, inNewTab = false): Promise<void> {
     const active = this.activeTab;
-    this.close();
+    this.#closeAll();
     await this.#attempt(async () => {
       if (!inNewTab && active && !active.private) {
         await this.#call("tab_navigate", { id: active.id, input: url });
@@ -239,7 +322,7 @@ export class MobileController {
   }
 
   async activate(id: string): Promise<void> {
-    this.close();
+    this.#closeAll();
     if (id === this.state.activeId) return;
     await this.#attempt(() => this.#call("tab_activate", { id }));
   }
@@ -267,14 +350,14 @@ export class MobileController {
   /** Opens the system share sheet for the current page. */
   async share(): Promise<void> {
     const tab = this.activeTab;
-    this.close();
+    this.#closeAll();
     if (tab) await this.#attempt(() => this.#call("tab_share", { id: tab.id }));
   }
 
   /** Shows the find bar over the current page. */
   async findInPage(): Promise<void> {
     const tab = this.activeTab;
-    this.close();
+    this.#closeAll();
     if (tab) await this.#attempt(() => this.#call("tab_find", { id: tab.id }));
   }
 
@@ -282,19 +365,19 @@ export class MobileController {
   async duplicate(id: string): Promise<void> {
     const tab = this.state.tabs.find((item) => item.id === id);
     if (!tab || isBlank(tab.url)) return;
-    this.close();
+    this.#closeAll();
     await this.#attempt(() => this.#call("tab_open", { url: tab.url, private: tab.private }));
   }
 
   /** Opens the built-in keyboard and trackpad test page in a new tab. */
   async openKeyboardTest(): Promise<void> {
-    this.close();
+    this.#closeAll();
     await this.#attempt(() => this.#call("keyboard_test_open", {}));
   }
 
   /** Opens the built-in Apple Pencil test page in a new tab. */
   async openPencilTest(): Promise<void> {
-    this.close();
+    this.#closeAll();
     await this.#attempt(() => this.#call("pencil_test_open", {}));
   }
 
@@ -330,7 +413,6 @@ export class MobileController {
   }
 
   async unpair(): Promise<void> {
-    this.mac = { status: "idle" };
     await this.#attempt(() => this.#call("sync_unpair", {}));
   }
 
@@ -351,16 +433,173 @@ export class MobileController {
     }
   }
 
-  /** The Mac's saved session, read only when a person asks for it. */
-  async loadMacSession(): Promise<void> {
-    if (this.mac.status === "loading") return;
-    this.mac = { status: "loading" };
+  /* Spaces. Native decides; the screen changes when its library event says so. */
+
+  /** Runs a library command; a refusal shows native's words and gives null. */
+  async #library(command: LibraryCommand): Promise<LibraryReply | null> {
     try {
-      const session = await this.#call("mac_session", {});
-      this.mac = { status: "ready", session };
-    } catch {
-      this.mac = { status: "error" };
+      return await this.#call("library", { command });
+    } catch (error) {
+      this.#say(refusalOf(error));
+      return null;
     }
+  }
+
+  async selectSpace(id: string): Promise<void> {
+    if (id === this.library.currentSpaceId) return;
+    await this.#library({ kind: "selectSpace", id });
+  }
+
+  /** Shows the next or the previous space, as a swipe does; false at either end. */
+  async stepSpace(forward: boolean): Promise<boolean> {
+    const spaces = this.library.spaces;
+    const at = spaces.findIndex((space) => space.id === this.library.currentSpaceId);
+    const next = spaces[at + (forward ? 1 : -1)];
+    if (at < 0 || !next) return false;
+    await this.selectSpace(next.id);
+    return true;
+  }
+
+  /** Opens the space sheet to make a space, or to edit space `id`. */
+  editSpace(id: string | null): void {
+    this.editing = id;
+    this.#over("space");
+  }
+
+  /** Makes the space the sheet edits, or saves its name and look. */
+  async saveSpace(name: string, look: SpaceLook): Promise<boolean> {
+    const id = this.editing;
+    if (id === null) {
+      const reply = await this.#library({ kind: "createSpace", name, look });
+      if (reply?.kind !== "created") return false;
+      this.close();
+      // A new space is shown at once, as on the Mac.
+      await this.selectSpace(reply.id);
+      return true;
+    }
+    const space = this.library.spaces.find((each) => each.id === id);
+    if (!space) {
+      this.close();
+      return false;
+    }
+    if (name.trim() !== space.name && !(await this.#library({ kind: "renameSpace", id, name })))
+      return false;
+    if (!sameLook(look, space.look) && !(await this.#library({ kind: "setSpaceLook", id, look })))
+      return false;
+    this.close();
+    return true;
+  }
+
+  /** Moves a space one place earlier or later. */
+  async moveSpace(id: string, later: boolean): Promise<void> {
+    const spaces = this.library.spaces;
+    const at = spaces.findIndex((space) => space.id === id);
+    if (at < 0 || (later ? at >= spaces.length - 1 : at === 0)) return;
+    const before = later ? (spaces[at + 2]?.id ?? null) : spaces[at - 1]!.id;
+    await this.#library({ kind: "reorderSpace", id, before });
+  }
+
+  /** Deletes a space, asking first when the delete spreads or takes pages and tabs with it. */
+  async deleteSpace(id: string): Promise<void> {
+    const reply = await this.#library({ kind: "checkDeleteSpace", id });
+    if (reply?.kind !== "warning") return;
+    if (asksToConfirm(reply.warning)) {
+      this.warning = reply.warning;
+      this.#over("confirm");
+      return;
+    }
+    await this.#library({ kind: "deleteSpace", id });
+  }
+
+  /** Removes an Essential or kept page, asking first when the removal spreads. */
+  async removeItem(id: string): Promise<void> {
+    const reply = await this.#library({ kind: "checkRemoveItem", id });
+    if (reply?.kind !== "warning") return;
+    if (asksToConfirm(reply.warning)) {
+      this.warning = reply.warning;
+      this.#over("confirm");
+      return;
+    }
+    await this.#library({ kind: "removeItem", id });
+  }
+
+  /** Makes the delete the confirm sheet asked about. */
+  async confirmDelete(): Promise<void> {
+    const warning = this.warning;
+    if (!warning || warning.refusal) {
+      this.close();
+      return;
+    }
+    const target = warning.target;
+    this.close();
+    // The editor of a space that is gone has nothing left to edit.
+    if (target.kind === "space" && this.sheet === "space") this.close();
+    await this.#library(
+      target.kind === "space"
+        ? { kind: "deleteSpace", id: target.id }
+        : { kind: "removeItem", id: target.id },
+    );
+  }
+
+  /** Keeps tab `id`'s page as an Essential of the space shown; the tab becomes its tab. */
+  async keepTab(id: string, shelf: Shelf = "essentials"): Promise<void> {
+    const tab = this.state.tabs.find((each) => each.id === id);
+    if (!tab || isBlank(tab.url) || tab.private) return;
+    const reply = await this.#library({
+      kind: "addItem",
+      url: tab.url,
+      title: tab.title,
+      shelf,
+      spaceId: this.library.tabSpaces[id] ?? this.library.currentSpaceId,
+      tabId: id,
+    });
+    if (reply?.kind === "created") this.#say(copy.keptIn(shelf, this.#spaceName(id)));
+  }
+
+  /** Opens an Essential or kept page: its tab when one is open. */
+  async openItem(id: string): Promise<void> {
+    this.#closeAll();
+    await this.#library({ kind: "openItem", id });
+  }
+
+  /** Opens the sheet that moves a tab or a kept page to another space. */
+  startMove(moving: Moving): void {
+    this.moving = moving;
+    this.#over("move");
+  }
+
+  async moveTo(spaceId: string): Promise<void> {
+    const moving = this.moving;
+    this.close();
+    if (!moving) return;
+    await this.#library(
+      moving.kind === "tab"
+        ? { kind: "moveTab", tabId: moving.id, spaceId }
+        : { kind: "moveItem", id: moving.id, spaceId, shelf: moving.shelf },
+    );
+  }
+
+  /** Opens another device's tab here, in the space shown. */
+  async openRemote(url: string, title: string): Promise<void> {
+    this.#closeAll();
+    await this.#library({ kind: "openRemoteTab", url, title });
+  }
+
+  toggleDevice(id: string): void {
+    this.folded = { ...this.folded, [id]: !this.folded[id] };
+  }
+
+  async setCarefulDeletes(careful: boolean): Promise<void> {
+    await this.#library({ kind: "setCarefulDeletes", careful });
+  }
+
+  async restoreRemoved(entry: number): Promise<boolean> {
+    return (await this.#library({ kind: "restoreTrash", entry })) !== null;
+  }
+
+  #spaceName(tabId: string): string {
+    const id = this.library.tabSpaces[tabId] ?? this.library.currentSpaceId;
+    return this.library.spaces.find((space) => space.id === id)?.name ?? "";
   }
 
   async #saveSettings(settings: Settings): Promise<void> {

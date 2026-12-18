@@ -15,5 +15,22 @@ export const devicesCopy = {
   open: (title: string, name: string) => `Open ${title} from ${name}`,
   inFront: "In front",
   spaceSpreads:
-    "It is also deleted on your linked devices. For 30 days, any of them can bring it back.",
+    "It is also deleted on your linked devices. For 30 days you can bring it back from Settings › Sync, or from any of them.",
+  undoEssentials: (title: string, count: number) =>
+    count > 1
+      ? `${count} pages removed from Essentials on all linked devices`
+      : `${title} removed from Essentials on all linked devices`,
+  undoPinned: (title: string, count: number) =>
+    count > 1
+      ? `${count} pages no longer kept on your linked devices`
+      : `${title} no longer kept on your linked devices`,
+  undoRemoved: (title: string, count: number) =>
+    count > 1
+      ? `${count} kept pages closed on all linked devices`
+      : `${title} closed on all linked devices`,
+  undo: "Undo",
+  undoNamed: (line: string) => `Undo: ${line}`,
+  undoFailed: "It could not be put back. Find it in Settings › Sync.",
+  dismiss: "Dismiss",
+  untitled: "Page",
 } as const;

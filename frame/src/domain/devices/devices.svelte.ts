@@ -4,7 +4,12 @@ import { commands, type SyncDevicesView } from "$shared/ipc/bindings";
  *  or the shared spaces changed (desktop/src/sync_library.rs). */
 export const DEVICES_CHANGED = "zephium:sync-devices-changed";
 
-let view = $state.raw<SyncDevicesView>({ devices: [], careful: false, profile: null });
+let view = $state.raw<SyncDevicesView>({
+  devices: [],
+  careful: false,
+  profile: null,
+  undo: null,
+});
 let epoch = 0;
 let watchers = 0;
 
@@ -48,12 +53,13 @@ const linked = () => view.devices.length > 0;
 export const shares = (profile: string | undefined) =>
   linked() && profile !== undefined && profile === view.profile;
 
-/**
- * Keeps what deleting `space` will remove, restorable from any linked device
- * for 30 days. Call after the owner confirmed and before the delete. Never
- * throws: the delete goes ahead whether or not a record was kept.
- */
-export async function noteSpaceDelete(space: string, profile: string | undefined) {
-  if (!shares(profile)) return false;
-  return commands.syncNoteSpaceDelete(space).catch(() => false);
+/** A change made here that removed something on the linked devices, offered
+ *  for undo for a few seconds; Rust keeps what each delete removed. */
+export const undoOffer = () => view.undo;
+
+/** Undoes the offered change `key`; false when the offer is over. */
+export async function undo(key: string) {
+  const done = await commands.syncUndo(key).catch(() => false);
+  void refresh();
+  return done;
 }

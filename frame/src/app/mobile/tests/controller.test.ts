@@ -22,7 +22,7 @@ describe("MobileController", () => {
     expect(app.ready).toBe(true);
     expect(app.state.tabs).toHaveLength(4);
     expect(app.activeTab?.id).toBe(app.state.activeId);
-    expect(commands(transport)).toEqual(["mobile_bootstrap"]);
+    expect(commands(transport)).toEqual(["mobile_bootstrap", "library"]);
   });
 
   it("lets a state event outrank a slower startup read", async () => {
@@ -62,7 +62,7 @@ describe("MobileController", () => {
     app.startNewTab(true);
     expect(app.sheet).toBe("search");
     app.close();
-    expect(commands(transport)).toEqual(["mobile_bootstrap"]);
+    expect(commands(transport)).toEqual(["mobile_bootstrap", "library"]);
     app.startNewTab(true);
     await app.submit("example.com");
     expect(transport.calls.at(-1)).toEqual({
@@ -78,7 +78,7 @@ describe("MobileController", () => {
     app.open("search");
     await app.submit("   ");
     expect(app.sheet).toBe("search");
-    expect(commands(transport)).toEqual(["mobile_bootstrap"]);
+    expect(commands(transport)).toEqual(["mobile_bootstrap", "library"]);
   });
 
   it("opens a known page in a new tab from a private one", async () => {
@@ -157,7 +157,7 @@ describe("MobileController", () => {
   it("refuses a pasted text that is not a pairing link without sending it", async () => {
     const { app, transport } = await started();
     expect(await app.pair("https://example.com")).toBe(false);
-    expect(commands(transport)).toEqual(["mobile_bootstrap"]);
+    expect(commands(transport)).toEqual(["mobile_bootstrap", "library"]);
     expect(app.notice).toBe("That is not a Zephium pairing link.");
     app.dispose();
   });
@@ -189,20 +189,16 @@ describe("MobileController", () => {
     expect(commands(transport)).toContain("sync_scan");
   });
 
-  it("pairs, syncs, reads the Mac on demand and unpairs", async () => {
+  it("pairs, syncs and unpairs", async () => {
     const { app, transport } = await started({ now: () => 1_700_000_000 });
     expect(await app.pair("zephium-sync://pair?v=1&host=mac.ts.net&secret=s3")).toBe(true);
     transport.approve();
     await settle();
     expect(app.state.sync.paired).toBe(true);
-    expect(commands(transport)).not.toContain("mac_session");
     await app.syncNow();
     expect(app.state.sync.lastSyncAt).toBe(1_700_000_000);
-    await app.loadMacSession();
-    expect(app.mac.status).toBe("ready");
     await app.unpair();
     expect(app.state.sync.paired).toBe(false);
-    expect(app.mac.status).toBe("idle");
   });
 
   it("shows a notice native sends, and hears none once disposed", async () => {
@@ -353,7 +349,7 @@ describe("MobileController", () => {
       expect(app.sheet, command).toBe(null);
     }
     // Native ran the shortcut; the chrome sent nothing for it.
-    expect(commands(transport)).toEqual(["mobile_bootstrap"]);
+    expect(commands(transport)).toEqual(["mobile_bootstrap", "library"]);
   });
 
   it("toggles the sidebar on an iPad and shows the tabs on a phone", async () => {

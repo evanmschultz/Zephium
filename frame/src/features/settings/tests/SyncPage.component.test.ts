@@ -162,9 +162,12 @@ test("a device that asks shows its code in the dialog, and Approve links it", as
   );
   await dialog.getByRole("button", { name: "Approve" }).click();
   expect(native.approve).toHaveBeenCalledWith("dev-ipad");
-  await expect.element(dialog.getByRole("status")).toHaveTextContent("Linked: iPad");
+  // Approved is not linked: the device has not reached the Mac since.
+  await expect
+    .element(dialog.getByRole("status"))
+    .toHaveTextContent("Approved: iPad. Waiting for the device…");
   await expect.element(page.getByRole("heading", { name: "iPad" })).toBeVisible();
-  await expect.element(page.getByText("Linked, not synced yet")).toBeVisible();
+  await expect.element(page.getByText("Approved, waiting for the device")).toBeVisible();
   await expect.element(page.getByRole("dialog"), { timeout: 4000 }).not.toBeInTheDocument();
   expect(native.cancel).not.toHaveBeenCalled();
 });
@@ -182,6 +185,25 @@ test("Reject in the dialog refuses the device at once", async () => {
   expect(native.cancel).toHaveBeenCalledWith("dev-ipad");
   expect(native.approve).not.toHaveBeenCalled();
   await expect.element(dialog.getByRole("status")).toHaveTextContent("Rejected iPad.");
+});
+
+test("Reject that comes too late does not say the device was rejected", async () => {
+  native.cancel.mockResolvedValueOnce(false);
+  await render(SyncPage);
+  await linkButton().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Show code" }).click();
+  native.state.mockResolvedValue(asks());
+  await expect
+    .element(dialog.getByRole("button", { name: "Reject" }), { timeout: 3000 })
+    .toBeVisible();
+  await dialog.getByRole("button", { name: "Reject" }).click();
+  expect(native.cancel).toHaveBeenCalledWith("dev-ipad");
+  await expect
+    .element(dialog.getByRole("alert"))
+    .toHaveTextContent("This request is no longer waiting.");
+  await expect.element(dialog.getByRole("status")).not.toHaveTextContent("Rejected iPad.");
+  await expect.element(dialog.getByRole("button", { name: "Approve" })).toBeDisabled();
 });
 
 test("a code two devices used cannot be approved", async () => {

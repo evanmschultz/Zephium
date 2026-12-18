@@ -25,7 +25,9 @@ export const syncCopy = {
   devicesNote: "A linked device syncs until you remove it.",
   noDevices: "No device is linked yet.",
   lastSynced: (when: string) => `Last synced ${when}`,
-  neverSynced: "Linked, not synced yet",
+  // Approved, but the device has not reached the Mac since: it may have
+  // given up. It reads as linked only once the Mac heard from it.
+  notHeardFrom: "Approved, waiting for the device",
   requestsGroup: "Waiting for your approval",
   requestsNote: "Approve a device only when its screen shows the same code.",
   requestRow: (code: string) => `Asks to link. Check that it shows ${code}.`,
@@ -33,7 +35,7 @@ export const syncCopy = {
   reject: "Reject",
   approveLabel: (name: string) => `Approve ${name}`,
   rejectLabel: (name: string) => `Reject ${name}`,
-  approved: (name: string) => `Linked ${name}`,
+  approved: (name: string) => `Approved ${name}`,
   rejected: (name: string) => `Rejected ${name}. It cannot sync.`,
   requestGone: "This request is no longer waiting. Make a new code to link the device.",
   contested:
@@ -66,7 +68,7 @@ export const syncCopy = {
   checkCode: "Check that it shows this code:",
   codeLabel: (code: string) => `Code ${[...code.replace(/\s/gu, "")].join(" ")}`,
   asksStatus: (name: string) => `${name} asks to link – approve or reject.`,
-  linked: (name: string) => `Linked: ${name}`,
+  approvedStatus: (name: string) => `Approved: ${name}. Waiting for the device…`,
   rejectedStatus: (name: string) => `Rejected ${name}.`,
   expiresIn: (time: string) => `The code works for ${time}.`,
   expired: "This code expired. Make a new one to link the device.",

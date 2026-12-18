@@ -9,6 +9,7 @@
 
 pub mod approval;
 pub mod backend;
+pub mod camera;
 pub mod contract;
 pub mod files;
 pub mod input;

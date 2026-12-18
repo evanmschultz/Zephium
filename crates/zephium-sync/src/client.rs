@@ -262,6 +262,15 @@ pub fn ask_to_link(
     }
 }
 
+/// Tells the Mac this device no longer asks to link, so the owner cannot
+/// approve it: sign with the key the request made ([`PairingLink::linked`])
+/// once the Mac answered, else with the link the code carried.
+pub fn withdraw_link(link: &PairingLink) -> Result<(), SyncError> {
+    Connection::new(link)
+        .exchange("POST", wire::WITHDRAW_PATH, &[])
+        .map(|_| ())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
     #[error("Mac not reachable – is Tailscale on?")]

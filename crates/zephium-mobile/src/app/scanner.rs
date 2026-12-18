@@ -7,7 +7,8 @@
 //! ([`super::pair_link::scanned`]): the same confirm dialog. Any other code
 //! says so and scanning goes on. No camera (as on the simulator) and a
 //! refused camera each get a plain alert. Everything here runs on the main
-//! thread but starting and stopping the session, which blocks.
+//! thread but starting and stopping the session, which blocks: those go to
+//! one worker, in order ([`CameraSwitch`]).
 
 use std::cell::{Cell, RefCell};
 
@@ -24,6 +25,7 @@ use tauri::AppHandle;
 use super::pages::{self, on_main};
 use super::ui::{self, Button};
 use super::{pair_link, scene};
+use crate::camera::{Camera, CameraSwitch};
 use crate::pairing;
 
 #[link(name = "AVFoundation", kind = "framework")]
@@ -142,36 +144,35 @@ fn denied(presenter: &AnyObject) {
     );
 }
 
-/// A capture session moved to a worker thread to start or stop: both block.
+/// A capture session, moved to the camera worker to start and stop: both
+/// block.
 struct Session(Retained<AnyObject>);
 
 // SAFETY: AVCaptureSession is documented safe to start and stop from a
-// background queue (Apple recommends it); nothing else touches it there.
+// background queue (Apple recommends it); only the camera worker calls it
+// there, one call at a time.
 unsafe impl Send for Session {}
 
-impl Session {
-    fn run(&self, on: bool) {
-        let session = Session(self.0.clone());
-        let _ = std::thread::Builder::new()
-            .name("zephium-scan".into())
-            .spawn(move || {
-                // The whole wrapper moves here, not only its field.
-                let session = session;
-                // SAFETY: AVCaptureSession `startRunning` / `stopRunning`,
-                // off the main thread as documented.
-                unsafe {
-                    if on {
-                        let () = msg_send![&*session.0, startRunning];
-                    } else {
-                        let () = msg_send![&*session.0, stopRunning];
-                    }
-                }
-            });
+impl Camera for Session {
+    fn start(&self) {
+        // SAFETY: AVCaptureSession `startRunning`, off the main thread as
+        // documented.
+        unsafe {
+            let () = msg_send![&*self.0, startRunning];
+        }
+    }
+
+    fn stop(&self) {
+        // SAFETY: AVCaptureSession `stopRunning`, off the main thread as
+        // documented.
+        unsafe {
+            let () = msg_send![&*self.0, stopRunning];
+        }
     }
 }
 
 pub(crate) struct ViewIvars {
-    session: Session,
+    camera: CameraSwitch,
     preview: Retained<AnyObject>,
     marks: Vec<Retained<UIView>>,
     hint: Retained<AnyObject>,
@@ -205,7 +206,7 @@ define_class!(
             }
             // SAFETY: UIView `window` (nullable), on the main thread.
             let window: Option<Retained<AnyObject>> = unsafe { msg_send![self, window] };
-            self.ivars().session.run(window.is_some());
+            self.ivars().camera.set(window.is_some());
         }
     }
 
@@ -491,7 +492,7 @@ fn show(app: &AppHandle, presenter: &AnyObject, device: &AnyObject) {
             .collect();
 
         let view = ScanView::alloc(mtm).set_ivars(ViewIvars {
-            session: Session(session.clone()),
+            camera: CameraSwitch::new(Session(session.clone())),
             preview: preview.clone(),
             marks: marks.clone(),
             hint: hint.clone(),

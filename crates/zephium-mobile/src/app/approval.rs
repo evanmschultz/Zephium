@@ -51,15 +51,36 @@ pub(crate) fn start(app: &AppHandle, pending: &PendingPairing) {
 }
 
 /// Forgets a pairing that waits or ended, and what Settings showed for it.
+/// One that still waits is withdrawn on the Mac too, so the owner cannot
+/// approve a device that no longer asks.
 pub(crate) fn cancel(app: &AppHandle) -> Result<(), String> {
     GENERATION.fetch_add(1, Ordering::SeqCst);
     let shared = app.state::<Shared>();
     if let Some(files) = shared.files() {
+        let waiting = files.pending();
         files.clear_pending().map_err(|error| error.to_string())?;
+        if let Some(pending) = waiting {
+            withdraw(pending);
+        }
     }
     shared.model().sync.pairing = None;
     emit_state(app);
     Ok(())
+}
+
+/// Tells the Mac once, off the main thread; the Mac drops a request it
+/// never hears about at its deadline.
+fn withdraw(pending: PendingPairing) {
+    let spawned = std::thread::Builder::new()
+        .name("zephium-withdraw".into())
+        .spawn(move || {
+            if let Err(error) = approval::withdraw(&pending, &Tailnet { model: None }) {
+                eprintln!("zephium-mobile: the pairing was not withdrawn on the Mac: {error}");
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("zephium-mobile: withdraw thread not started: {error}");
+    }
 }
 
 fn current(generation: u64) -> bool {

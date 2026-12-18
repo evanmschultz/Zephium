@@ -49,7 +49,7 @@
   const status = $derived.by(() => {
     if (step === "code") return copy.waiting;
     if (step === "asking" && request) return copy.asksStatus(request.name);
-    if (step === "linked" && code) return copy.linked(code.name);
+    if (step === "linked" && code) return copy.approvedStatus(code.name);
     if (step === "rejected" && code) return copy.rejectedStatus(code.name);
     return "";
   });
@@ -118,7 +118,12 @@
     const id = request.id;
     deciding = "reject";
     try {
-      await commands.syncLinkCancel(id);
+      // False: it is no longer waiting (approved elsewhere, as from the
+      // command line, or gone). The next check of its state says which.
+      if (!(await commands.syncLinkCancel(id))) {
+        gone = true;
+        return;
+      }
       step = "rejected";
       request = null;
       onchange();

@@ -197,6 +197,12 @@ pub struct MacSession {
 /// Longest device model a phone names when it asks to link.
 pub const MAX_MODEL_CHARS: usize = 32;
 
+/// `POST` here, empty, signed by a device that asked to link and was not
+/// approved yet: the person cancelled on the device, so the Mac drops the
+/// request. Signed with the key the request made, or, before the device
+/// asked, with the secret its code carried.
+pub const WITHDRAW_PATH: &str = "/v1/link/withdraw";
+
 /// `POST /v1/link`: a phone that scanned a code asks to link, with its
 /// random share of the key it will sign with once the owner approves it.
 /// Signed with the secret the code carried.

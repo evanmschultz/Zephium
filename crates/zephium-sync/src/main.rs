@@ -233,7 +233,7 @@ fn list(args: &Args) -> Result<(), String> {
     for device in devices {
         let seen = match &device.pairing {
             Pairing::Linked => device.last_seen.map_or_else(
-                || "linked, never synced".to_owned(),
+                || "approved, waiting for the device".to_owned(),
                 |at| format!("synced {} ago", ago(now.saturating_sub(at))),
             ),
             Pairing::Waiting { .. } => "waiting for the device to scan its code".to_owned(),

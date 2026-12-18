@@ -15,7 +15,9 @@
 //! signed 403 with its own random value; from then on the device signs with
 //! the key both derive ([`auth::linked_secret`]) and gets a signed 403 to
 //! every request until the owner approves it on the Mac, after comparing the
-//! code both screens show ([`auth::pairing_code`]).
+//! code both screens show ([`auth::pairing_code`]). A device whose person
+//! cancels before that withdraws its request ([`wire::WITHDRAW_PATH`]), so
+//! the owner cannot approve a device that went away.
 //!
 //! Each connection carries one signed request and one signed reply. Nothing
 //! is read past the head until the device and its clock check out, and a
@@ -522,7 +524,16 @@ fn respond<R: Read>(
         // Asked already and signed with the key the request made: it waits
         // for the owner, and nothing else is answered.
         Stage::Asking { expires_at } if by_asking_key => {
+            if (method.as_str(), path.as_str()) == ("POST", wire::WITHDRAW_PATH) {
+                return Some(withdraw(&sidecar, claim.device, signed));
+            }
             return Some(signed(403, not_approved(None, Some(expires_at))));
+        }
+        // Before any device asked, the code's secret may withdraw the code.
+        // Once one asked, only its new key may: another holder of the code
+        // must not make a contested request quietly go away.
+        Stage::Waiting if (method.as_str(), path.as_str()) == ("POST", wire::WITHDRAW_PATH) => {
+            return Some(withdraw(&sidecar, claim.device, signed));
         }
         Stage::Waiting | Stage::Asking { .. } => {
             if (method.as_str(), path.as_str()) != ("POST", "/v1/link") {
@@ -562,9 +573,13 @@ fn respond<R: Read>(
         return Some(signed(503, hub::SYNC_OFF_BODY.to_vec()));
     }
     let result = match (method.as_str(), path.as_str()) {
-        ("GET", "/v1/hello") => {
-            hub::hello(shared.store.as_ref(), &sidecar).and_then(|hello| encode(&hello))
-        }
+        // The first request a newly approved device makes: from now on the
+        // Mac has heard from it, and no longer says it waits for it.
+        ("GET", "/v1/hello") => sidecar
+            .record_contact(claim.device, now, None)
+            .map_err(HubError::from)
+            .and_then(|()| hub::hello(shared.store.as_ref(), &sidecar))
+            .and_then(|hello| encode(&hello)),
         ("POST", "/v1/sync") => wire::decode::<SyncRequest>(&body)
             .map_err(HubError::from)
             .and_then(|request| {
@@ -582,6 +597,16 @@ fn respond<R: Read>(
         Ok(body) => signed(200, body),
         Err(error) => signed(error.status(), br#"{"error":"refused"}"#.to_vec()),
     })
+}
+
+/// Drops the request (or the unused code) of a device that withdrew it. One
+/// the owner approved in the meantime stays: removing it is his.
+fn withdraw(sidecar: &Sidecar, device: &str, signed: impl FnOnce(u16, Vec<u8>) -> Reply) -> Reply {
+    match sidecar.cancel_link(device) {
+        Ok(true) => signed(200, b"{}".to_vec()),
+        Ok(false) => unauthorized(),
+        Err(_) => plain(500, "state"),
+    }
 }
 
 /// How far the requesting device's pairing has come.
@@ -971,7 +996,21 @@ mod tests {
             sidecar.approve(&phone.device_id, auth::now_unix()).unwrap(),
             crate::sidecar::ApproveOutcome::Approved
         );
+        let heard_from = |sidecar: &Sidecar| {
+            sidecar
+                .devices()
+                .unwrap()
+                .into_iter()
+                .find(|device| device.id == phone.device_id)
+                .unwrap()
+                .last_seen
+        };
+        assert_eq!(heard_from(&sidecar), None, "approved, not heard from yet");
         client::hello(&linked).unwrap();
+        assert!(
+            heard_from(&sidecar).is_some(),
+            "its first accepted request is recorded"
+        );
         let report =
             client::sync_once(Arc::clone(&phone_store), phone_dir.path(), &linked).unwrap();
         assert!(report.complete);
@@ -1051,6 +1090,51 @@ mod tests {
             client::hello(&fx.link),
             Err(SyncError::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn a_device_that_cancels_withdraws_its_request_so_it_cannot_be_approved() {
+        let fx = fixture();
+        let sidecar = Sidecar::open(&fx.dir).unwrap();
+        let now = auth::now_unix();
+        let share = client::new_share().unwrap();
+
+        // Asked, then cancelled on the phone: signed with its new key.
+        let phone = pending_link(&fx.dir, &fx.server, "iPhone", now);
+        let asked = client::ask_to_link(&phone, &share, None).unwrap();
+        // Someone else holding the code cannot make the request go away.
+        assert!(not_approved(client::withdraw_link(&phone)));
+        assert!(matches!(
+            sidecar.link_state(&phone.device_id, now).unwrap(),
+            LinkState::Asking(_)
+        ));
+        client::withdraw_link(&phone.linked(&share, &asked.value)).unwrap();
+        assert_eq!(
+            sidecar.link_state(&phone.device_id, now).unwrap(),
+            LinkState::Gone
+        );
+        assert_eq!(
+            sidecar.approve(&phone.device_id, now).unwrap(),
+            crate::sidecar::ApproveOutcome::NotAsking
+        );
+
+        // Cancelled before the Mac answered: the code's secret withdraws it.
+        let pad = pending_link(&fx.dir, &fx.server, "iPad", now);
+        client::withdraw_link(&pad).unwrap();
+        assert_eq!(
+            sidecar.link_state(&pad.device_id, now).unwrap(),
+            LinkState::Gone
+        );
+
+        // A linked device cannot withdraw itself: removing it is the owner's.
+        assert!(matches!(
+            client::withdraw_link(&fx.link),
+            Err(SyncError::MacFailed(404))
+        ));
+        assert_eq!(
+            sidecar.link_state(&fx.link.device_id, now).unwrap(),
+            LinkState::Linked
+        );
     }
 
     #[test]

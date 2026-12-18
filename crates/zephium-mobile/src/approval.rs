@@ -5,6 +5,10 @@
 //! and approves on the Mac. Until then the phone keeps its pairing here,
 //! never as the device's pairing, and asks again with a growing pause. Once
 //! approved it keeps the link with the key both sides derived, and syncs.
+//! Once the Mac answered, only the Mac's own refusal ends the pairing: the
+//! owner may approve while the phone is locked or offline, so the phone keeps
+//! asking, also past the deadline, until the Mac says yes or no. A person who
+//! cancels on the phone withdraws the request ([`withdraw`]).
 //!
 //! The network sits behind [`Mac`], so every step is tested here with a
 //! hand-written fake.
@@ -22,7 +26,8 @@ use crate::pairing;
 
 /// Pauses between asks while the owner decides, in seconds; the last repeats.
 const POLL_SECONDS: [u64; 7] = [1, 1, 2, 2, 3, 3, 5];
-/// Past the Mac's own ten minutes, the phone stops asking after this.
+/// Past the Mac's own ten minutes, a phone that never heard the Mac's
+/// answer stops asking after this.
 const SLACK_SECS: i64 = 30;
 
 pub const ASKING: &str = "Asking your Mac…";
@@ -95,6 +100,8 @@ pub trait Mac {
     fn ask(&self, link: &PairingLink, share: &str) -> Result<Asked, SyncError>;
     /// Asks whether the device is approved, signed with its new key.
     fn hello(&self, link: &PairingLink) -> Result<(), SyncError>;
+    /// Withdraws the request, signed with `link`'s key.
+    fn withdraw(&self, link: &PairingLink) -> Result<(), SyncError>;
 }
 
 /// The Mac over the tailnet.
@@ -110,6 +117,10 @@ impl Mac for Tailnet {
 
     fn hello(&self, link: &PairingLink) -> Result<(), SyncError> {
         client::hello(link).map(|_| ())
+    }
+
+    fn withdraw(&self, link: &PairingLink) -> Result<(), SyncError> {
+        client::withdraw_link(link)
     }
 }
 
@@ -172,9 +183,10 @@ pub fn step(pending: &mut PendingPairing, mac: &dyn Mac, now: i64) -> Step {
     };
     let linked = link.linked(&pending.share, &value);
     let code = pending.code();
+    // The Mac may have approved it: only the Mac's own refusal ends it here.
+    // An unapproved request the Mac drops at its deadline, and says so.
     match mac.hello(&linked) {
         Ok(()) => Step::Approved(linked),
-        Err(SyncError::NotApproved { .. }) if late => Step::Ended(Ended::Expired),
         Err(SyncError::NotApproved { .. }) => Step::Waiting {
             code,
             problem: None,
@@ -188,11 +200,22 @@ pub fn step(pending: &mut PendingPairing, mac: &dyn Mac, now: i64) -> Step {
                 Ended::Rejected
             })
         }
-        Err(_) if late => Step::Ended(Ended::Expired),
         Err(error) => Step::Waiting {
             code,
             problem: Some(error.to_string()),
         },
+    }
+}
+
+/// Tells the Mac the person cancelled, so the owner cannot approve a device
+/// that no longer waits. Signed with the key the request made once the Mac
+/// answered, else with the code's secret. One try: a request it misses the
+/// Mac drops at its deadline.
+pub fn withdraw(pending: &PendingPairing, mac: &dyn Mac) -> Result<(), SyncError> {
+    let link = pending.scanned().ok_or(SyncError::Protocol)?;
+    match pending.value.as_deref() {
+        Some(value) => mac.withdraw(&link.linked(&pending.share, value)),
+        None => mac.withdraw(&link),
     }
 }
 
@@ -305,6 +328,7 @@ mod tests {
     struct FakeMac {
         asks: RefCell<Vec<Result<Asked, SyncError>>>,
         hellos: RefCell<Vec<Result<(), SyncError>>>,
+        withdrawn: RefCell<Vec<String>>,
         signed_with: RefCell<Vec<String>>,
     }
 
@@ -321,6 +345,13 @@ mod tests {
                 .borrow_mut()
                 .push(link.to_link_string().as_str().to_owned());
             self.hellos.borrow_mut().remove(0)
+        }
+
+        fn withdraw(&self, link: &PairingLink) -> Result<(), SyncError> {
+            self.withdrawn
+                .borrow_mut()
+                .push(link.to_link_string().as_str().to_owned());
+            Ok(())
         }
     }
 
@@ -449,15 +480,23 @@ mod tests {
                 ended(hello(Err(SyncError::Unauthorized), 1_700)),
                 Some(Ended::Expired),
             ),
+            // The Mac still holds it (its clock may differ): keep asking.
             (
                 "still unapproved past its time",
                 ended(hello(Err(not_approved()), 1_731)),
-                Some(Ended::Expired),
+                None,
             ),
+            // Locked or offline past the deadline while the owner approved:
+            // the phone must not forget a pairing the Mac kept.
             (
                 "unreachable past its time",
                 ended(hello(Err(SyncError::Unreachable), 1_731)),
-                Some(Ended::Expired),
+                None,
+            ),
+            (
+                "the Mac failed past its time",
+                ended(hello(Err(SyncError::MacFailed(500)), 1_000_000)),
+                None,
             ),
             (
                 "unreachable in time keeps waiting",
@@ -490,6 +529,47 @@ mod tests {
             let shown = status(&link(), &Step::Ended(ended)).unwrap();
             assert_eq!(shown.stage, PairingStage::Ended);
         }
+    }
+
+    #[test]
+    fn a_phone_woken_past_its_deadline_offline_keeps_the_pairing_the_mac_approved() {
+        let mac = FakeMac::default();
+        mac.hellos
+            .borrow_mut()
+            .extend([Err(SyncError::Unreachable), Ok(())]);
+        let mut kept = pending();
+        kept.value = Some(auth::b64(&[2u8; auth::SHARE_BYTES]));
+        kept.expires_at = Some(1_700);
+        let late = kept.deadline() + 3_600;
+        let Step::Waiting {
+            code: Some(_),
+            problem: Some(problem),
+        } = step(&mut kept, &mac, late)
+        else {
+            panic!("the pairing was dropped while the network was down");
+        };
+        assert_eq!(problem, "Mac not reachable – is Tailscale on?");
+        assert!(matches!(step(&mut kept, &mac, late + 5), Step::Approved(_)));
+    }
+
+    #[test]
+    fn cancel_withdraws_with_the_new_key_once_the_mac_answered_else_the_codes() {
+        let mac = FakeMac::default();
+        let mut kept = pending();
+        withdraw(&kept, &mac).unwrap();
+        let value = auth::b64(&[2u8; auth::SHARE_BYTES]);
+        kept.value = Some(value.clone());
+        withdraw(&kept, &mac).unwrap();
+        let withdrawn = mac.withdrawn.borrow();
+        assert_eq!(
+            withdrawn[0], kept.link,
+            "before the answer: the code's secret"
+        );
+        assert_eq!(
+            withdrawn[1],
+            link().linked(&kept.share, &value).to_link_string().as_str(),
+            "after it: the key the request made"
+        );
     }
 
     #[test]

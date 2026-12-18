@@ -179,10 +179,14 @@ state and `{"op": "zoom", "scale": 2}` zooms it.
    dialog was closed, Settings > Sync lists the device under "Waiting for
    your approval" with the same code and buttons.
 5. Approve: the device says "Paired with …" and syncs; the Mac lists it
-   under Linked devices ("Linked, not synced yet", then "Last synced …").
+   under Linked devices ("Approved, waiting for the device" until the
+   device first reaches it, then "Last synced …").
    Reject, or ten minutes without an answer: the device says so and forgets
-   that pairing. Until approved, the Mac answers every request from the
-   device with a signed refusal, and no history goes either way.
+   that pairing. A device that was locked or offline keeps asking past the
+   ten minutes until the Mac answers yes or no. Cancel on the device
+   withdraws the request on the Mac. Until approved, the Mac answers every
+   request from the device with a signed refusal, and no history goes
+   either way.
 
 The code is `HMAC-SHA256(code secret, "zephium-sync pairing code v1\n"
 device "\n" share "\n" value)`, its first four bytes as a big-endian number

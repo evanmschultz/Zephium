@@ -190,7 +190,7 @@
         <div class="copy">
           <h3>{device.name}</h3>
           <p>
-            {device.last_seen ? copy.lastSynced(ago(device.last_seen, now)) : copy.neverSynced}
+            {device.last_seen ? copy.lastSynced(ago(device.last_seen, now)) : copy.notHeardFrom}
           </p>
         </div>
         <Button

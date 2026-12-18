@@ -849,6 +849,8 @@ pub enum Command {
         profile: ProfileId,
         reply: SyncSender<Vec<TabMetadata>>,
     },
+    /// The spaces linked devices share, read or changed for the sync hub.
+    SyncLibrary(Box<crate::sync_library::SyncLibraryRequest>),
     /// A page opened behind the person's work in `space`: right after
     /// `after` when that tab is in Today, never focused. Answers the new tab,
     /// or `None` when the profile, space, address or tab limit refuses.

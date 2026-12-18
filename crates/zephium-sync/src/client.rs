@@ -1,5 +1,6 @@
 //! The phone side of sync: the pairing link, one sync run against the Mac,
-//! the Mac's session view, and history deletions that must reach the Mac.
+//! the Mac's session view, history deletions that must reach the Mac, and
+//! the library and presence exchange ([`sync_state`]).
 //!
 //! Every call blocks its thread and bounds its own time, so a phone calls
 //! these from a plain worker thread.
@@ -18,11 +19,13 @@ use zeroize::Zeroizing;
 use crate::auth::{self, RandomError, NONCE_BYTES, SECRET_BYTES};
 use crate::history::{self, ProfileError};
 use crate::http::{self, HttpError};
+use crate::library::{MergeReport, PhoneLibrary, QueuedOp};
+use crate::presence::{DeviceView, Presence};
 use crate::sidecar::{Origins, Peer, Sidecar, SidecarError, LOCAL_ORIGIN, MAC_ORIGIN};
 use crate::tailnet;
 use crate::wire::{
-    self, Hello, LinkRequest, MacSession, NotApproved, SyncRequest, SyncResponse, Tombstone,
-    WIRE_VERSION,
+    self, Hello, LinkRequest, MacSession, NotApproved, StateRequest, StateResponse, SyncRequest,
+    SyncResponse, Tombstone, WIRE_VERSION,
 };
 use crate::SharedStore;
 
@@ -525,8 +528,104 @@ pub(crate) fn run_sync(
     Ok(report)
 }
 
+/// What one library and presence exchange found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateSync {
+    /// The Mac is from before the library; history sync goes on alone.
+    Unsupported,
+    Synced {
+        /// What the merge changed in what this device shows.
+        report: MergeReport,
+        /// Every other linked device, the Mac first, with its open tabs.
+        devices: Vec<DeviceView>,
+    },
+}
+
+/// One library and presence request and its reply; None when the Mac does
+/// not serve the library.
+pub(crate) trait StateTransport {
+    fn state(&mut self, request: &StateRequest) -> Result<Option<StateResponse>, SyncError>;
+}
+
+/// Sends this device's queued library edits and open tabs (None keeps what
+/// the Mac has; never pass a private tab) and merges the Mac's answer into
+/// `library`. Run it after [`sync_once`]; the caller saves `library`
+/// after. `kind` says what this device is, such as "iPad".
+pub fn sync_state(
+    link: &PairingLink,
+    library: &mut PhoneLibrary,
+    presence: Option<Presence>,
+    kind: Option<&str>,
+) -> Result<StateSync, SyncError> {
+    let mut transport = HttpTransport {
+        connection: Connection::new(link),
+    };
+    run_state(
+        &link.mac_id,
+        &link.device_id,
+        library,
+        presence,
+        kind,
+        &mut transport,
+    )
+}
+
+pub(crate) fn run_state(
+    mac_id: &str,
+    device_id: &str,
+    library: &mut PhoneLibrary,
+    presence: Option<Presence>,
+    kind: Option<&str>,
+    transport: &mut dyn StateTransport,
+) -> Result<StateSync, SyncError> {
+    library.bind(mac_id);
+    // A saved file is semi-trusted: an edit that breaks a bound never goes.
+    library.queue.retain(QueuedOp::is_valid);
+    let request = StateRequest {
+        wire: WIRE_VERSION,
+        device_id: device_id.to_owned(),
+        have: library.version.clone(),
+        ops: library.outgoing(),
+        presence,
+        kind: kind.map(str::to_owned),
+    };
+    request.validate()?;
+    let Some(response) = transport.state(&request)? else {
+        return Ok(StateSync::Unsupported);
+    };
+    response.validate()?;
+    let answered_each = response.results.len() == request.ops.len()
+        && response
+            .results
+            .iter()
+            .zip(&request.ops)
+            .all(|(result, sent)| result.id == sent.id);
+    let same_version =
+        response.library.is_some() || request.have.as_deref() == Some(response.version.as_str());
+    if !answered_each || !same_version {
+        return Err(SyncError::Protocol);
+    }
+    let report = library.merge(response.version, response.library, &response.results);
+    Ok(StateSync::Synced {
+        report,
+        devices: response.devices,
+    })
+}
+
 struct HttpTransport<'a> {
     connection: Connection<'a>,
+}
+
+impl StateTransport for HttpTransport<'_> {
+    fn state(&mut self, request: &StateRequest) -> Result<Option<StateResponse>, SyncError> {
+        let body = wire::encode(request)?;
+        match self.connection.exchange("POST", wire::STATE_PATH, &body) {
+            Ok(reply) => Ok(Some(wire::decode(&reply)?)),
+            // A Mac from before the library: its signed "not found".
+            Err(SyncError::MacFailed(404)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl Transport for HttpTransport<'_> {
@@ -748,6 +847,163 @@ mod tests {
     }
 
     const NOW: i64 = 1_800_000_000;
+
+    /// Calls the hub's state exchange in process.
+    struct InProcessState<'a> {
+        host: &'a dyn crate::library::LibraryHost,
+        sidecar: &'a Sidecar,
+        now: i64,
+    }
+
+    impl StateTransport for InProcessState<'_> {
+        fn state(&mut self, request: &StateRequest) -> Result<Option<StateResponse>, SyncError> {
+            let bytes = wire::encode(request)?;
+            let request: StateRequest = wire::decode(&bytes)?;
+            let device = request.device_id.clone();
+            let exchange = hub::handle_state(self.host, self.sidecar, &device, request, self.now)
+                .map_err(|_| SyncError::MacFailed(500))?;
+            let bytes = wire::encode(&exchange.response)?;
+            Ok(Some(wire::decode(&bytes)?))
+        }
+    }
+
+    /// A Mac from before the library.
+    struct OldMac;
+
+    impl StateTransport for OldMac {
+        fn state(&mut self, _: &StateRequest) -> Result<Option<StateResponse>, SyncError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn two_phones_edit_offline_and_converge_through_the_mac() {
+        use crate::library::tests::{id, library};
+        use crate::library::{Change, Op, Section};
+        let host = crate::test_support::MemoryHost::new(library(), Vec::new());
+        let mac = Sidecar::in_memory().unwrap();
+        let mac_id = mac.mac_id().unwrap();
+        let iphone = mac.add_device("iPhone", 1).unwrap().id;
+        let ipad = mac.add_device("iPad", 1).unwrap().id;
+        let mut transport = InProcessState {
+            host: &host,
+            sidecar: &mac,
+            now: NOW,
+        };
+        let mut phone_lib = PhoneLibrary::default();
+        let mut pad_lib = PhoneLibrary::default();
+        for (device, lib) in [(&iphone, &mut phone_lib), (&ipad, &mut pad_lib)] {
+            run_state(&mac_id, device, lib, None, Some("iPhone"), &mut transport).unwrap();
+            assert_eq!(
+                lib.view().spaces,
+                host.library().spaces,
+                "each starts with the Mac's"
+            );
+        }
+        // Offline, both rename Work; each adds an Essential; the iPad also
+        // removes the kept tab.
+        let rename = |to: &str| Op::SpaceUpdate {
+            id: id(1),
+            name: Some(Change {
+                from: "Work".into(),
+                to: to.into(),
+            }),
+            look: None,
+        };
+        let add = |n, url: &str| Op::ItemAdd {
+            id: id(n),
+            space: id(1),
+            section: Section::Essentials,
+            url: url.into(),
+            title: "T".into(),
+            before: None,
+        };
+        phone_lib.edit(rename("Job")).unwrap();
+        phone_lib.edit(add(40, "https://phone.example/")).unwrap();
+        pad_lib.edit(rename("Office")).unwrap();
+        pad_lib.edit(add(41, "https://pad.example/")).unwrap();
+        pad_lib
+            .edit(Op::ItemRemove {
+                id: id(13),
+                expect_url: "https://wiki.example/".into(),
+            })
+            .unwrap();
+
+        let StateSync::Synced { report, .. } =
+            run_state(&mac_id, &iphone, &mut phone_lib, None, None, &mut transport).unwrap()
+        else {
+            panic!("the Mac serves the library");
+        };
+        assert!(report.declined.is_empty());
+        let StateSync::Synced { report, devices } =
+            run_state(&mac_id, &ipad, &mut pad_lib, None, None, &mut transport).unwrap()
+        else {
+            panic!("the Mac serves the library");
+        };
+        assert_eq!(report.declined.len(), 1, "the second rename lost");
+        assert_eq!(devices.len(), 2, "the Mac and the iPhone");
+        run_state(&mac_id, &iphone, &mut phone_lib, None, None, &mut transport).unwrap();
+
+        let expected = host.library();
+        assert_eq!(phone_lib.view(), pad_lib.view());
+        assert_eq!(phone_lib.view().spaces, expected.spaces);
+        let work = &expected.spaces[0];
+        assert_eq!(work.name, "Job");
+        assert_eq!(work.essentials.len(), 4, "both additions merged");
+        assert!(work.pinned.is_empty(), "the delete reached every device");
+        assert_eq!(
+            phone_lib.view().trash.len(),
+            1,
+            "and is recorded for 30 days"
+        );
+        assert!(phone_lib.queue.is_empty() && pad_lib.queue.is_empty());
+    }
+
+    #[test]
+    fn a_phone_with_an_old_mac_keeps_its_library_and_goes_on() {
+        use crate::library::tests::id;
+        use crate::library::{Op, Section};
+        let mut lib = PhoneLibrary::default();
+        lib.edit(Op::ItemAdd {
+            id: id(40),
+            space: id(1),
+            section: Section::Pinned,
+            url: "https://a.example/".into(),
+            title: "A".into(),
+            before: None,
+        })
+        .unwrap();
+        let kept = lib.queue.clone();
+        let outcome = run_state("mac_1", "device_1", &mut lib, None, None, &mut OldMac).unwrap();
+        assert_eq!(outcome, StateSync::Unsupported);
+        assert_eq!(lib.queue, kept, "nothing lost");
+    }
+
+    #[test]
+    fn an_answer_that_does_not_match_the_request_is_refused() {
+        struct Wrong;
+        impl StateTransport for Wrong {
+            fn state(&mut self, _: &StateRequest) -> Result<Option<StateResponse>, SyncError> {
+                Ok(Some(StateResponse {
+                    wire: WIRE_VERSION,
+                    version: "v9".into(),
+                    library: None,
+                    results: Vec::new(),
+                    devices: Vec::new(),
+                }))
+            }
+        }
+        let mut lib = PhoneLibrary {
+            mac_id: Some("mac_1".into()),
+            version: Some("v1".into()),
+            ..PhoneLibrary::default()
+        };
+        assert!(matches!(
+            run_state("mac_1", "device_1", &mut lib, None, None, &mut Wrong),
+            Err(SyncError::Protocol)
+        ));
+        assert_eq!(lib.version.as_deref(), Some("v1"), "untouched");
+    }
 
     #[test]
     fn two_stores_converge_and_a_second_run_moves_nothing() {

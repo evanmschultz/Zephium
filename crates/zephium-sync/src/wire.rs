@@ -8,6 +8,9 @@ use std::collections::HashMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::library::{Library, OpResult, QueuedOp, MAX_OPS_PER_MESSAGE};
+use crate::presence::{DeviceView, Presence};
+
 /// The only wire version this build speaks.
 pub const WIRE_VERSION: u32 = 1;
 /// Largest request or response body either side accepts.
@@ -140,6 +143,92 @@ pub struct Hello {
     pub mac_id: String,
     /// The Mac profile phones sync with, when it has one.
     pub profile: Option<String>,
+    /// What this Mac serves beyond history, such as [`FEATURE_STATE`].
+    /// Absent from older Macs; older phones ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+}
+
+/// The feature a Mac that answers [`STATE_PATH`] names in its [`Hello`].
+pub const FEATURE_STATE: &str = "state";
+/// `POST` here: the library and presence exchange ([`StateRequest`]).
+pub const STATE_PATH: &str = "/v1/state";
+/// Features one hello names at most.
+const MAX_FEATURES: usize = 16;
+
+/// `POST /v1/state` body: this device's queued library edits, in order,
+/// and its open tabs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateRequest {
+    pub wire: u32,
+    pub device_id: String,
+    /// The library version this device holds; an unchanged library is then
+    /// not sent again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub have: Option<String>,
+    #[serde(default)]
+    pub ops: Vec<QueuedOp>,
+    /// This device's open tabs; None keeps what the Mac has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<Presence>,
+    /// What this device is, as UIKit names it ("iPhone", "iPad").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// `POST /v1/state` reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateResponse {
+    pub wire: u32,
+    /// The version of the Mac's library now.
+    pub version: String,
+    /// The library, left out when the request already had this version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<Library>,
+    /// One answer for each edit the request carried, in order.
+    pub results: Vec<OpResult>,
+    /// Every other linked device, the Mac first, with its open tabs.
+    pub devices: Vec<DeviceView>,
+}
+
+impl StateRequest {
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.wire != WIRE_VERSION {
+            return Err(WireError::Version);
+        }
+        let mut op_ids = std::collections::HashSet::new();
+        if !valid_id(&self.device_id)
+            || !self.have.as_deref().is_none_or(valid_id)
+            || self.ops.len() > MAX_OPS_PER_MESSAGE
+            || !self
+                .ops
+                .iter()
+                .all(|op| op.is_valid() && op_ids.insert(op.id.as_str()))
+            || !self.presence.as_ref().is_none_or(Presence::is_valid)
+            || !self.kind.as_deref().is_none_or(crate::presence::valid_kind)
+        {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+impl StateResponse {
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.wire != WIRE_VERSION {
+            return Err(WireError::Version);
+        }
+        if !valid_id(&self.version)
+            || !self.library.as_ref().is_none_or(Library::is_valid)
+            || self.results.len() > MAX_OPS_PER_MESSAGE
+            || !self.results.iter().all(|result| valid_id(&result.id))
+            || self.devices.len() > crate::sidecar::MAX_DEVICES + 1
+            || !self.devices.iter().all(DeviceView::is_valid)
+        {
+            return Err(WireError::Invalid);
+        }
+        Ok(())
+    }
 }
 
 /// `POST /v1/sync` body.
@@ -339,7 +428,10 @@ impl Hello {
         if self.wire != WIRE_VERSION {
             return Err(WireError::Version);
         }
-        if !valid_id(&self.mac_id) || !self.profile.as_deref().is_none_or(valid_id) {
+        let features_ok = self.features.len() <= MAX_FEATURES
+            && self.features.iter().all(|feature| valid_id(feature));
+        if !valid_id(&self.mac_id) || !self.profile.as_deref().is_none_or(valid_id) || !features_ok
+        {
             return Err(WireError::Invalid);
         }
         Ok(())
@@ -644,6 +736,38 @@ mod tests {
         assert_eq!(decode::<SyncRequest>(&huge), Err(WireError::TooLarge));
         let bytes = encode(&request()).unwrap();
         assert_eq!(decode::<SyncRequest>(&bytes), Ok(request()));
+    }
+
+    #[test]
+    fn hellos_read_across_old_and_new_builds() {
+        /// The greeting as a phone from before the library reads it.
+        #[derive(Deserialize)]
+        struct OldHello {
+            wire: u32,
+            mac_id: String,
+            profile: Option<String>,
+        }
+        let new = Hello {
+            wire: WIRE_VERSION,
+            mac_id: "mac_1".into(),
+            profile: None,
+            features: vec![FEATURE_STATE.into()],
+        };
+        let bytes = encode(&new).unwrap();
+        let old: OldHello = decode(&bytes).unwrap();
+        assert_eq!(
+            (old.wire, old.mac_id.as_str(), old.profile),
+            (1, "mac_1", None)
+        );
+        // An older Mac names no features.
+        let from_old: Hello = decode(br#"{"wire":1,"mac_id":"mac_1","profile":null}"#).unwrap();
+        assert!(from_old.features.is_empty());
+        assert!(from_old.validate().is_ok());
+        let bad = Hello {
+            features: vec!["no spaces".into()],
+            ..new
+        };
+        assert_eq!(bad.validate(), Err(WireError::Invalid));
     }
 
     #[test]

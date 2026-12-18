@@ -97,6 +97,7 @@ pub use lookup::{NoteMatch, TaskMatch};
 pub use onboarding::{finish_onboarding, onboarding_due};
 #[cfg(feature = "work-planning")]
 pub mod work_context;
+pub use shell::sync_library;
 pub use shell::{
     admitted_mini_size, Shell, WebExtensionStatus, WebExtensionTarget, MAX_MINI_WINDOWS,
     MINI_PAGE_INSET, MINI_TOOLBAR_HEIGHT, MINI_WINDOW_MIN_SIZE, MINI_WINDOW_SIZE,

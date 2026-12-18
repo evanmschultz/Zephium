@@ -2724,6 +2724,7 @@ mod shutdown;
 mod sidebar_card;
 mod site_permissions;
 mod spaces;
+mod sync_library;
 mod tab_preview_tests;
 mod tabs;
 mod time;

@@ -685,6 +685,19 @@ export const commands = {
 	syncLinkCancel: (deviceId: string) => __TAURI_INVOKE<boolean>("sync_link_cancel", { deviceId }),
 	/**  Unlinks a device: it can no longer sync until linked again. */
 	syncDeviceRemove: (deviceId: string) => __TAURI_INVOKE<boolean>("sync_device_remove", { deviceId }),
+	/**
+	 *  Turns the careful mode for deletes on or off for every linked device,
+	 *  then reports what the sidecar holds. Devices take it at their next sync.
+	 */
+	syncSetCarefulDeletes: (careful: boolean) => __TAURI_INVOKE<SyncStatus>("sync_set_careful_deletes", { careful }),
+	/**  The other linked devices and the tabs each has open. */
+	syncDevices: () => __TAURI_INVOKE<SyncDevicesView>("sync_devices"),
+	/**
+	 *  Keeps what deleting `space_id` here will remove, restorable from any
+	 *  linked device for 30 days. The frame calls it after the owner confirmed
+	 *  and before the delete; false when nothing was kept (no device linked).
+	 */
+	syncNoteSpaceDelete: (spaceId: string) => __TAURI_INVOKE<boolean>("sync_note_space_delete", { spaceId }),
 	haptic: (kind: HapticKind) => __TAURI_INVOKE<void>("haptic", { kind }),
 	/**  The Bookmarks panel's reads and writes, scoped to the focused profile. */
 	bookmarkCall: (expectedProfile: string, call: BookmarkCall) => __TAURI_INVOKE<BookmarkResponse>("bookmark_call", { expectedProfile, call }),
@@ -3344,6 +3357,39 @@ export type SyncDevice = {
 	last_seen: number | null,
 };
 
+/**  One open tab of another device. */
+export type SyncDeviceTab = {
+	url: string,
+	title: string,
+	/**  The shared space it is open in on that device, when it says. */
+	space: string | null,
+	/**  In front on that device. */
+	active: boolean,
+};
+
+/**  Another linked device with the tabs it has open. */
+export type SyncDeviceTabs = {
+	id: string,
+	name: string,
+	/**  "iPhone", "iPad", or what the device calls itself. */
+	kind: string,
+	/**  When it last synced, in Unix seconds. */
+	last_seen: number | null,
+	tabs: SyncDeviceTab[],
+};
+
+/**
+ *  The linked devices for the sidebar, empty where no device is linked or
+ *  this build serves no sync.
+ */
+export type SyncDevicesView = {
+	devices: SyncDeviceTabs[],
+	/**  The owner's careful mode for deletes (see Settings › Sync). */
+	careful: boolean,
+	/**  The profile linked devices share, when the browser is up. */
+	profile: string | null,
+};
+
 /**  A code made for one device, shown until it links or the dialog closes. */
 export type SyncLinkCode = {
 	device_id: string,
@@ -3421,6 +3467,12 @@ export type SyncStatus = {
 	suggested_name: string,
 	/**  Every device slot is taken. */
 	full: boolean,
+	/**
+	 *  The careful mode for deletes, shared by every device: a removal on
+	 *  another device becomes an unloaded open tab here, and a space goes
+	 *  only when it is empty. Off by default: deletes sync.
+	 */
+	careful_deletes: boolean,
 };
 
 export type SyncTailscale =

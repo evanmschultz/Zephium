@@ -28,6 +28,7 @@
   import { loadWebExtensionManager, StoreInstallRail } from "$features/webext";
   import { sidebarTree } from "$features/tabs";
   import { SidebarBody } from "$features/tabs";
+  import { DeviceTabs } from "$features/devices";
   import { TabList } from "$features/tabs";
   import { TabRail } from "$features/tabs";
   import { loadNavigationError, loadTabCapacityState } from "$features/tabs";
@@ -551,6 +552,7 @@
               onSelect={selectTab}
             >
               {#snippet extras()}<PinnedExtensions />{/snippet}
+              {#snippet trailing()}<DeviceTabs />{/snippet}
             </SidebarBody>
             <!-- Brief notices and downloads sit at the foot of the column, by the dock. -->
             <SidebarNotice />

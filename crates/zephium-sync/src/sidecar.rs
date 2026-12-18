@@ -5,14 +5,19 @@
 //! cursors for its Mac, its own tombstones waiting to be sent and those the
 //! Mac relayed. The file is created owner-only (0600).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use zeroize::Zeroizing;
 
 use crate::auth::{self, RandomError, SECRET_BYTES};
+use crate::library::{Outcome, Removed, TrashEntry, MAX_TRASH_ENTRIES, TRASH_KEEP_SECS};
+use crate::presence::{DeviceView, Presence, PresenceTab};
 use crate::wire::{Coverage, Tombstone};
+
+/// The kind a linked device that never named one is listed as.
+const DEFAULT_KIND: &str = "Phone";
 
 /// 4 added the approval columns of `pending_links`; a device with no
 /// pending row (every device paired before) stays linked.
@@ -80,6 +85,35 @@ const SCHEMA: &str = "
         model TEXT
     ) STRICT;
 ";
+
+/// The library tables: added to version 4 files as they are, with no version
+/// change, so a build from before them still opens the file.
+const LIBRARY_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS presence (
+        device_id TEXT PRIMARY KEY,
+        kind TEXT,
+        updated_at INTEGER NOT NULL,
+        tabs TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS applied_ops (
+        device_id TEXT NOT NULL,
+        op_id TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        applied_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, op_id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS sync_trash (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        removed_at INTEGER NOT NULL,
+        device TEXT NOT NULL,
+        body TEXT NOT NULL
+    ) STRICT;
+";
+/// The tables [`LIBRARY_SCHEMA`] makes.
+const LIBRARY_TABLES: [&str; 3] = ["presence", "applied_ops", "sync_trash"];
+/// Answered edits remembered, so a resent edit is answered, not applied
+/// again; past this the oldest go.
+pub const MAX_APPLIED_OPS: i64 = 4096;
 
 /// Columns version 4 added to `pending_links`, for a version 3 file.
 const PENDING_COLUMNS: [(&str, &str); 5] = [
@@ -318,6 +352,16 @@ impl Sidecar {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// Rows a table holds, for tests that check what is left behind.
+    #[cfg(test)]
+    pub(crate) fn rows(&self, table: &str) -> i64 {
+        self.conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(-1)
+    }
+
     fn init(conn: Connection) -> Result<Self, SidecarError> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -342,6 +386,17 @@ impl Sidecar {
                 }
             }
             transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+            transaction.commit()?;
+        }
+        // Read first: a file that has the tables is not written.
+        let present: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (?1, ?2, ?3)",
+            LIBRARY_TABLES,
+            |row| row.get(0),
+        )?;
+        if usize::try_from(present).ok() != Some(LIBRARY_TABLES.len()) {
+            let transaction = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+            transaction.execute_batch(LIBRARY_SCHEMA)?;
             transaction.commit()?;
         }
         Ok(Self { conn })
@@ -481,6 +536,7 @@ impl Sidecar {
             "DELETE FROM devices WHERE id = ?1 OR name = ?1",
             [id_or_name],
         )?;
+        forget_removed_devices(&transaction)?;
         transaction.commit()?;
         Ok(removed)
     }
@@ -603,6 +659,7 @@ impl Sidecar {
     fn revoke_in(&self, transaction: &Connection, id: &str) -> Result<(), SidecarError> {
         transaction.execute("DELETE FROM pending_links WHERE device_id = ?1", [id])?;
         transaction.execute("DELETE FROM devices WHERE id = ?1", [id])?;
+        forget_removed_devices(transaction)?;
         Ok(())
     }
 
@@ -615,6 +672,7 @@ impl Sidecar {
             transaction.execute("DELETE FROM pending_links WHERE device_id = ?1", [id])?;
         if pending > 0 {
             transaction.execute("DELETE FROM devices WHERE id = ?1", [id])?;
+            forget_removed_devices(&transaction)?;
         }
         transaction.commit()?;
         Ok(pending > 0)
@@ -645,8 +703,188 @@ impl Sidecar {
                  OR device_id NOT IN (SELECT id FROM devices)",
             [cutoff],
         )?;
+        forget_removed_devices(&transaction)?;
         transaction.commit()?;
         Ok(removed)
+    }
+
+    /// The careful mode for deletes ([`LibrarySettings::careful_deletes`]):
+    /// off unless the owner turned it on.
+    pub fn careful_deletes(&self) -> Result<bool, SidecarError> {
+        Ok(self.meta("careful_deletes")?.as_deref() == Some("1"))
+    }
+
+    pub fn set_careful_deletes(&self, careful: bool) -> Result<(), SidecarError> {
+        self.set_meta("careful_deletes", if careful { "1" } else { "0" })
+    }
+
+    /// Replaces device `id`'s open tabs; true when they changed.
+    pub fn save_presence(
+        &self,
+        id: &str,
+        kind: Option<&str>,
+        presence: &Presence,
+        now: i64,
+    ) -> Result<bool, SidecarError> {
+        let tabs = serde_json::to_string(&presence.tabs)
+            .map_err(|_| SidecarError::Invalid("open tabs could not be kept"))?;
+        let transaction = self.conn.unchecked_transaction()?;
+        let held: Option<(Option<String>, String)> = transaction
+            .query_row(
+                "SELECT kind, tabs FROM presence WHERE device_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        // A device that names no kind keeps the one it named before.
+        let kind = kind
+            .map(str::to_owned)
+            .or_else(|| held.as_ref().and_then(|(kind, _)| kind.clone()));
+        let changed = held.as_ref() != Some(&(kind.clone(), tabs.clone()));
+        transaction.execute(
+            "INSERT INTO presence(device_id, kind, updated_at, tabs)
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS(SELECT 1 FROM devices WHERE id = ?1)
+             ON CONFLICT(device_id) DO UPDATE SET
+                 kind = excluded.kind, updated_at = excluded.updated_at, tabs = excluded.tabs",
+            params![id, kind, now, tabs],
+        )?;
+        transaction.commit()?;
+        Ok(changed)
+    }
+
+    /// Every linked device but `except`, with the open tabs it last sent.
+    pub fn linked_presence(&self, except: &str) -> Result<Vec<DeviceView>, SidecarError> {
+        let mut statement = self.conn.prepare(
+            "SELECT p.device_id, p.kind, p.tabs FROM presence p
+             JOIN devices d ON d.id = p.device_id",
+        )?;
+        let mut held: HashMap<String, (Option<String>, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut views = Vec::new();
+        for device in self.devices()? {
+            if !device.linked() || device.id == except {
+                continue;
+            }
+            let (kind, tabs) = held.remove(&device.id).unwrap_or_default();
+            // A row that no longer reads as tabs shows none.
+            let tabs: Vec<PresenceTab> = serde_json::from_str(&tabs).unwrap_or_default();
+            views.push(DeviceView {
+                id: device.id,
+                name: device.name,
+                kind: kind.unwrap_or_else(|| DEFAULT_KIND.to_owned()),
+                last_seen: device.last_seen,
+                tabs,
+            });
+        }
+        Ok(views)
+    }
+
+    /// The answer kept for edit `op_id` from device `id`, if it was applied.
+    pub fn applied_op(&self, id: &str, op_id: &str) -> Result<Option<Outcome>, SidecarError> {
+        let outcome: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT outcome FROM applied_ops WHERE device_id = ?1 AND op_id = ?2",
+                [id, op_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(outcome.as_deref().and_then(Outcome::parse))
+    }
+
+    /// Keeps the answer to an edit; the log keeps each device's newest
+    /// [`MAX_APPLIED_OPS`], so a busy device never pushes out the answers
+    /// another device has yet to hear.
+    pub fn record_op(
+        &self,
+        id: &str,
+        op_id: &str,
+        outcome: Outcome,
+        now: i64,
+    ) -> Result<(), SidecarError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO applied_ops(device_id, op_id, outcome, applied_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, op_id, outcome.as_str(), now],
+        )?;
+        self.conn.execute(
+            "DELETE FROM applied_ops WHERE device_id = ?1 AND rowid <= (
+                 SELECT rowid FROM applied_ops WHERE device_id = ?1
+                 ORDER BY rowid DESC LIMIT 1 OFFSET ?2
+             )",
+            params![id, MAX_APPLIED_OPS],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps what a synced delete removed, for [`TRASH_KEEP_SECS`]; `by`
+    /// names the device the delete came from. Returns the record's id.
+    pub fn add_trash(&self, by: &str, removed: &Removed, now: i64) -> Result<i64, SidecarError> {
+        let body = serde_json::to_string(removed)
+            .map_err(|_| SidecarError::Invalid("a removed item could not be kept"))?;
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT INTO sync_trash(removed_at, device, body) VALUES (?1, ?2, ?3)",
+            params![now, by, body],
+        )?;
+        let id = transaction.last_insert_rowid();
+        transaction.execute(
+            "DELETE FROM sync_trash WHERE id <= (
+                 SELECT id FROM sync_trash ORDER BY id DESC LIMIT 1 OFFSET ?1
+             )",
+            [i64::try_from(MAX_TRASH_ENTRIES).unwrap_or(i64::MAX)],
+        )?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    /// The records of synced deletes younger than [`TRASH_KEEP_SECS`],
+    /// newest first; older ones are removed here.
+    pub fn trash(&self, now: i64) -> Result<Vec<TrashEntry>, SidecarError> {
+        let cutoff = now.saturating_sub(TRASH_KEEP_SECS);
+        // Read first: the hub asks at every exchange.
+        let due: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_trash WHERE removed_at <= ?1)",
+            [cutoff],
+            |row| row.get(0),
+        )?;
+        if due {
+            self.conn
+                .execute("DELETE FROM sync_trash WHERE removed_at <= ?1", [cutoff])?;
+        }
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, removed_at, device, body FROM sync_trash ORDER BY id DESC")?;
+        let rows: Vec<(i64, i64, String, String)> = statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, removed_at, by, body)| {
+                Some(TrashEntry {
+                    id,
+                    removed_at,
+                    by,
+                    removed: serde_json::from_str(&body).ok()?,
+                })
+            })
+            .collect())
+    }
+
+    /// One record of a synced delete, if it is still kept.
+    pub fn trash_entry(&self, id: i64, now: i64) -> Result<Option<TrashEntry>, SidecarError> {
+        Ok(self.trash(now)?.into_iter().find(|entry| entry.id == id))
+    }
+
+    /// Drops a record, as after it was put back; true when one went.
+    pub fn remove_trash(&self, id: i64) -> Result<bool, SidecarError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM sync_trash WHERE id = ?1", [id])?
+            > 0)
     }
 
     /// Notes that a device synced and what it has taken in.
@@ -861,6 +1099,15 @@ impl Sidecar {
     }
 }
 
+/// Drops the open tabs and the answered edits of devices that are gone.
+fn forget_removed_devices(conn: &Connection) -> Result<(), SidecarError> {
+    conn.execute_batch(
+        "DELETE FROM presence WHERE device_id NOT IN (SELECT id FROM devices);
+         DELETE FROM applied_ops WHERE device_id NOT IN (SELECT id FROM devices);",
+    )?;
+    Ok(())
+}
+
 fn columns(tombstone: &Tombstone) -> (&'static str, &str, i64, i64, i64) {
     match tombstone {
         Tombstone::ForgetUrl { url, at } => ("forget_url", url.as_str(), 0, 0, *at),
@@ -932,6 +1179,92 @@ pub(crate) const VERSION_3_SCHEMA: &str = "CREATE TABLE meta (key TEXT PRIMARY K
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_4_file_gains_the_library_tables_and_stays_version_4() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let sidecar = Sidecar::open(dir.path()).unwrap();
+            sidecar.add_device("iPhone", 1).unwrap();
+            // As a build from before the library left it.
+            sidecar
+                .conn
+                .execute_batch(
+                    "DROP TABLE presence; DROP TABLE applied_ops; DROP TABLE sync_trash;",
+                )
+                .unwrap();
+        }
+        let sidecar = Sidecar::open(dir.path()).unwrap();
+        let version: i64 = sidecar
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION, "an older build still opens it");
+        for table in LIBRARY_TABLES {
+            assert_eq!(sidecar.rows(table), 0, "{table}");
+        }
+        assert_eq!(sidecar.devices().unwrap().len(), 1);
+        // A version 3 file gets them too.
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(VERSION_3_SCHEMA).unwrap();
+        let migrated = Sidecar::init(old).unwrap();
+        assert_eq!(migrated.rows("sync_trash"), 0);
+    }
+
+    #[test]
+    fn the_edit_log_and_the_records_of_deletes_are_bounded() {
+        let sidecar = Sidecar::in_memory().unwrap();
+        let phone = sidecar.add_device("iPhone", 1).unwrap().id;
+        let pad = sidecar.add_device("iPad", 2).unwrap().id;
+        sidecar
+            .record_op(&pad, "pad-op", Outcome::Applied, 0)
+            .unwrap();
+        for n in 0..MAX_APPLIED_OPS + 5 {
+            sidecar
+                .record_op(&phone, &format!("op{n}"), Outcome::Applied, n)
+                .unwrap();
+        }
+        assert_eq!(sidecar.rows("applied_ops"), MAX_APPLIED_OPS + 1);
+        assert_eq!(
+            sidecar.applied_op(&pad, "pad-op").unwrap(),
+            Some(Outcome::Applied),
+            "a busy device never pushes out another device's answers"
+        );
+        assert_eq!(
+            sidecar.applied_op(&phone, "op0").unwrap(),
+            None,
+            "the oldest went"
+        );
+        assert_eq!(
+            sidecar
+                .applied_op(&phone, &format!("op{}", MAX_APPLIED_OPS + 4))
+                .unwrap(),
+            Some(Outcome::Applied)
+        );
+        let removed = Removed::Item {
+            space: "s1".into(),
+            space_name: "Work".into(),
+            section: crate::library::Section::Pinned,
+            item: crate::library::LibItem {
+                id: "i1".into(),
+                url: "https://a.example/".into(),
+                title: "A".into(),
+                folder: None,
+            },
+        };
+        let entries = i64::try_from(MAX_TRASH_ENTRIES).unwrap() + 3;
+        for _ in 0..entries {
+            sidecar.add_trash("iPhone", &removed, 100).unwrap();
+        }
+        let kept = sidecar.trash(100).unwrap();
+        assert_eq!(kept.len(), MAX_TRASH_ENTRIES);
+        assert_eq!(kept[0].id, entries, "newest first");
+        assert!(sidecar.remove_trash(entries).unwrap());
+        assert!(!sidecar.remove_trash(entries).unwrap());
+        assert!(!sidecar.careful_deletes().unwrap());
+        sidecar.set_careful_deletes(true).unwrap();
+        assert!(sidecar.careful_deletes().unwrap());
+    }
 
     #[test]
     fn devices_pair_list_and_revoke() {

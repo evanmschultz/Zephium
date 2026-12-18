@@ -5,6 +5,7 @@
   import { tabs } from "$domain/tabs";
   import { palette, theme as appearance } from "$domain/appearance";
   import { preferences } from "$domain/preferences";
+  import { devices, devicesCopy } from "$domain/devices";
   import Button from "$shared/ui/Button";
   import Icon from "$shared/ui/Icon";
   import { onMount, untrack } from "svelte";
@@ -134,6 +135,7 @@
     deleting = true;
     deleteFailed = false;
     try {
+      await devices.noteSpaceDelete(id, owner);
       const { outcome } = await tabs.deleteSpace(id);
       if (disposed || !sameProfile()) return;
       if (outcome === "applied") onclose(true);
@@ -340,6 +342,7 @@
         <div class="confirm-text">
           <p class="confirm-title">{m.space_delete_title({ name: named })}</p>
           <p class="confirm-body">{closing(space.tabs)}</p>
+          {#if devices.shares(owner)}<p class="confirm-body">{devicesCopy.spaceSpreads}</p>{/if}
           {#if deleteFailed}<p class="editor-error" role="alert">{m.panel_action_failed()}</p>{/if}
         </div>
         <div class="editor-actions">

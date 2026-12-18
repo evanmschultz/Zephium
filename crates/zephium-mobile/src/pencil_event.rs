@@ -477,7 +477,8 @@ const pencilFeedback = Object.freeze((kind, at) => {{ if (kind !== 'snap' || !at
 const v = window.visualViewport; const ox = v ? v.pageLeft - v.offsetLeft : window.scrollX; const oy = v ? v.pageTop - v.offsetTop : window.scrollY; \
 post({{ op: 'feedback', kind: 'snap', x: at.x + ox, y: at.y + oy }}); }}); \
 const inkSurface = Object.freeze((on) => {{ post({{ op: 'ink', on: !!on }}); }}); \
-Object.defineProperty(window, 'appletHost', {{ value: Object.freeze({{ name: 'zephium', version: 1, pencil, pencilStream, pencilFeedback, inkSurface }}), \
+const door = (() => {{ try {{ const d = window.__zephiumAppletDoor; delete window.__zephiumAppletDoor; return d && typeof d === 'object' ? d : {{}}; }} catch (_) {{ return {{}}; }} }})(); \
+Object.defineProperty(window, 'appletHost', {{ value: Object.freeze(Object.assign({{}}, door, {{ name: 'zephium', version: 1, pencil, pencilStream, pencilFeedback, inkSurface }})), \
 writable: false, enumerable: false, configurable: false }}); \
 }} catch (_) {{}} }})();"
     )

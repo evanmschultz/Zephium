@@ -800,6 +800,7 @@ pub(crate) fn reseed(seed: Capabilities) {
                 };
                 let controller: &AnyObject = &view.controller;
                 let () = msg_send![controller, removeAllUserScripts];
+                super::applet_door::add_door_script(controller);
                 let () = msg_send![controller, addUserScript: &*script];
             }
         }

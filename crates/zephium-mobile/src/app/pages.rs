@@ -106,8 +106,11 @@ fn navigation_policy(
         .split_once(':')
         .map(|(scheme, _)| scheme.to_ascii_lowercase())
         .unwrap_or_default();
-    if crate::pairing::is_pairing_scheme(&scheme) {
+    if crate::pairing::is_pairing_scheme(&scheme) || crate::applet::link::is_pair_scheme(&scheme) {
         return false;
+    }
+    if scheme == crate::applet::APPLET_SCHEME {
+        return super::applet_host::admits(app, &url, &action);
     }
     if web_scheme(&scheme) {
         let web = matches!(scheme.as_str(), "http" | "https");
@@ -227,6 +230,7 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
     let policy_id = id.to_owned();
     let failed_app = app.clone();
     let failed_id = id.to_owned();
+    let door_app = app.clone();
     // What the app has learned of the pencil so far seeds the page's
     // `appletHost.pencil`.
     let support = support_script(pencil::capabilities());
@@ -234,7 +238,12 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
     // so the first load already shows in the right rect and can open dialogs.
     let built = WebViewBuilder::new()
         .with_incognito(private)
+        .with_initialization_script_for_main_only(crate::applet::calls::door_script(), true)
         .with_initialization_script_for_main_only(&support, true)
+        .with_asynchronous_custom_protocol(
+            crate::applet::APPLET_SCHEME.into(),
+            super::applet_host::scheme_handler(app.clone()),
+        )
         .with_back_forward_navigation_gestures(true)
         .with_apple_navigation_action_handler(move |url, action| {
             if url == PENCIL_TEST_URL && action.target_is_main_frame == Some(true) {
@@ -250,6 +259,7 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
             // document: what the old page asked of the pencil ends.
             if matches!(event, PageLoadEvent::Started) {
                 pencil_page::document_changed(&load_id);
+                super::applet_door::document_changed(&door_app, &load_id, &url);
             }
             if matches!(event, PageLoadEvent::Finished) {
                 let observer = PAGES
@@ -294,6 +304,7 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
     ui::enable_swipes(&web);
     pencil::attach(mtm, app, &web);
     pencil_page::attach(mtm, id, &view);
+    super::applet_door::attach(mtm, app, id, &view);
     let observer = PageObserver::new(mtm, app.clone(), id.to_owned(), private, restored, web);
     load(&view, url);
     pages.views.insert(
@@ -341,6 +352,7 @@ pub(crate) fn close(app: &AppHandle, id: String) {
     on_main(app, move |app| {
         PAGES.with_borrow_mut(|pages| {
             pencil_page::detach(&id);
+            super::applet_door::detach(app, &id);
             pages.views.remove(&id);
             place(app, pages);
         });

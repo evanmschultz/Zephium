@@ -1,5 +1,10 @@
 import moduleRoles from "./module-roles.js";
-import { architecture, primitiveArchitecture, ipcArchitecture } from "./architecture.config.js";
+import {
+  architecture,
+  primitiveArchitecture,
+  ipcArchitecture,
+  mobileIpcArchitecture,
+} from "./architecture.config.js";
 import eslint from "@eslint/js";
 import svelte from "eslint-plugin-svelte";
 import globals from "globals";
@@ -9,6 +14,7 @@ export default tseslint.config(
   {
     ignores: [
       "dist/**",
+      "dist-mobile/**",
       "dist-work-preview/**",
       "project.inlang/cache/**",
       "src/shared/i18n/**",
@@ -30,6 +36,7 @@ export default tseslint.config(
   },
   primitiveArchitecture,
   ipcArchitecture,
+  mobileIpcArchitecture,
   {
     files: ["**/*.ts", "**/*.svelte.ts"],
     languageOptions: {

@@ -1,0 +1,8 @@
+xcuserdata/
+build/
+# The build phase writes libapp.a here; xcodegen needs the folder to exist.
+Externals/*
+!Externals/.gitkeep
+# scripts/content-rules.sh writes the blocker rules here on every build.
+assets/*
+!assets/.gitkeep

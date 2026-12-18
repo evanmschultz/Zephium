@@ -1,0 +1,224 @@
+//! The Tauri app. iOS only.
+
+mod blocking;
+mod commands;
+#[cfg(debug_assertions)]
+mod debug;
+mod observer;
+mod ops;
+mod pages;
+mod scene;
+mod sync;
+mod ui;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+
+use crate::backend::{self, AppFiles, Backend, Prefs};
+use crate::contract::STATE_EVENT;
+use crate::model::{Model, SavedTabs, NEW_TAB_URL};
+use crate::schedule::Trigger;
+
+/// Label of the one window; its webview is the chrome.
+pub(crate) const MAIN_WINDOW: &str = "main";
+
+/// How long the store may take to write buffered visits when the app leaves
+/// the front.
+const FLUSH_LIMIT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(crate) struct Shared {
+    model: Mutex<Model>,
+    files: OnceLock<AppFiles>,
+    backend: OnceLock<Arc<Backend>>,
+    /// The tabs last written to disk, so an unchanged list is not written.
+    saved: Mutex<Option<SavedTabs>>,
+    pub(crate) sync: sync::SyncControl,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while holding a lock leaves plain data; keep serving it.
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+impl Shared {
+    pub(crate) fn model(&self) -> MutexGuard<'_, Model> {
+        lock(&self.model)
+    }
+
+    pub(crate) fn files(&self) -> Option<&AppFiles> {
+        self.files.get()
+    }
+
+    /// History, once it has opened.
+    pub(crate) fn backend(&self) -> Option<Arc<Backend>> {
+        self.backend.get().cloned()
+    }
+
+    pub(crate) fn prefs(&self) -> Prefs {
+        let model = self.model();
+        Prefs {
+            settings: model.settings,
+            sync_enabled: model.sync.enabled,
+        }
+    }
+
+    fn save_tabs(&self, tabs: SavedTabs) {
+        let mut saved = lock(&self.saved);
+        if saved.as_ref() == Some(&tabs) {
+            return;
+        }
+        let Some(files) = self.files() else {
+            return;
+        };
+        match files.save_tabs(&tabs) {
+            Ok(()) => *saved = Some(tabs),
+            Err(error) => eprintln!("zephium-mobile: tabs not saved: {error}"),
+        }
+    }
+}
+
+/// Sends the whole state to the chrome and keeps the tab list on disk.
+pub(crate) fn emit_state(app: &AppHandle) {
+    let shared = app.state::<Shared>();
+    let (state, tabs) = {
+        let model = shared.model();
+        (model.snapshot(), model.saved_tabs())
+    };
+    shared.save_tabs(tabs);
+    if let Err(error) = app.emit(STATE_EVENT, state) {
+        eprintln!("zephium-mobile: state event not sent: {error}");
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let built = tauri::Builder::default()
+        .manage(Shared::default())
+        .invoke_handler(tauri::generate_handler![
+            commands::mobile_bootstrap,
+            commands::tab_open,
+            commands::tab_close,
+            commands::tab_activate,
+            commands::tab_navigate,
+            commands::tab_back,
+            commands::tab_forward,
+            commands::tab_reload,
+            commands::tab_stop,
+            commands::tab_share,
+            commands::tab_find,
+            commands::chrome_set_layout,
+            commands::history_search,
+            commands::history_page,
+            commands::history_forget,
+            commands::history_clear,
+            commands::sync_pair,
+            commands::sync_unpair,
+            commands::sync_now,
+            commands::sync_set_enabled,
+            commands::mac_session,
+            commands::settings_set,
+        ])
+        .setup(|app| setup(app.handle()).map_err(|error| error.into()))
+        .build(tauri::generate_context!());
+    match built {
+        Ok(app) => app.run(on_event),
+        Err(error) => eprintln!("zephium-mobile: the app did not start: {error}"),
+    }
+}
+
+fn setup(app: &AppHandle) -> Result<(), String> {
+    let dir: PathBuf = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("no data folder: {error}"))?;
+    crate::files::create_private_dir(&dir).map_err(|error| format!("data folder: {error}"))?;
+    let files = AppFiles::new(&dir);
+    let prefs = files.load_prefs();
+    let saved = files.load_tabs();
+    let link = files.link();
+    let shared = app.state::<Shared>();
+    {
+        let mut model = shared.model();
+        model.settings = prefs.settings;
+        model.sync = backend::sync_status(link.as_ref(), prefs.sync_enabled, None, None);
+        model.restore(saved.clone());
+        if model.active_id().is_none() {
+            model.open(NEW_TAB_URL, false).map_err(|e| e.to_string())?;
+        }
+    }
+    *lock(&shared.saved) = Some(saved);
+    let _ = shared.files.set(files);
+    shared.sync.foreground(true);
+    sync::start(app);
+
+    let opening = app.clone();
+    std::thread::Builder::new()
+        .name("zephium-history-open".into())
+        .spawn(move || open_history(&opening, &dir))
+        .map_err(|error| format!("history thread: {error}"))?;
+
+    pages::set_blocking(app, prefs.settings.content_blocking);
+    blocking::start(app);
+    #[cfg(debug_assertions)]
+    debug::start(app);
+    Ok(())
+}
+
+fn open_history(app: &AppHandle, dir: &std::path::Path) {
+    match Backend::open(dir) {
+        Ok(opened) => {
+            let shared = app.state::<Shared>();
+            let opened = Arc::new(opened);
+            if let Some(link) = shared.files().and_then(AppFiles::link) {
+                shared.model().sync.last_sync_at = opened.last_sync_at(&link);
+            }
+            let _ = shared.backend.set(opened);
+            emit_state(app);
+            shared.sync.trigger(Trigger::Launch);
+        }
+        Err(error) => eprintln!("zephium-mobile: history is not available: {error}"),
+    }
+}
+
+fn on_event(app: &AppHandle, event: RunEvent) {
+    let event = match event {
+        RunEvent::WindowEvent { event, .. } => event,
+        RunEvent::SceneRequested { scene, .. } => {
+            scene::adopt(app, &*scene);
+            return;
+        }
+        _ => return,
+    };
+    let shared = app.state::<Shared>();
+    match event {
+        WindowEvent::Focused(true) => {
+            shared.sync.foreground(true);
+            shared.sync.trigger(Trigger::Foreground);
+        }
+        WindowEvent::Focused(false) => {
+            shared.sync.foreground(false);
+            // The app may be suspended next: write buffered visits and sync
+            // them inside a background task, which iOS lets finish.
+            let Some(backend) = shared.backend() else {
+                return;
+            };
+            let task = scene::begin_background_task();
+            let leaving = app.clone();
+            let spawned = std::thread::Builder::new()
+                .name("zephium-leaving".into())
+                .spawn(move || {
+                    backend.flush(Instant::now() + FLUSH_LIMIT);
+                    sync::run_leaving(&leaving, &backend);
+                    pages::on_main(&leaving, move |_| scene::end_background_task(task));
+                });
+            if spawned.is_err() {
+                scene::end_background_task(task);
+            }
+        }
+        _ => {}
+    }
+}

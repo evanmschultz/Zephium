@@ -1,0 +1,11 @@
+#!/bin/sh
+# swift-rs (the crate that builds Tauri's Swift package for iOS) passes the iOS
+# SDK and target through `-Xswiftc`. SwiftPM's default `swiftbuild` engine
+# (Swift 6.4, Xcode 27) appends the macOS host SDK after them, so the package
+# is compiled for macOS and fails. The native build system honours the flags.
+# iOS builds put this folder first on PATH; everything else passes through.
+if [ "$1" = "build" ]; then
+  shift
+  exec xcrun swift build --build-system native "$@"
+fi
+exec xcrun swift "$@"

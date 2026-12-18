@@ -1,0 +1,125 @@
+name: Mobile
+
+# The iPhone and iPad app (crates/zephium-mobile). CI proves the Rust side
+# compiles for iOS and, in a second job, that the unsigned simulator app
+# builds. Signing and TestFlight upload run on the owner's Mac
+# (crates/zephium-mobile/scripts/testflight.sh), never here.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/mobile.yml
+      - crates/zephium-mobile/**
+      - crates/zephium-sync/**
+      - crates/zephium-store/**
+      - crates/zephium-core/**
+      - frame/mobile.html
+      - frame/vite.mobile.config.ts
+      - frame/src/entries/mobile.ts
+      - frame/src/app/mobile/**
+      - vendor/**
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+  pull_request:
+    paths:
+      - .github/workflows/mobile.yml
+      - crates/zephium-mobile/**
+      - crates/zephium-sync/**
+      - crates/zephium-store/**
+      - crates/zephium-core/**
+      - frame/mobile.html
+      - frame/vite.mobile.config.ts
+      - frame/src/entries/mobile.ts
+      - frame/src/app/mobile/**
+      - vendor/**
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-ios:
+    name: Rust (iOS)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: rustup toolchain install --profile minimal --target aarch64-apple-ios-sim --target aarch64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mobile-ios
+      - run: pnpm install --frozen-lockfile
+      # tauri-build embeds the chrome at compile time, so it must exist first.
+      - name: Build the mobile chrome
+        run: sh crates/zephium-mobile/scripts/build-chrome.sh
+      # The Tauri Swift package needs the swift shim in crates/zephium-mobile/tools.
+      - name: Check the app for the simulator and the device
+        run: |
+          set -euo pipefail
+          export PATH="${PWD}/crates/zephium-mobile/tools:${PATH}"
+          cargo check -p zephium-mobile --locked --target aarch64-apple-ios-sim
+          cargo check -p zephium-mobile --locked --target aarch64-apple-ios
+      - name: Clippy for iOS
+        run: |
+          set -euo pipefail
+          export PATH="${PWD}/crates/zephium-mobile/tools:${PATH}"
+          cargo clippy -p zephium-mobile --all-targets --locked --target aarch64-apple-ios-sim --no-deps -- -D warnings
+
+  # The runner needs an Xcode whose iOS SDK builds the project; the project
+  # was made with Xcode 27.3. Until a hosted image with that Xcode is proven,
+  # this job reports but does not block.
+  simulator-app:
+    name: Simulator app (unsigned)
+    runs-on: macos-26
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: rustup toolchain install --profile minimal --target aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mobile-simulator
+      - run: pnpm install --frozen-lockfile
+      - name: Show the Xcode and SDKs
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+      # The project's Rust build phase builds the chrome, the content rules
+      # and the static library.
+      - name: Build the unsigned simulator app
+        working-directory: crates/zephium-mobile/gen/apple
+        run: >-
+          xcodebuild
+          -project zephium-mobile.xcodeproj
+          -scheme zephium-mobile_iOS
+          -configuration debug
+          -sdk iphonesimulator
+          -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath "${RUNNER_TEMP}/derived"
+          CODE_SIGNING_ALLOWED=NO
+          build

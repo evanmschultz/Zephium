@@ -1,0 +1,22 @@
+//! Zephium for iPhone and iPad.
+//!
+//! The chrome is the Tauri webview (Svelte, built from `frame/`). Each tab is
+//! a raw wry child WKWebView placed over the chrome in the rect the chrome
+//! reports; remote pages never get the Tauri IPC bridge.
+//!
+//! Desktop hosts compile only the pure modules below, so the workspace's
+//! clippy and tests stay green on macOS and Windows.
+
+pub mod backend;
+pub mod contract;
+pub mod files;
+pub mod input;
+pub mod layout;
+pub mod model;
+pub mod schedule;
+
+#[cfg(target_os = "ios")]
+mod app;
+
+#[cfg(target_os = "ios")]
+pub use app::run;

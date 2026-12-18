@@ -7801,6 +7801,7 @@ dependencies = [
  "zephium-ipc",
  "zephium-notes",
  "zephium-store",
+ "zephium-sync",
  "zephium-voice",
  "zephium-webext",
  "zephium-webext-macos",
@@ -7928,6 +7929,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "zephium-mobile"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-ui-kit",
+ "objc2-web-kit",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tempfile",
+ "thiserror 2.0.18",
+ "url",
+ "wry",
+ "zephium-core",
+ "zephium-store",
+ "zephium-sync",
+]
+
+[[package]]
 name = "zephium-notes"
 version = "0.1.0"
 dependencies = [
@@ -8000,6 +8025,24 @@ dependencies = [
  "zephium-agentic",
  "zephium-core",
  "zephium-private-fs",
+]
+
+[[package]]
+name = "zephium-sync"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "url",
+ "zephium-core",
+ "zephium-store",
+ "zeroize",
 ]
 
 [[package]]

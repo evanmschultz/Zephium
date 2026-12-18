@@ -62,14 +62,18 @@ pub enum NavKind {
 
 /// Whether a page view may load applet address `url`: only a paired applet,
 /// only in a main frame (or a frame of that same applet), and only when the
-/// app loads it, the applet itself navigates, or history steps back to it. A
-/// web page cannot send a tab to an applet, nor frame one.
+/// app loads it (`expected`: the view's [`TabApplets::is_expected`]), the
+/// applet itself navigates, or history steps back to it. A web page cannot
+/// send a tab to an applet, nor frame one. The app's load is never judged by
+/// its source frame: a page with an opaque origin (one sandboxed by its own
+/// CSP) reads as blank there.
 pub fn admits_navigation(
     url: &str,
     paired: impl Fn(&str) -> bool,
     main_frame: Option<bool>,
     kind: NavKind,
     source: Option<(&str, &str, bool)>,
+    expected: bool,
 ) -> bool {
     let Some(name) = applet_name_of(url) else {
         return false;
@@ -80,16 +84,58 @@ pub fn admits_navigation(
     let from_itself = source.is_some_and(|(scheme, host, _)| {
         scheme.eq_ignore_ascii_case(APPLET_SCHEME) && host == name
     });
-    // The app's own load comes from no frame, or from the tab's blank main
-    // frame; a frame with an opaque origin (a sandboxed frame) also reads as
-    // blank, so only a main frame counts.
-    let from_app = source.is_none_or(|(scheme, _, main)| {
-        main && (scheme.is_empty() || scheme.eq_ignore_ascii_case("about"))
-    });
     match main_frame {
-        Some(true) => from_itself || from_app || kind == NavKind::History,
+        Some(true) => from_itself || expected || kind == NavKind::History,
         Some(false) => from_itself,
         None => false,
+    }
+}
+
+/// What one tab's page view knows of applets, to judge its navigations and
+/// its `applet:` requests.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TabApplets {
+    /// The applet the view's committed document is, if it is one.
+    shown: Option<String>,
+    /// An applet address the app itself loads in the view, until the next
+    /// document commits.
+    expected: Option<String>,
+    /// The applet a main-frame navigation was admitted to, until the next
+    /// document commits.
+    loading: Option<String>,
+}
+
+impl TabApplets {
+    pub fn shown(&self) -> Option<&str> {
+        self.shown.as_deref()
+    }
+
+    /// The app is about to load `url` in the view.
+    pub fn expect(&mut self, url: &str) {
+        self.expected = is_applet_url(url).then(|| url.to_owned());
+    }
+
+    pub fn is_expected(&self, url: &str) -> bool {
+        self.expected.as_deref() == Some(url)
+    }
+
+    /// A main-frame navigation to `url` was admitted.
+    pub fn admitted(&mut self, url: &str) {
+        self.loading = applet_name_of(url);
+    }
+
+    /// The view committed a new main-frame document at `url`.
+    pub fn committed(&mut self, url: &str) {
+        self.shown = applet_name_of(url);
+        self.expected = None;
+        self.loading = None;
+    }
+
+    /// Whether the view may get applet `name`'s files: its document is
+    /// that applet, or is about to be. A web page's request is refused, so
+    /// it can neither probe which applets are paired nor start a fetch.
+    pub fn serves(&self, name: &str) -> bool {
+        self.shown.as_deref() == Some(name) || self.loading.as_deref() == Some(name)
     }
 }
 
@@ -177,8 +223,9 @@ mod tests {
             NavKind,
             Option<(&'a str, &'a str, bool)>,
             bool,
+            bool,
         );
-        let cases: [Case<'_>; 12] = [
+        let cases: [Case<'_>; 15] = [
             (
                 "the app's own load",
                 url,
@@ -186,14 +233,43 @@ mod tests {
                 NavKind::Page,
                 None,
                 true,
+                true,
             ),
             (
-                "from a blank tab",
+                "the app's own load from a blank tab",
                 url,
                 Some(true),
                 NavKind::Page,
                 Some(("about", "", true)),
                 true,
+                true,
+            ),
+            (
+                "a page with an opaque origin in the main frame",
+                url,
+                Some(true),
+                NavKind::Page,
+                Some(("", "", true)),
+                false,
+                false,
+            ),
+            (
+                "a blank main frame the app did not load into",
+                url,
+                Some(true),
+                NavKind::Page,
+                Some(("about", "", true)),
+                false,
+                false,
+            ),
+            (
+                "no source the app did not load",
+                url,
+                Some(true),
+                NavKind::Page,
+                None,
+                false,
+                false,
             ),
             (
                 "a sandboxed frame of a page",
@@ -202,6 +278,7 @@ mod tests {
                 NavKind::Page,
                 Some(("", "", false)),
                 false,
+                false,
             ),
             (
                 "a link inside the applet",
@@ -209,6 +286,7 @@ mod tests {
                 Some(true),
                 NavKind::Page,
                 Some(("applet", "lara", false)),
+                false,
                 true,
             ),
             (
@@ -217,6 +295,7 @@ mod tests {
                 Some(false),
                 NavKind::Page,
                 Some(("applet", "lara", false)),
+                false,
                 true,
             ),
             (
@@ -225,6 +304,7 @@ mod tests {
                 Some(true),
                 NavKind::History,
                 Some(("https", "evil.example", true)),
+                false,
                 true,
             ),
             (
@@ -234,13 +314,15 @@ mod tests {
                 NavKind::Page,
                 Some(("https", "evil.example", true)),
                 false,
+                false,
             ),
             (
-                "a web page's frame",
+                "a web page's frame, even at an address the app loads",
                 url,
                 Some(false),
                 NavKind::Page,
                 Some(("https", "evil.example", true)),
+                true,
                 false,
             ),
             (
@@ -250,14 +332,16 @@ mod tests {
                 NavKind::Page,
                 Some(("applet", "other", false)),
                 false,
+                false,
             ),
-            ("a new window", url, None, NavKind::Page, None, false),
+            ("a new window", url, None, NavKind::Page, None, true, false),
             (
                 "not paired",
                 "applet://other/",
                 Some(true),
                 NavKind::Page,
                 None,
+                true,
                 false,
             ),
             (
@@ -266,16 +350,43 @@ mod tests {
                 Some(true),
                 NavKind::Page,
                 None,
+                true,
                 false,
             ),
         ];
-        for (name, url, main, kind, source, want) in cases {
+        for (name, url, main, kind, source, expected, want) in cases {
             assert_eq!(
-                admits_navigation(url, paired, main, kind, source),
+                admits_navigation(url, paired, main, kind, source, expected),
                 want,
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_tab_gets_an_applet_s_files_only_while_it_shows_or_opens_it() {
+        let mut tab = TabApplets::default();
+        assert!(!tab.serves("lara"));
+        // A web page in the tab asks for an applet's file: refused.
+        tab.committed("https://evil.example/");
+        assert!(!tab.serves("lara") && tab.shown().is_none());
+        // The app opens the applet: its address is expected, then admitted.
+        tab.expect("applet://lara/");
+        assert!(tab.is_expected("applet://lara/"));
+        assert!(!tab.is_expected("applet://lara/other.html"));
+        assert!(!tab.serves("lara"));
+        tab.admitted("applet://lara/");
+        assert!(tab.serves("lara") && !tab.serves("other"));
+        tab.committed("applet://lara/");
+        assert_eq!(tab.shown(), Some("lara"));
+        assert!(tab.serves("lara") && !tab.is_expected("applet://lara/"));
+        // The tab goes to a web page: that page gets nothing of lara.
+        tab.committed("https://evil.example/");
+        assert!(!tab.serves("lara"));
+        // A load of a web address replaces an expected applet address.
+        tab.expect("applet://lara/");
+        tab.expect("https://example.com/");
+        assert!(!tab.is_expected("applet://lara/"));
     }
 
     #[test]

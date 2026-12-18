@@ -398,9 +398,93 @@ fn an_entry_the_server_refuses_is_kept_and_does_not_block_the_rest() {
     let (result, status) = sync::round_and_record(&store, &a, &server, &clock);
     result.unwrap();
     assert_eq!(status.refused_entries, 1);
+    // A sync the person asks for, or a new applet version, gives it another
+    // chance: the server is asked again, and refuses it again here.
+    assert_eq!(store.lock().unwrap().retry_refused().unwrap(), 1);
+    let (result, status) = sync::round_and_record(&store, &a, &server, &clock);
+    assert!(matches!(
+        result.unwrap_err(),
+        SyncError::EntriesRefused { count: 1, .. }
+    ));
+    assert_eq!((status.pending_entries, status.refused_entries), (1, 1));
     // A new pairing gives it another chance.
     store.lock().unwrap().repair(&a.device).unwrap();
     assert_eq!(store.lock().unwrap().status().unwrap().refused_entries, 0);
+}
+
+#[test]
+fn entries_left_by_an_unfinished_re_pair_still_send() {
+    // The registry took the new device, then the app ended before the store
+    // took over the old device's entries: more than one batch of them.
+    let server = FakeServer::new();
+    let a = super::link::tests::sample();
+    let clock = Fixed(u64::try_from(server.now_s()).unwrap() * 1000);
+    let dir = tempfile::tempdir().unwrap();
+    let store = device(dir.path(), &a);
+    let old = "MDEyMzQ1Njc4OWFiY2RlZg";
+    for n in 0..(super::wire::MAX_PUSH_ENTRIES + 3) {
+        store
+            .lock()
+            .unwrap()
+            .append(old, 1, "stroke.add", &json!({"n": n}), None)
+            .unwrap();
+    }
+    let last = store
+        .lock()
+        .unwrap()
+        .append(&a.device, 1, "stroke.add", &json!({"n": "new"}), None)
+        .unwrap();
+    let report = sync::round(&store, &a, &server, &clock).unwrap();
+    assert_eq!(report.pushed, super::wire::MAX_PUSH_ENTRIES + 4);
+    assert_eq!(pending(&store), 0);
+    let log = server.log();
+    assert!(log.iter().all(|e| e.device == a.device));
+    assert!(log.iter().any(|e| e.id == last.id));
+}
+
+#[test]
+fn a_pull_after_the_server_log_was_replaced_starts_over() {
+    let server = FakeServer::new();
+    let a = super::link::tests::sample();
+    let b = second_device();
+    server.add_device(&b);
+    let clock = Fixed(u64::try_from(server.now_s()).unwrap() * 1000);
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let store_a = device(dir_a.path(), &a);
+    for n in 0..3 {
+        store_a
+            .lock()
+            .unwrap()
+            .append(&a.device, 1, "zephium.e2e", &json!(n), None)
+            .unwrap();
+    }
+    sync::round(&store_a, &a, &server, &clock).unwrap();
+    let store_b = device(dir_b.path(), &b);
+    assert_eq!(
+        sync::round(&store_b, &b, &server, &clock).unwrap().pulled,
+        3
+    );
+    assert_eq!(store_b.lock().unwrap().cursor(), "1.3");
+    // The server's log is restored from an older copy, plus one new entry.
+    let mut log = server.log();
+    log.truncate(1);
+    let newer = super::wire::Entry {
+        id: "0f8fad5b-d9cb-469f-a165-70867728950e".into(),
+        device: a.device.clone(),
+        seq: 9,
+        time: 1,
+        kind: "zephium.e2e".into(),
+        payload: json!("newer"),
+    };
+    log.push(newer.clone());
+    server.replace_log(log);
+    let report = sync::round(&store_b, &b, &server, &clock).unwrap();
+    assert_eq!(report.pulled, 1);
+    assert_eq!(store_b.lock().unwrap().cursor(), "1.2");
+    let page = store_b.lock().unwrap().since(0, 10, usize::MAX).unwrap();
+    assert_eq!(page.entries.len(), 4);
+    assert!(page.entries.iter().any(|e| e.entry.id == newer.id));
 }
 
 /// The same story against a real lara-server on this machine's loopback.

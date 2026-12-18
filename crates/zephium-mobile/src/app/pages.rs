@@ -98,6 +98,7 @@ pub(crate) fn open_external(url: &str) {
 /// except a pairing link: a page must not open the app's own pairing dialog.
 fn navigation_policy(
     app: &AppHandle,
+    id: &str,
     private: bool,
     url: String,
     action: AppleNavigationAction,
@@ -110,7 +111,7 @@ fn navigation_policy(
         return false;
     }
     if scheme == crate::applet::APPLET_SCHEME {
-        return super::applet_host::admits(app, &url, &action);
+        return super::applet_host::admits(app, id, &url, &action);
     }
     if web_scheme(&scheme) {
         let web = matches!(scheme.as_str(), "http" | "https");
@@ -146,7 +147,7 @@ fn test_page_policy(app: &AppHandle, id: &str, action: &AppleNavigationAction) -
             on_main(app, move |_| {
                 PAGES.with_borrow(|pages| {
                     if let Some(page) = pages.views.get(&id) {
-                        load(&page.view, PENCIL_TEST_URL);
+                        load(&page.view, &id, PENCIL_TEST_URL);
                     }
                 });
             });
@@ -194,9 +195,12 @@ fn slot(root: &objc2_ui_kit::UIView, layout: Option<Layout>) -> Option<CGRect> {
     })
 }
 
-/// Loads `url` in `view`. The Pencil test page comes from the app itself,
-/// under its own address, so it reloads and restores like any page.
-fn load(view: &wry::WebView, url: &str) {
+/// Loads `url` in tab `id`'s `view`. The Pencil test page comes from the app
+/// itself, under its own address, so it reloads and restores like any page.
+/// An applet address loaded here is the app's own load, so its navigation
+/// is admitted (`applet_door::expect_load`).
+fn load(view: &wry::WebView, id: &str, url: &str) {
+    super::applet_door::expect_load(id, url);
     if url != PENCIL_TEST_URL {
         if let Err(error) = view.load_url(url) {
             eprintln!("zephium-mobile: page not loaded: {error}");
@@ -242,14 +246,14 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
         .with_initialization_script_for_main_only(&support, true)
         .with_asynchronous_custom_protocol(
             crate::applet::APPLET_SCHEME.into(),
-            super::applet_host::scheme_handler(app.clone()),
+            super::applet_host::scheme_handler(app.clone(), id.to_owned()),
         )
         .with_back_forward_navigation_gestures(true)
         .with_apple_navigation_action_handler(move |url, action| {
             if url == PENCIL_TEST_URL && action.target_is_main_frame == Some(true) {
                 return test_page_policy(&policy_app, &policy_id, &action);
             }
-            navigation_policy(&policy_app, private, url, action)
+            navigation_policy(&policy_app, &policy_id, private, url, action)
         })
         .with_navigation_failure_handler(move |_, failure, _| {
             load_failed(&failed_app, &failed_id, failure);
@@ -306,7 +310,7 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
     pencil_page::attach(mtm, id, &view);
     super::applet_door::attach(mtm, app, id, &view);
     let observer = PageObserver::new(mtm, app.clone(), id.to_owned(), private, restored, web);
-    load(&view, url);
+    load(&view, id, url);
     pages.views.insert(
         id.to_owned(),
         Page {
@@ -378,7 +382,7 @@ pub(crate) fn navigate(app: &AppHandle, id: String, url: String) {
     on_main(app, move |app| {
         PAGES.with_borrow_mut(|pages| {
             if let Some(page) = pages.views.get(&id) {
-                load(&page.view, &url);
+                load(&page.view, &id, &url);
             }
             place(app, pages);
         });

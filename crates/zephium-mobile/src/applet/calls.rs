@@ -13,9 +13,12 @@
 //! - `request({method, path, headers?, body?})` → `{status, headers, body}`,
 //!   only to the applet's own server, only under `/api/`.
 //!
-//! Each call posts one JSON message `{id, op, args}` to the page view's
+//! Each call posts one JSON message `{id, doc, op, args}` to the page view's
 //! [`DOOR_HANDLER`]; the host answers by running [`settle_script`], which
-//! resolves or rejects the call's promise. Messages are untrusted: bounded,
+//! resolves or rejects the call's promise. `doc` is a random token each
+//! document makes for itself: ids start at 1 in every document, so a late
+//! reply meant for an earlier document of the same applet must not settle
+//! a call of this one. Messages are untrusted: bounded,
 //! parsed strictly, rate limited, and accepted only from the applet's own
 //! main frame (checked natively).
 
@@ -98,6 +101,7 @@ pub struct ApiRequest {
 #[serde(deny_unknown_fields)]
 struct Envelope {
     id: u32,
+    doc: String,
     op: String,
     #[serde(default)]
     args: Value,
@@ -180,9 +184,18 @@ fn api_request(a: RequestArgs) -> Result<ApiRequest, String> {
     let plain = path
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?%".contains(&b));
+    // A server reads `%2e` as `.` and may read `%2f` or `%5c` as a
+    // separator, so in the path (not the query) they could step out of /api/.
+    let route = path
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let encoded_step = ["%2e", "%2f", "%5c"].iter().any(|e| route.contains(e));
     if !path.starts_with("/api/")
         || path.len() > MAX_API_PATH
         || !plain
+        || encoded_step
         || path.contains("..")
         || path.contains("//")
     {
@@ -217,13 +230,32 @@ fn api_request(a: RequestArgs) -> Result<ApiRequest, String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dropped;
 
-/// Reads one message: the id and the call, or why the call is refused.
-pub fn parse(text: &str) -> Result<(u32, Result<Call, String>), Dropped> {
+/// The promise a reply settles: the document's own token and the call's id
+/// in that document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallId {
+    pub doc: String,
+    pub id: u32,
+}
+
+/// A document token as the door script makes it: 32 lower-case hex digits.
+fn is_doc_token(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Reads one message: its id and the call, or why the call is refused.
+pub fn parse(text: &str) -> Result<(CallId, Result<Call, String>), Dropped> {
     if text.len() > MAX_MESSAGE_BYTES {
         return Err(Dropped);
     }
     let envelope: Envelope = serde_json::from_str(text).map_err(|_| Dropped)?;
-    let id = envelope.id;
+    if !is_doc_token(&envelope.doc) {
+        return Err(Dropped);
+    }
+    let id = CallId {
+        doc: envelope.doc,
+        id: envelope.id,
+    };
     if envelope.op != "blobs.put" && text.len() > MAX_SMALL_MESSAGE_BYTES {
         return Ok((id, Err("the call is too large".into())));
     }
@@ -290,13 +322,15 @@ pub fn parse(text: &str) -> Result<(u32, Result<Call, String>), Dropped> {
     Ok((id, call))
 }
 
-/// The script that settles call `id` in the page.
-pub fn settle_script(id: u32, result: &Result<Value, String>) -> String {
+/// The script that settles call `call` in the page; a document other than
+/// the one that made the call ignores it.
+pub fn settle_script(call: &CallId, result: &Result<Value, String>) -> String {
     let (ok, value) = match result {
         Ok(value) => (true, value.to_string()),
         Err(error) => (false, Value::String(error.clone()).to_string()),
     };
-    format!("(() => {{ if (location.protocol === 'applet:' && typeof window.{SETTLE} === 'function') window.{SETTLE}({id}, {ok}, {value}); }})(); void 0;")
+    let (doc, id) = (Value::String(call.doc.clone()), call.id);
+    format!("(() => {{ if (location.protocol === 'applet:' && typeof window.{SETTLE} === 'function') window.{SETTLE}({doc}, {id}, {ok}, {value}); }})(); void 0;")
 }
 
 /// The script that fires [`SYNC_EVENT`] with `detail` in the page.
@@ -409,13 +443,14 @@ if (location.protocol !== 'applet:' || window.top !== window) return; \
 let port = null; try {{ port = window.webkit.messageHandlers.{DOOR_HANDLER} || null; }} catch (_) {{}} \
 if (!port) return; \
 const waiting = new Map(); let next = 1; \
+const doc = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join(''); \
 const call = (op, args) => new Promise((resolve, reject) => {{ \
 if (waiting.size >= 256) {{ reject(new Error('too many host calls are waiting')); return; }} \
 const id = next; next = next >= 2147483647 ? 1 : next + 1; let text; \
-try {{ text = JSON.stringify({{ id, op, args: args === undefined ? {{}} : args }}); }} catch (e) {{ reject(e); return; }} \
+try {{ text = JSON.stringify({{ id, doc, op, args: args === undefined ? {{}} : args }}); }} catch (e) {{ reject(e); return; }} \
 waiting.set(id, {{ resolve, reject }}); \
 try {{ port.postMessage(text); }} catch (e) {{ waiting.delete(id); reject(e); }} }}); \
-Object.defineProperty(window, '{SETTLE}', {{ value: (id, ok, value) => {{ const w = waiting.get(id); if (!w) return; waiting.delete(id); \
+Object.defineProperty(window, '{SETTLE}', {{ value: (from, id, ok, value) => {{ if (from !== doc) return; const w = waiting.get(id); if (!w) return; waiting.delete(id); \
 if (ok) w.resolve(value); else w.reject(new Error(String(value))); }}, writable: false, enumerable: false, configurable: false }}); \
 const b64 = (bytes) => {{ let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); }}; \
 const unb64 = (text) => {{ const s = atob(text); const out = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i); return out; }}; \
@@ -443,11 +478,13 @@ mod tests {
         parse(text).expect("an id").1
     }
 
+    const DOC: &str = "0123456789abcdef0123456789abcdef";
+
     #[test]
     fn each_call_parses() {
         let cases: Vec<(&str, Call)> = vec![
             (
-                r#"{"id":1,"op":"log.append","args":{"kind":"note.text","payload":{"a":1}}}"#,
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"log.append","args":{"kind":"note.text","payload":{"a":1}}}"#,
                 Call::Append {
                     kind: "note.text".into(),
                     payload: json!({"a":1}),
@@ -455,48 +492,54 @@ mod tests {
                 },
             ),
             (
-                r#"{"id":2,"op":"log.since","args":{"after":5}}"#,
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":2,"op":"log.since","args":{"after":5}}"#,
                 Call::Since {
                     after: 5,
                     limit: 200,
                 },
             ),
             (
-                r#"{"id":2,"op":"log.since","args":{"after":-5,"limit":9999}}"#,
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":2,"op":"log.since","args":{"after":-5,"limit":9999}}"#,
                 Call::Since {
                     after: 0,
                     limit: 500,
                 },
             ),
             (
-                r#"{"id":3,"op":"blobs.put","args":{"data":"aGk="}}"#,
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":3,"op":"blobs.put","args":{"data":"aGk="}}"#,
                 Call::BlobPut {
                     bytes: b"hi".to_vec(),
                 },
             ),
             (
-                r#"{"id":4,"op":"blobs.get","args":{"hash":"ab"}}"#,
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":4,"op":"blobs.get","args":{"hash":"ab"}}"#,
                 Call::BlobGet { hash: "ab".into() },
             ),
             (
-                r#"{"id":5,"op":"kv.get","args":{"key":"k"}}"#,
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":5,"op":"kv.get","args":{"key":"k"}}"#,
                 Call::KvGet { key: "k".into() },
             ),
             (
-                r#"{"id":6,"op":"kv.set","args":{"key":"k","value":[1]}}"#,
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":6,"op":"kv.set","args":{"key":"k","value":[1]}}"#,
                 Call::KvSet {
                     key: "k".into(),
                     value: json!([1]),
                 },
             ),
             (
-                r#"{"id":7,"op":"kv.delete","args":{"key":"k"}}"#,
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":7,"op":"kv.delete","args":{"key":"k"}}"#,
                 Call::KvDelete { key: "k".into() },
             ),
-            (r#"{"id":8,"op":"sync.status","args":{}}"#, Call::SyncStatus),
-            (r#"{"id":9,"op":"sync.now"}"#, Call::SyncNow),
             (
-                r#"{"id":10,"op":"request","args":{"method":"post","path":"/api/pages","headers":{"Content-Type":"application/json"},"body":"{}"}}"#,
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":8,"op":"sync.status","args":{}}"#,
+                Call::SyncStatus,
+            ),
+            (
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":9,"op":"sync.now"}"#,
+                Call::SyncNow,
+            ),
+            (
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":10,"op":"request","args":{"method":"post","path":"/api/pages","headers":{"Content-Type":"application/json"},"body":"{}"}}"#,
                 Call::Request(ApiRequest {
                     method: "POST".into(),
                     path: "/api/pages".into(),
@@ -517,34 +560,47 @@ mod tests {
             "null",
             "[]",
             r#"{"op":"sync.now"}"#,
-            r#"{"id":-1,"op":"sync.now"}"#,
-            r#"{"id":1,"op":"sync.now","x":1}"#,
+            r#"{"id":1,"op":"sync.now"}"#,
+            r#"{"id":1,"doc":"0123","op":"sync.now"}"#,
+            r#"{"id":1,"doc":"0123456789ABCDEF0123456789ABCDEF","op":"sync.now"}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":-1,"op":"sync.now"}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"sync.now","x":1}"#,
         ] {
             assert_eq!(parse(text), Err(Dropped), "{text}");
         }
         let refused = [
-            r#"{"id":1,"op":"navigate","args":{}}"#,
-            r#"{"id":1,"op":"log.append","args":{"kind":"a"}}"#,
-            r#"{"id":1,"op":"log.append","args":{"kind":"a","payload":1,"time":5}}"#,
-            r#"{"id":1,"op":"sync.now","args":{"x":1}}"#,
-            r#"{"id":1,"op":"blobs.put","args":{"data":"***"}}"#,
-            r#"{"id":1,"op":"request","args":{"method":"GET","path":"https://evil.example/api/x"}}"#,
-            r#"{"id":1,"op":"request","args":{"method":"GET","path":"/sync/push"}}"#,
-            r#"{"id":1,"op":"request","args":{"method":"GET","path":"/api/../sync/push"}}"#,
-            r#"{"id":1,"op":"request","args":{"method":"GET","path":"//evil.example/api/"}}"#,
-            r#"{"id":1,"op":"request","args":{"method":"GET","path":"/api/x y"}}"#,
-            r#"{"id":1,"op":"request","args":{"method":"CONNECT","path":"/api/x"}}"#,
-            r#"{"id":1,"op":"request","args":{"method":"GET","path":"/api/x","headers":{"x-zs-sig":"a"}}}"#,
-            r#"{"id":1,"op":"request","args":{"method":"GET","path":"/api/x","headers":{"cookie":"a"}}}"#,
-            r#"{"id":1,"op":"request","args":{"method":"GET","path":"/api/x","headers":{"accept":"a\r\nx: y"}}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"navigate","args":{}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"log.append","args":{"kind":"a"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"log.append","args":{"kind":"a","payload":1,"time":5}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"sync.now","args":{"x":1}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"blobs.put","args":{"data":"***"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"https://evil.example/api/x"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"/sync/push"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"/api/../sync/push"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"/api/%2e%2e/sync/push"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"/api/%2E./sync/push"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"/api/x%2F..%2fsync"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"/api/x%5C%2E%2E%5Csync"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"//evil.example/api/"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"/api/x y"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"CONNECT","path":"/api/x"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"/api/x","headers":{"x-zs-sig":"a"}}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"/api/x","headers":{"cookie":"a"}}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"GET","path":"/api/x","headers":{"accept":"a\r\nx: y"}}}"#,
         ];
         for text in refused {
             let (id, result) = parse(text).unwrap();
-            assert_eq!(id, 1);
+            assert_eq!(
+                id,
+                CallId {
+                    doc: DOC.into(),
+                    id: 1
+                }
+            );
             assert!(result.is_err(), "{text}");
         }
         let big = format!(
-            r#"{{"id":1,"op":"kv.set","args":{{"key":"k","value":"{}"}}}}"#,
+            r#"{{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"kv.set","args":{{"key":"k","value":"{}"}}}}"#,
             "x".repeat(MAX_SMALL_MESSAGE_BYTES)
         );
         assert_eq!(parse(&big).unwrap().1, Err("the call is too large".into()));
@@ -554,21 +610,31 @@ mod tests {
     #[test]
     fn a_full_size_blob_fits_and_a_larger_one_is_refused() {
         let max = STANDARD.encode(vec![0u8; MAX_BLOB_BYTES]);
-        let text = format!(r#"{{"id":1,"op":"blobs.put","args":{{"data":"{max}"}}}}"#);
+        let text = format!(
+            r#"{{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"blobs.put","args":{{"data":"{max}"}}}}"#
+        );
         assert!(text.len() <= MAX_MESSAGE_BYTES);
         assert!(matches!(call(&text), Ok(Call::BlobPut { .. })));
         let over = STANDARD.encode(vec![0u8; MAX_BLOB_BYTES + 3]);
-        let text = format!(r#"{{"id":1,"op":"blobs.put","args":{{"data":"{over}"}}}}"#);
+        let text = format!(
+            r#"{{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"blobs.put","args":{{"data":"{over}"}}}}"#
+        );
         assert!(parse(&text).is_err() || call(&text).is_err());
     }
 
     #[test]
     fn replies_settle_only_in_an_applet_document() {
-        let ok = settle_script(7, &Ok(json!({"a": "</script>"})));
+        let call = |id| CallId {
+            doc: DOC.into(),
+            id,
+        };
+        let ok = settle_script(&call(7), &Ok(json!({"a": "</script>"})));
         assert!(ok.contains("location.protocol === 'applet:'"));
-        assert!(ok.contains("__zephiumAppletSettle(7, true, {\"a\":\"</script>\"})"));
-        let err = settle_script(8, &Err("no \"way\"".into()));
-        assert!(err.contains("(8, false, \"no \\\"way\\\"\")"));
+        assert!(ok.contains(&format!(
+            "__zephiumAppletSettle(\"{DOC}\", 7, true, {{\"a\":\"</script>\"}})"
+        )));
+        let err = settle_script(&call(8), &Err("no \"way\"".into()));
+        assert!(err.contains("8, false, \"no \\\"way\\\"\")"));
         let event = sync_event_script(&json!({"pendingEntries": 0}));
         assert!(
             event.contains("new CustomEvent(\"applet-sync\", { detail: {\"pendingEntries\":0} })")
@@ -589,6 +655,37 @@ mod tests {
         assert!(
             script.contains(DOOR_HANDLER) && script.contains(DOOR_SLOT) && script.contains(SETTLE)
         );
+        // Each document makes its own token, sends it with every call, and
+        // settles only replies that carry it back.
+        assert!(
+            script.contains("const doc = Array.from(crypto.getRandomValues(new Uint8Array(16))")
+        );
+        assert!(script.contains("JSON.stringify({ id, doc, op,"));
+        assert!(script.contains("(from, id, ok, value) => { if (from !== doc) return;"));
+    }
+
+    #[test]
+    fn a_request_path_cannot_step_out_of_api_by_encoding() {
+        let path = |path: &str| {
+            api_request(RequestArgs {
+                method: "GET".into(),
+                path: path.into(),
+                headers: Default::default(),
+                body: None,
+            })
+        };
+        for bad in [
+            "/api/%2e%2e/sync/push",
+            "/api/%2E%2E/sync/push",
+            "/api/.%2e/sync/push",
+            "/api/a%2fb",
+            "/api/a%5cb",
+        ] {
+            assert!(path(bad).is_err(), "{bad}");
+        }
+        for good in ["/api/pages?q=a%2Fb", "/api/pages/p%20one", "/api/v1.2/x"] {
+            assert!(path(good).is_ok(), "{good}");
+        }
     }
 
     #[test]

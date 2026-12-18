@@ -128,7 +128,7 @@ pub struct Page {
 pub struct Status {
     pub pending_entries: u64,
     /// Of those, entries the server refused; kept here, not sent again
-    /// until a new pairing.
+    /// until a new pairing, a new applet version or a sync asked for.
     pub refused_entries: u64,
     pub pending_blobs: u64,
     /// Epoch milliseconds of the last round that finished.
@@ -264,13 +264,20 @@ impl Store {
         })
     }
 
-    /// This device's entries the server does not hold yet, oldest first: at
-    /// most `limit` and about `max_bytes` of payload, at least one.
-    pub fn unsent(&self, limit: usize, max_bytes: usize) -> Result<Vec<Entry>, StoreError> {
+    /// This device's entries under `device` the server does not hold yet,
+    /// oldest first: at most `limit` and about `max_bytes` of payload, at
+    /// least one. Entries of another pairing's device wait for [`Self::repair`],
+    /// so they never fill a batch that then sends nothing.
+    pub fn unsent(
+        &self,
+        device: &str,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<Entry>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, device, seq, time, kind, payload FROM entries WHERE sent = 0 AND mine = 1 AND refused = 0 ORDER BY ord LIMIT ?1",
+            "SELECT id, device, seq, time, kind, payload FROM entries WHERE sent = 0 AND mine = 1 AND refused = 0 AND device = ?1 ORDER BY ord LIMIT ?2",
         )?;
-        let mut rows = statement.query([limit as i64])?;
+        let mut rows = statement.query(params![device, limit as i64])?;
         let mut out = Vec::new();
         let mut bytes = 0usize;
         while let Some(row) = rows.next()? {
@@ -309,12 +316,41 @@ impl Store {
 
     /// Marks one of this device's unsent entries as refused by the server:
     /// kept, readable, counted as pending, and not sent again until a new
-    /// pairing.
+    /// pairing, a new version of the applet, or a sync the person asks for
+    /// ([`Self::retry_refused`]).
     pub fn mark_refused(&mut self, id: &str) -> Result<(), StoreError> {
         self.conn.execute(
             "UPDATE entries SET refused = 1 WHERE id = ?1 AND mine = 1 AND sent = 0",
             [id],
         )?;
+        Ok(())
+    }
+
+    /// Entries the server refused go into the next round again: the server
+    /// may read them now (an update taught it a newer kind). Returns how many.
+    pub fn retry_refused(&mut self) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "UPDATE entries SET refused = 0 WHERE refused = 1 AND sent = 0 AND mine = 1",
+            [],
+        )?)
+    }
+
+    /// Whether an entry made here waits under a device id other than
+    /// `device`: a pairing changed and [`Self::repair`] did not run (the app
+    /// ended between the two, or the repair failed).
+    pub fn needs_repair(&self, device: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM entries WHERE sent = 0 AND mine = 1 AND device != ?1)",
+            [device],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Forgets the pull cursor: the next pull reads from the start, and
+    /// entries kept already are skipped by id.
+    pub fn forget_cursor(&mut self) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM state WHERE key = ?1", [CURSOR])?;
         Ok(())
     }
 
@@ -688,7 +724,7 @@ mod tests {
         ] {
             assert!(store.conn.execute(sql, []).is_err(), "{sql}");
         }
-        let id = store.unsent(10, usize::MAX).unwrap()[0].id.clone();
+        let id = store.unsent("dev", 10, usize::MAX).unwrap()[0].id.clone();
         store.mark_sent(std::slice::from_ref(&id)).unwrap();
         assert!(store
             .conn
@@ -711,7 +747,7 @@ mod tests {
         let b = store.append("dev", 2, "a", &json!(2), None).unwrap();
         let foreign = "0f8fad5b-d9cb-469f-a165-70867728950e".to_owned();
         assert_eq!(store.mark_sent(&[a.id.clone(), foreign]).unwrap(), 1);
-        let unsent = store.unsent(10, usize::MAX).unwrap();
+        let unsent = store.unsent("dev", 10, usize::MAX).unwrap();
         assert_eq!(unsent.len(), 1);
         assert_eq!(unsent[0].id, b.id);
     }
@@ -776,7 +812,7 @@ mod tests {
         store.mark_sent(std::slice::from_ref(&a.id)).unwrap();
         store.take_pulled(&[], "1.5").unwrap();
         assert_eq!(store.repair("new").unwrap(), 2);
-        let unsent = store.unsent(10, usize::MAX).unwrap();
+        let unsent = store.unsent("new", 10, usize::MAX).unwrap();
         assert_eq!(
             unsent
                 .iter()
@@ -788,6 +824,49 @@ mod tests {
         let next = store.append("new", 4, "a", &json!(4), None).unwrap();
         assert_eq!(next.seq, 3);
         assert_eq!(store.since(0, 10, usize::MAX).unwrap().entries.len(), 4);
+    }
+
+    #[test]
+    fn entries_of_an_older_pairing_wait_and_are_seen_as_needing_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut store) = open(dir.path());
+        for n in 0..3 {
+            store.append("old", n, "a", &json!(n), None).unwrap();
+        }
+        let mine = store.append("new", 9, "a", &json!(9), None).unwrap();
+        // Only the pairing's own device's entries are offered, so the older
+        // ones never fill a batch that then sends nothing.
+        let unsent = store.unsent("new", 2, usize::MAX).unwrap();
+        assert_eq!(unsent.len(), 1);
+        assert_eq!(unsent[0].id, mine.id);
+        assert!(store.needs_repair("new").unwrap());
+        assert_eq!(store.repair("new").unwrap(), 4);
+        assert!(!store.needs_repair("new").unwrap());
+        assert_eq!(store.unsent("new", 10, usize::MAX).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn refused_entries_go_again_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut store) = open(dir.path());
+        let a = store.append("dev", 1, "a", &json!(1), None).unwrap();
+        store.mark_refused(&a.id).unwrap();
+        assert!(store.unsent("dev", 10, usize::MAX).unwrap().is_empty());
+        assert_eq!(store.status().unwrap().refused_entries, 1);
+        assert_eq!(store.retry_refused().unwrap(), 1);
+        assert_eq!(store.unsent("dev", 10, usize::MAX).unwrap().len(), 1);
+        assert_eq!(store.status().unwrap().refused_entries, 0);
+    }
+
+    #[test]
+    fn a_forgotten_cursor_reads_from_the_start_and_keeps_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut store) = open(dir.path());
+        store.append("dev", 1, "a", &json!(1), None).unwrap();
+        store.take_pulled(&[], "1.7").unwrap();
+        store.forget_cursor().unwrap();
+        assert_eq!(store.cursor(), "");
+        assert_eq!(store.status().unwrap().pending_entries, 1);
     }
 
     #[test]
@@ -805,7 +884,7 @@ mod tests {
         assert_eq!((page.entries.len(), page.last, page.more), (2, 4, true));
         let page = store.since(page.last, 10, 1).unwrap();
         assert_eq!((page.entries.len(), page.last, page.more), (1, 5, false));
-        assert_eq!(store.unsent(10, 1).unwrap().len(), 1);
+        assert_eq!(store.unsent("dev", 10, 1).unwrap().len(), 1);
     }
 
     #[test]

@@ -23,6 +23,8 @@ struct State {
     nonces: HashSet<(String, String)>,
     files: Vec<(String, Vec<u8>)>,
     corrupt: HashSet<String>,
+    /// A manifest version to give in place of the files' own.
+    version: Option<String>,
     offline: bool,
     /// Requests seen, by target, for checks.
     seen: Vec<String>,
@@ -90,6 +92,15 @@ impl FakeServer {
         state.corrupt.clear();
     }
 
+    pub(crate) fn set_version(&self, version: Option<&str>) {
+        self.state().version = version.map(str::to_owned);
+    }
+
+    /// Forgets the log, as a server whose log was replaced.
+    pub(crate) fn replace_log(&self, log: Vec<Entry>) {
+        self.state().log = log;
+    }
+
     pub(crate) fn corrupt_file(&self, path: &str) {
         self.state().corrupt.insert(path.to_owned());
     }
@@ -112,7 +123,8 @@ impl FakeServer {
             .iter()
             .map(|(path, bytes)| json!({"path": path, "sha256": sha256_hex(bytes), "size": bytes.len(), "type": content_type(path)}))
             .collect();
-        let version = &sha256_hex(json!(files).to_string().as_bytes())[..16];
+        let hashed = sha256_hex(json!(files).to_string().as_bytes());
+        let version = state.version.as_deref().unwrap_or(&hashed[..16]);
         json!({"v": 1, "name": "lara", "version": version, "entry": "index.html", "files": files})
     }
 
@@ -270,6 +282,9 @@ impl FakeServer {
                 } else {
                     return Ok(bad("the cursor does not read"));
                 };
+                if position > state.log.len() {
+                    return Ok(bad("the cursor is past the end of this log"));
+                }
                 let limit: usize = query
                     .get("limit")
                     .and_then(|l| l.parse().ok())

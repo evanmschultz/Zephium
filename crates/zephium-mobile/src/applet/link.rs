@@ -259,17 +259,32 @@ pub fn confirm_title(link: &AppletLink) -> String {
     format!("Add the applet \u{201c}{}\u{201d}?", link.name)
 }
 
-/// The confirm dialog's message. `replaces` when this name is paired already.
-pub fn confirm_message(link: &AppletLink, replaces: bool) -> String {
+/// Whether confirming `link` moves an applet already paired here (`before`)
+/// to another server. That server's page would read every note kept here,
+/// so the dialog says so and its button is styled as destructive.
+pub fn moves_server(link: &AppletLink, before: Option<&AppletLink>) -> bool {
+    before.is_some_and(|before| before.base != link.base)
+}
+
+/// The confirm dialog's message. `before` is the present pairing of this
+/// name, if there is one.
+pub fn confirm_message(link: &AppletLink, before: Option<&AppletLink>) -> String {
+    let server = link.base.authority();
     let mut message = format!(
-        "It runs from a copy kept on this device and syncs its notes with {} over Tailscale.",
-        link.base.authority()
+        "It runs from a copy kept on this device and syncs its notes with {server} over Tailscale."
     );
-    if replaces {
-        message.push_str(
+    match before {
+        Some(before) if moves_server(link, Some(before)) => message.push_str(&format!(
+            " This moves {name} from {old} to {server}. {server} then gets every note of \
+             {name} kept on this device. Add it only if {server} is your own server.",
+            name = link.name,
+            old = before.base.authority(),
+        )),
+        Some(_) => message.push_str(
             " This replaces the present pairing of this applet. Its notes stay on this device \
              and sync with the new pairing.",
-        );
+        ),
+        None => {}
     }
     message
 }
@@ -422,14 +437,31 @@ pub(crate) mod tests {
     fn the_dialog_names_the_applet_and_server_and_never_the_secret() {
         let link = sample();
         assert_eq!(confirm_title(&link), "Add the applet \u{201c}lara\u{201d}?");
-        let first = confirm_message(&link, false);
+        let first = confirm_message(&link, None);
         assert_eq!(
             first,
             "It runs from a copy kept on this device and syncs its notes with mac.tail1.ts.net over Tailscale."
         );
-        let again = confirm_message(&link, true);
+        let again = confirm_message(&link, Some(&link));
         assert!(again.contains("replaces the present pairing"));
-        for text in [first, again, paired_notice(&link), format!("{link:?}")] {
+        assert!(!moves_server(&link, Some(&link)) && !moves_server(&link, None));
+        // A link to another server under the same name says where the notes go.
+        let other =
+            AppletLink::parse(&link_text("lara", "https://other.tail2.ts.net:8443")).unwrap();
+        let moved = confirm_message(&other, Some(&link));
+        assert!(moves_server(&other, Some(&link)));
+        assert!(
+            moved.contains("moves lara from mac.tail1.ts.net to other.tail2.ts.net:8443"),
+            "{moved}"
+        );
+        assert!(!moved.contains("replaces the present pairing"));
+        for text in [
+            first,
+            again,
+            moved,
+            paired_notice(&link),
+            format!("{link:?}"),
+        ] {
             assert!(!text.contains(SECRET), "{text}");
         }
         assert_eq!(

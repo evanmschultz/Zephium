@@ -50,7 +50,7 @@ pub enum ManifestError {
     Version(u64),
     #[error("the manifest is for another applet")]
     Name,
-    #[error("the manifest's version is not a short plain word")]
+    #[error("the manifest's version is not 1 to 64 lower-case hex digits")]
     VersionText,
     #[error("the manifest's entry is not index.html, or index.html is not among its files")]
     Entry,
@@ -114,12 +114,13 @@ fn is_media_type(text: &str) -> bool {
         })
 }
 
+/// 1 to 64 lower-case hex digits, as lara-delat makes it (16). The version
+/// names a folder beside the applet's notes, so it can never be `.`, `..`
+/// or any other name with a meaning of its own.
 fn is_version(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= MAX_VERSION_CHARS
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Manifest {
@@ -243,6 +244,12 @@ pub(crate) mod tests {
             (with("/name", json!("other")), "another applet"),
             (with("/version", json!("")), "version is not"),
             (with("/version", json!("a b")), "version is not"),
+            (with("/version", json!("..")), "version is not"),
+            (with("/version", json!(".")), "version is not"),
+            (with("/version", json!("current.json")), "version is not"),
+            (with("/version", json!(".incoming-x")), "version is not"),
+            (with("/version", json!("ABCDEF")), "version is not"),
+            (with("/version", json!("a".repeat(65))), "version is not"),
             (with("/entry", json!("main.html")), "entry"),
             (with("/files/0/path", json!("main.html")), "entry"),
             (with("/files/0/path", json!("../index.html")), "not plain"),

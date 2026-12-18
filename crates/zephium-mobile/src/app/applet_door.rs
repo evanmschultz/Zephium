@@ -24,7 +24,7 @@ use super::applet_host;
 use super::pages::on_main;
 use super::pencil::uptime;
 use crate::applet::calls::{door_script, Bucket, DOOR_HANDLER, MAX_MESSAGE_BYTES};
-use crate::applet::{applet_name_of, APPLET_SCHEME};
+use crate::applet::{applet_name_of, TabApplets, APPLET_SCHEME};
 
 /// `WKUserScriptInjectionTimeAtDocumentStart` (WKUserScript.h).
 const INJECT_AT_DOCUMENT_START: isize = 0;
@@ -59,8 +59,8 @@ struct Door {
     web: Weak<WryWebView>,
     /// Counts the view's documents; a reply for an older one is dropped.
     generation: u64,
-    /// The applet the current document is, if it is one.
-    applet: Option<String>,
+    /// The applet the current document is, and the applet loads under way.
+    applets: TabApplets,
     bucket: Bucket,
 }
 
@@ -124,7 +124,7 @@ fn received(app: &AppHandle, tab: &str, message: &AnyObject) {
     }
     let call = DOORS.with_borrow_mut(|doors| {
         let door = doors.get_mut(tab)?;
-        if door.applet.as_deref() != Some(from.host.as_str()) {
+        if door.applets.shown() != Some(from.host.as_str()) {
             return None;
         }
         let limited = !door.bucket.allow(uptime());
@@ -163,8 +163,7 @@ fn evaluate(web: &WryWebView, js: &str) {
 fn live_view(tab: &str, generation: Option<u64>, name: &str) -> Option<Retained<WryWebView>> {
     DOORS.with_borrow(|doors| {
         let door = doors.get(tab)?;
-        if generation.is_some_and(|g| g != door.generation) || door.applet.as_deref() != Some(name)
-        {
+        if generation.is_some_and(|g| g != door.generation) || door.applets.shown() != Some(name) {
             return None;
         }
         let web = door.web.load()?;
@@ -189,7 +188,7 @@ pub(crate) fn broadcast(app: &AppHandle, name: String, script: String) {
         let tabs: Vec<String> = DOORS.with_borrow(|doors| {
             doors
                 .iter()
-                .filter(|(_, door)| door.applet.as_deref() == Some(name.as_str()))
+                .filter(|(_, door)| door.applets.shown() == Some(name.as_str()))
                 .map(|(tab, _)| tab.clone())
                 .collect()
         });
@@ -222,11 +221,43 @@ pub(crate) fn attach(mtm: MainThreadMarker, app: &AppHandle, tab: &str, view: &w
                 controller,
                 web: Weak::from(&*web),
                 generation: 0,
-                applet: None,
+                applets: TabApplets::default(),
                 bucket: Bucket::default(),
             },
         );
     });
+}
+
+/// The app is about to load `url` in tab `tab`'s view: an applet address
+/// it loads is admitted by that, never by the frame the load seems to come
+/// from. On the main thread.
+pub(crate) fn expect_load(tab: &str, url: &str) {
+    DOORS.with_borrow_mut(|doors| {
+        if let Some(door) = doors.get_mut(tab) {
+            door.applets.expect(url);
+        }
+    });
+}
+
+/// Whether the app loads `url` in tab `tab`'s view now. On the main thread.
+pub(crate) fn is_expected(tab: &str, url: &str) -> bool {
+    DOORS.with_borrow(|doors| doors.get(tab).is_some_and(|d| d.applets.is_expected(url)))
+}
+
+/// A main-frame navigation of tab `tab` to applet address `url` was
+/// admitted. On the main thread.
+pub(crate) fn admitted(tab: &str, url: &str) {
+    DOORS.with_borrow_mut(|doors| {
+        if let Some(door) = doors.get_mut(tab) {
+            door.applets.admitted(url);
+        }
+    });
+}
+
+/// Whether tab `tab`'s view may get applet `name`'s files. On the main
+/// thread.
+pub(crate) fn serves(tab: &str, name: &str) -> bool {
+    DOORS.with_borrow(|doors| doors.get(tab).is_some_and(|d| d.applets.serves(name)))
 }
 
 /// Tab `tab`'s view committed a new main-frame document at `url`.
@@ -235,7 +266,7 @@ pub(crate) fn document_changed(app: &AppHandle, tab: &str, url: &str) {
     let known = DOORS.with_borrow_mut(|doors| {
         let door = doors.get_mut(tab)?;
         door.generation += 1;
-        door.applet.clone_from(&applet);
+        door.applets.committed(url);
         door.bucket = Bucket::default();
         Some(())
     });

@@ -74,8 +74,8 @@ export const copy = {
   appletRemove: (name: string) => `Remove ${name}`,
   appletRemoveConfirm: (name: string, unsent: number) =>
     unsent === 0
-      ? `Remove ${name}? Its notes stay on its server; this device keeps none.`
-      : `Remove ${name}? ${unsent} ${unsent === 1 ? "note or file" : "notes and files"} on this device ${unsent === 1 ? "is" : "are"} not synced yet and would be lost.`,
+      ? `Remove ${name}? Its synced notes stay on its server. Its settings and other values kept only on this device are deleted.`
+      : `Remove ${name}? ${unsent} ${unsent === 1 ? "note or file" : "notes and files"} on this device ${unsent === 1 ? "is" : "are"} not synced yet and would be lost, with its settings and other values kept only on this device.`,
   appletSyncing: "Syncing…",
   appletUnsent: (n: number) => (n === 1 ? "1 change waits to sync" : `${n} changes wait to sync`),
   appletNotReady: "Not on this device yet: opens once fetched",

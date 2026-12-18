@@ -4,9 +4,11 @@
 //! files live in `applets/<name>/`; removing the applet removes that folder,
 //! and nothing else ever does.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
@@ -184,6 +186,73 @@ impl Registry {
     }
 }
 
+/// The applets opened now, by name, beside the registry they come from.
+/// Opening one, keeping a pairing and removing one take the same lock, so
+/// a call that races a removal never opens the removed applet's folder
+/// again and keeps it: that store would write to deleted files.
+pub struct Opened<T> {
+    registry: Registry,
+    open: Mutex<HashMap<String, Arc<T>>>,
+}
+
+impl<T> Opened<T> {
+    pub fn new(registry: Registry) -> Self {
+        Self {
+            registry,
+            open: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<T>>> {
+        self.open
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The opened applet `name`; `open` makes it from its pairing and its
+    /// folder when it is not open yet, and only while it is paired.
+    pub fn get_or_open(
+        &self,
+        name: &str,
+        open: impl FnOnce(Paired, AppletPaths) -> Result<T, String>,
+    ) -> Result<Arc<T>, String> {
+        let mut opened = self.lock();
+        if let Some(applet) = opened.get(name) {
+            return Ok(applet.clone());
+        }
+        let paired = self
+            .registry
+            .get(name)
+            .ok_or_else(|| format!("the applet {name} is not added"))?;
+        let paths = self.registry.paths(name).ok_or("not an applet name")?;
+        let applet = Arc::new(open(paired, paths)?);
+        opened.insert(name.to_owned(), applet.clone());
+        Ok(applet)
+    }
+
+    /// Keeps a pairing (see [`Registry::pair`]); returns the one it replaced.
+    pub fn pair(&self, link: &AppletLink, now_ms: u64) -> Result<Option<Paired>, RegistryError> {
+        let _opened = self.lock();
+        let before = self.registry.get(&link.name);
+        self.registry.pair(link, now_ms)?;
+        Ok(before)
+    }
+
+    /// Forgets the pairing, removes the applet's folder (see
+    /// [`Registry::remove`]) and closes it, as one step.
+    pub fn remove(&self, name: &str) -> Result<(), RegistryError> {
+        let mut opened = self.lock();
+        let removed = self.registry.remove(name);
+        opened.remove(name);
+        removed
+    }
+
+    #[cfg(test)]
+    fn is_open(&self, name: &str) -> bool {
+        self.lock().contains_key(name)
+    }
+}
+
 fn paired_of(kept: &Kept) -> Option<Paired> {
     if !is_applet_name(&kept.name) {
         return None;
@@ -233,6 +302,52 @@ mod tests {
             let mode = fs::metadata(registry.file()).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn a_removal_racing_an_open_never_keeps_the_removed_applet_open() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path());
+        registry.pair(&sample(), 1).unwrap();
+        let opened = Arc::new(Opened::<PathBuf>::new(registry.clone()));
+        let (opening_tx, opening_rx) = mpsc::channel();
+        let (removed_tx, removed_rx) = mpsc::channel::<()>();
+        let opener = {
+            let opened = opened.clone();
+            std::thread::spawn(move || {
+                opened.get_or_open("lara", |_, paths| {
+                    opening_tx.send(()).unwrap();
+                    // A slow open: the removal runs now, or waits for it.
+                    let _ = removed_rx.recv_timeout(Duration::from_millis(300));
+                    Ok(paths.root().to_owned())
+                })
+            })
+        };
+        opening_rx.recv().unwrap();
+        let remover = {
+            let opened = opened.clone();
+            std::thread::spawn(move || {
+                opened.remove("lara").unwrap();
+                let _ = removed_tx.send(());
+            })
+        };
+        remover.join().unwrap();
+        let _ = opener.join().unwrap();
+        assert!(!opened.is_open("lara"));
+        assert!(registry.get("lara").is_none());
+        assert!(opened
+            .get_or_open("lara", |_, _| Ok(PathBuf::new()))
+            .is_err());
+        // Paired again, it opens afresh.
+        assert_eq!(opened.pair(&sample(), 2).unwrap(), None);
+        opened
+            .get_or_open("lara", |_, paths| Ok(paths.root().to_owned()))
+            .unwrap();
+        assert!(opened.is_open("lara"));
+        assert!(opened.pair(&sample(), 3).unwrap().is_some());
     }
 
     #[test]

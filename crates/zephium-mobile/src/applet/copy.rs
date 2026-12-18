@@ -5,9 +5,11 @@
 //! manifest; when its version differs it fetches every file into a new
 //! folder (reusing a current file with the same hash), checks each against
 //! its size and SHA-256, and only when all are there renames the folder into
-//! place and then replaces `current.json` in one step. A start with no
-//! network keeps the last good copy; nothing is served from a half-fetched
-//! version.
+//! place. With no copy yet the new version goes in place at once; else
+//! `copy/next.json` names it, and the applet's next start
+//! ([`Copy::start`]) puts it in place, so a page already open keeps loading
+//! its own version's files. A start with no network keeps the last good
+//! copy; nothing is served from a half-fetched version.
 
 use std::fs;
 use std::io::{self, Write};
@@ -23,6 +25,7 @@ use super::sha256_hex;
 use crate::files;
 
 const CURRENT: &str = "current.json";
+const NEXT: &str = "next.json";
 const INCOMING: &str = ".incoming-";
 /// Time for the manifest, and for each file.
 const MANIFEST_TIME: Duration = Duration::from_secs(20);
@@ -51,10 +54,12 @@ impl From<io::Error> for CopyError {
 /// What an update did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Updated {
-    /// The server has the version kept already.
+    /// The server has the version kept already (in place or waiting).
     Same(String),
-    /// A new version is in place.
+    /// A new version is in place: there was none before.
     New(String),
+    /// A new version waits for the applet's next start.
+    Next(String),
 }
 
 /// The kept copy of one applet.
@@ -81,12 +86,36 @@ impl Copy {
 
     /// The manifest of the version in place, if one is.
     pub fn current(&self) -> Option<Manifest> {
-        let bytes = files::read_bounded(&self.dir.join(CURRENT), MAX_MANIFEST_BYTES as u64)?;
+        self.kept(CURRENT)
+    }
+
+    /// The manifest of a version waiting for the next start, if one is.
+    fn next(&self) -> Option<Manifest> {
+        self.kept(NEXT)
+    }
+
+    fn kept(&self, pointer: &str) -> Option<Manifest> {
+        let bytes = files::read_bounded(&self.dir.join(pointer), MAX_MANIFEST_BYTES as u64)?;
         let manifest = Manifest::parse(&bytes, &self.name).ok()?;
         self.dir
             .join(&manifest.version)
             .is_dir()
             .then_some(manifest)
+    }
+
+    /// The applet starts (its entry page is asked for): a version fetched
+    /// since the last start goes in place now.
+    pub fn start(&self) -> Result<(), CopyError> {
+        let Some(next) = self.next() else {
+            return Ok(());
+        };
+        files::write_private(
+            &self.dir.join(CURRENT),
+            next.to_json(&self.name).to_string().as_bytes(),
+        )?;
+        fs::remove_file(self.dir.join(NEXT))?;
+        self.sweep(&[&next.version]);
+        Ok(())
     }
 
     /// The file a page address path names (`/` is the entry), from the
@@ -125,6 +154,13 @@ impl Copy {
             .as_ref()
             .is_some_and(|c| c.version == manifest.version)
         {
+            // The server went back to the version in place: nothing waits.
+            if self.next().is_some() {
+                fs::remove_file(self.dir.join(NEXT))?;
+            }
+            return Ok(Updated::Same(manifest.version));
+        }
+        if self.next().is_some_and(|n| n.version == manifest.version) {
             return Ok(Updated::Same(manifest.version));
         }
         files::create_private_dir(&self.dir)?;
@@ -142,12 +178,19 @@ impl Copy {
             fs::remove_dir_all(&target)?;
         }
         fs::rename(&incoming, &target)?;
-        files::write_private(
-            &self.dir.join(CURRENT),
-            manifest.to_json(&self.name).to_string().as_bytes(),
-        )?;
-        self.sweep(&manifest.version);
-        Ok(Updated::New(manifest.version))
+        let json = manifest.to_json(&self.name).to_string();
+        match current {
+            None => {
+                files::write_private(&self.dir.join(CURRENT), json.as_bytes())?;
+                self.sweep(&[&manifest.version]);
+                Ok(Updated::New(manifest.version))
+            }
+            Some(current) => {
+                files::write_private(&self.dir.join(NEXT), json.as_bytes())?;
+                self.sweep(&[&current.version, &manifest.version]);
+                Ok(Updated::Next(manifest.version))
+            }
+        }
     }
 
     fn fetch_into(
@@ -190,15 +233,15 @@ impl Copy {
         Ok(())
     }
 
-    /// Removes versions not in place and folders an update left.
-    fn sweep(&self, keep: &str) {
+    /// Removes versions not kept and folders an update left.
+    fn sweep(&self, keep: &[&str]) {
         let Ok(list) = fs::read_dir(&self.dir) else {
             return;
         };
         for item in list.flatten() {
             let name = item.file_name();
             let name = name.to_string_lossy();
-            if name != keep && item.path().is_dir() {
+            if !keep.contains(&name.as_ref()) && item.path().is_dir() {
                 let _ = fs::remove_dir_all(item.path());
             }
         }
@@ -313,9 +356,91 @@ pub(crate) mod tests {
         server.set_applet(&[("index.html", b"<p>two</p>"), ("b.js", b"2")]);
         assert!(matches!(
             copy.update(&sample(), &server).unwrap(),
-            Updated::New(_)
+            Updated::Next(_)
         ));
+        copy.start().unwrap();
         assert_eq!(copy.serve("/").unwrap().bytes, b"<p>two</p>");
+    }
+
+    #[test]
+    fn an_update_while_the_applet_is_open_waits_for_its_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = FakeServer::new();
+        server.set_applet(&[("index.html", b"<p>one</p>"), ("assets/a-1.js", b"1")]);
+        let copy = Copy::new(dir.path(), "lara");
+        copy.update(&sample(), &server).unwrap();
+        server.set_applet(&[("index.html", b"<p>two</p>"), ("assets/a-2.js", b"2")]);
+        let Updated::Next(version) = copy.update(&sample(), &server).unwrap() else {
+            panic!("the new version should wait");
+        };
+        // The open page still loads its own version's lazy files.
+        assert_eq!(copy.serve("/assets/a-1.js").unwrap().bytes, b"1");
+        assert_eq!(copy.serve("/").unwrap().bytes, b"<p>one</p>");
+        assert!(matches!(
+            copy.update(&sample(), &server).unwrap(),
+            Updated::Same(v) if v == version
+        ));
+        copy.start().unwrap();
+        assert_eq!(copy.current().unwrap().version, version);
+        assert_eq!(copy.serve("/").unwrap().bytes, b"<p>two</p>");
+        assert_eq!(copy.serve("/assets/a-2.js").unwrap().bytes, b"2");
+        assert!(copy.serve("/assets/a-1.js").is_none());
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        // A server that goes back to the version in place leaves nothing waiting.
+        server.set_applet(&[("index.html", b"<p>three</p>")]);
+        assert!(matches!(
+            copy.update(&sample(), &server).unwrap(),
+            Updated::Next(_)
+        ));
+        server.set_applet(&[("index.html", b"<p>two</p>"), ("assets/a-2.js", b"2")]);
+        assert!(matches!(
+            copy.update(&sample(), &server).unwrap(),
+            Updated::Same(_)
+        ));
+        copy.start().unwrap();
+        assert_eq!(copy.serve("/").unwrap().bytes, b"<p>two</p>");
+    }
+
+    #[test]
+    fn a_manifest_naming_a_folder_above_the_copy_never_touches_the_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::applet::registry::Registry::new(dir.path())
+            .paths("lara")
+            .unwrap();
+        let mut store = crate::applet::store::Store::open(&paths).unwrap();
+        store
+            .append(
+                "dev",
+                1,
+                "note.text",
+                &serde_json::json!({"t": "keep"}),
+                None,
+            )
+            .unwrap();
+        store.put_blob(b"picture").unwrap();
+        let server = FakeServer::new();
+        server.set_applet(&[("index.html", b"<p>one</p>")]);
+        let copy = Copy::new(&paths.copy(), "lara");
+        for version in ["..", ".", "../..", "current.json"] {
+            server.set_version(Some(version));
+            assert!(
+                matches!(
+                    copy.update(&sample(), &server),
+                    Err(CopyError::Manifest(ManifestError::VersionText))
+                ),
+                "{version}"
+            );
+        }
+        assert!(paths.database().is_file());
+        assert!(paths.blobs().is_dir());
+        drop(store);
+        let store = crate::applet::store::Store::open(&paths).unwrap();
+        assert_eq!(store.since(0, 10, usize::MAX).unwrap().entries.len(), 1);
+        assert_eq!(store.status().unwrap().pending_blobs, 1);
     }
 
     #[test]

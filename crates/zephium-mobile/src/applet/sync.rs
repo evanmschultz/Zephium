@@ -7,6 +7,11 @@
 //! 3. entries of other devices are pulled after the kept cursor and kept
 //!    with the new cursor in one transaction, until the server has no more.
 //!
+//! A round first takes over entries an older pairing left unsent (see
+//! [`Store::repair`]), so a pairing change the app did not finish never stops
+//! the pushes. A pull the server answers with a signed 400 for a kept cursor
+//! (its log was replaced or restored) reads once more from the start.
+//!
 //! Any failure ends the round and is recorded; nothing it touched is lost,
 //! and the next round starts over from what is on disk. An unsigned 401 is
 //! "not accepted": nothing counts as sent, and the next round signs afresh.
@@ -124,6 +129,12 @@ pub fn round(
     clock: &dyn Clock,
 ) -> Result<Report, SyncError> {
     let mut report = Report::default();
+    {
+        let mut guard = lock(store);
+        if guard.needs_repair(&link.device)? {
+            guard.repair(&link.device)?;
+        }
+    }
     push_blobs(store, link, transport, clock, &mut report)?;
     let refusal = push_entries(store, link, transport, clock, &mut report)?;
     pull(store, link, transport, clock, &mut report)?;
@@ -256,13 +267,9 @@ fn push_entries(
 ) -> Result<Option<String>, SyncError> {
     let mut refusal = None;
     for _ in 0..MAX_PUSH_BATCHES {
-        let batch = lock(store).unsent(MAX_PUSH_ENTRIES, PUSH_BYTES)?;
-        // Entries of an older pairing wait for `Store::repair`; never sent
-        // under a device that did not make them.
-        let batch: Vec<_> = batch
-            .into_iter()
-            .filter(|e| e.device == link.device)
-            .collect();
+        // Only this pairing's device's entries: never sent under a device
+        // that did not make them.
+        let batch = lock(store).unsent(&link.device, MAX_PUSH_ENTRIES, PUSH_BYTES)?;
         if batch.is_empty() {
             break;
         }
@@ -294,6 +301,7 @@ fn pull(
     clock: &dyn Clock,
     report: &mut Report,
 ) -> Result<(), SyncError> {
+    let mut started_over = false;
     for _ in 0..MAX_PULL_PAGES {
         let cursor = lock(store).cursor();
         let target = wire::pull_target(link, &cursor);
@@ -306,6 +314,12 @@ fn pull(
             Vec::new(),
             JSON_LIMITS,
         )?;
+        if answer.0 == 400 && !cursor.is_empty() && !started_over {
+            // The server does not know the kept cursor: read from the start.
+            lock(store).forget_cursor()?;
+            started_over = true;
+            continue;
+        }
         let reply = wire::read_pull_reply(&ok_body(answer)?).map_err(SyncError::Wire)?;
         report.pulled += lock(store).take_pulled(&reply.entries, &reply.cursor)?;
         if !reply.more || reply.entries.is_empty() {

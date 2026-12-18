@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { copy } from "../copy";
 import { createMockTransport } from "../mock";
 import { isAppletLink, unsent } from "../model/applets";
 
@@ -30,6 +31,15 @@ describe("applets", () => {
       ready: true,
     };
     expect(unsent(applet)).toBe(5);
+  });
+
+  it("warns that removing deletes the values kept only on this device", () => {
+    // Local values (kv) never sync, so even with nothing unsent they go.
+    for (const unsent of [0, 1, 4]) {
+      const text = copy.appletRemoveConfirm("lara", unsent);
+      expect(text).toContain("kept only on this device");
+      expect(text).not.toContain("keeps none");
+    }
   });
 
   it("the preview adds, syncs, opens and removes an applet", async () => {

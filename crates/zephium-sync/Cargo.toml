@@ -1,0 +1,29 @@
+[package]
+name = "zephium-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zephium-sync"
+path = "src/main.rs"
+
+[dependencies]
+zephium-core.workspace = true
+zephium-store.workspace = true
+base64.workspace = true
+ring.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize = "=1.9.2"
+
+# The listener and its interface scan run only inside the Mac app; phones and
+# Windows build the client and the hub logic alone.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "=0.2.191"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -18,6 +18,7 @@ use wry::WryWebView;
 
 use super::{emit_state, Shared};
 use crate::model::PageState;
+use crate::pencil_event::PENCIL_TEST_URL;
 
 /// The WKWebView properties the chrome shows.
 const KEYS: [&str; 6] = [
@@ -180,10 +181,11 @@ impl PageObserver {
         }
     }
 
-    /// The page finished loading `url`: keep it in history, unless private.
+    /// The page finished loading `url`: keep it in history, unless private
+    /// or the app's own test page.
     pub(crate) fn loaded(&self, url: &str) {
         let ivars = self.ivars();
-        if ivars.private || ivars.skip_next_record.replace(false) {
+        if ivars.private || ivars.skip_next_record.replace(false) || url == PENCIL_TEST_URL {
             return;
         }
         let Some(backend) = ivars.app.state::<Shared>().backend() else {

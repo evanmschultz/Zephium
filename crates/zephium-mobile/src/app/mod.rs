@@ -7,6 +7,7 @@ mod debug;
 mod observer;
 mod ops;
 mod pages;
+mod pencil;
 mod scene;
 mod sync;
 mod ui;
@@ -121,6 +122,7 @@ pub fn run() {
             commands::sync_set_enabled,
             commands::mac_session,
             commands::settings_set,
+            commands::pencil_test_open,
         ])
         .setup(|app| setup(app.handle()).map_err(|error| error.into()))
         .build(tauri::generate_context!());

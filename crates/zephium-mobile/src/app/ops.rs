@@ -10,6 +10,7 @@ use crate::backend;
 use crate::contract::{HistoryEntry, MacSession, Settings, SyncStatus};
 use crate::input;
 use crate::model::NEW_TAB_URL;
+use crate::pencil_event::PENCIL_TEST_URL;
 use crate::schedule::Trigger;
 
 type Reply<T> = Result<T, String>;
@@ -27,6 +28,19 @@ pub(crate) fn open_tab(app: &AppHandle, input: Option<&str>, private: bool) -> R
         };
         model.open(&url, private).map_err(|e| e.to_string())?
     };
+    pages::refresh(app);
+    emit_state(app);
+    Ok(id)
+}
+
+/// Opens the built-in Pencil test page in a new tab; the page view loads it
+/// from the app, never from the network.
+pub(crate) fn open_pencil_test(app: &AppHandle) -> Reply<String> {
+    let id = app
+        .state::<Shared>()
+        .model()
+        .open(PENCIL_TEST_URL, false)
+        .map_err(|e| e.to_string())?;
     pages::refresh(app);
     emit_state(app);
     Ok(id)

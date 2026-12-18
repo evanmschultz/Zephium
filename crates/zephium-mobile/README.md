@@ -17,8 +17,10 @@ Apple team id is kept in the repository: signing takes it from
 ## Layout
 
 - `src/`: Rust. `contract.rs`, `input.rs`, `layout.rs`, `model.rs`,
-  `backend.rs`, `files.rs`, `schedule.rs` build and test on any host.
+  `backend.rs`, `files.rs`, `pencil_event.rs`, `schedule.rs` build and test on
+  any host.
   `src/app/` is iOS only.
+- `test-pages/`: pages built into the app for checks on a device.
 - `scripts/`: `build-chrome.sh`, `content-rules.sh`, `xcode-build-rust.sh`
   (the Xcode build phase) and `testflight.sh`.
 - `tools/swift`: a shim that adds `--build-system native` to `swift`. Xcode 27
@@ -68,6 +70,53 @@ Rust output from the app goes to the unified log, subsystem
 An unsigned device archive (a link check) is the same command with
 `-configuration release -sdk iphoneos -destination 'generic/platform=iOS'`,
 `-archivePath <path>` and `archive`.
+
+## Pencil events
+
+Every page view hears Apple Pencil's double-tap and squeeze (iPad only).
+`src/pencil_event.rs` is the contract and its tests; `src/app/pencil.rs`
+reads UIKit.
+
+- At document start, in the main frame of every page (private tabs too),
+  `window.appletHost` is `{name: "zephium", version: 1, pencil: true}`:
+  frozen, not writable, not configurable. It carries no function and no IPC; a page tests it to know
+  the events will come.
+- Each pencil event is dispatched on `window` of the active tab's page, and
+  only while that page is shown:
+
+  ```js
+  window.addEventListener("applet-pencil", (event) => {
+    const { v, kind, phase, preferred, hover, time } = event.detail;
+  });
+  ```
+
+  | Field | Value |
+  | --- | --- |
+  | `v` | `1` |
+  | `kind` | `"tap"` or `"squeeze"` |
+  | `phase` | `"began"`, `"changed"`, `"ended"` or `"cancelled"`; a tap is always `"ended"` |
+  | `preferred` | The person's choice in Settings for that gesture: `"ignore"`, `"switch-eraser"`, `"switch-previous"`, `"show-color-palette"`, `"show-ink-attributes"`, `"show-contextual-palette"`, `"run-shortcut"` or `"unknown"` |
+  | `hover` | Absent when there is none, or `{x, y, altitude, azimuth}` when the pencil hovered (iOS 17.5 and later): `x` and `y` in viewport CSS px (exact when the page is not pinch-zoomed), angles in radians |
+  | `time` | Unix milliseconds of the event, comparable with `Date.now()` |
+
+- The names `appletHost` and `applet-pencil` are working names.
+- Squeeze needs iOS 17.5 and a pencil that has it. Before 17.5 only the tap
+  arrives, without `hover`. The app does not perform `preferred`;
+  the page decides.
+- The window's root view and each page view carry a `UIPencilInteraction`;
+  one event seen by both is sent once.
+- Pages own their strokes: a canvas with `touch-action: none` keeps a Pencil
+  stroke from scrolling and from pull-to-refresh. The back and forward edge
+  swipes do not take Pencil touches.
+
+Settings > Apple Pencil > Open Pencil test opens a page built into the app
+(`test-pages/pencil.html`, at `https://pencil-test.zephium.invalid/`,
+never fetched and never kept in history). It shows the flag, counts taps and
+squeezes, logs each event's detail, draws with pointer events, and switches
+between pen and eraser on each tap. In debug builds the development driver's
+`{"op": "pencil_test"}` opens it and
+`{"op": "pencil", "kind": "tap" | "squeeze", "phase": "ended", "hover": [x, y]}`
+sends a made-up event through the same path as UIKit's.
 
 ## Pair with the Mac and sync
 

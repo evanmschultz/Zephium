@@ -115,6 +115,21 @@ describe("MobileController", () => {
     expect(commands(transport).at(-1)).toBe("tab_forward");
   });
 
+  it("opens the Pencil test page in a new tab, closing settings", async () => {
+    const { app, transport } = await started();
+    const before = app.state.tabs.length;
+    app.open("settings");
+    await app.openPencilTest();
+    expect(app.sheet).toBeNull();
+    expect(transport.calls.at(-1)).toEqual({ command: "pencil_test_open", args: {} });
+    expect(app.state.tabs).toHaveLength(before + 1);
+    expect(app.activeTab?.title).toBe("Pencil test");
+    transport.failNext("pencil_test_open");
+    await app.openPencilTest();
+    expect(app.notice).toBe("That did not work. Try again.");
+    app.dispose();
+  });
+
   it("shares and finds in the current page, closing the menu", async () => {
     const { app, transport } = await started();
     app.open("menu");

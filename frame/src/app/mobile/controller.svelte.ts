@@ -195,6 +195,12 @@ export class MobileController {
     if (tab) await this.#attempt(() => this.#call("tab_find", { id: tab.id }));
   }
 
+  /** Opens the built-in Apple Pencil test page in a new tab. */
+  async openPencilTest(): Promise<void> {
+    this.close();
+    await this.#attempt(() => this.#call("pencil_test_open", {}));
+  }
+
   async setSearchEngine(searchEngine: SearchEngine): Promise<void> {
     await this.#saveSettings({ ...this.state.settings, searchEngine });
   }

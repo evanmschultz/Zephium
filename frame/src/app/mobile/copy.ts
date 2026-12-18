@@ -99,4 +99,7 @@ export const copy = {
   startSearch: "Search or enter an address",
   recent: "Recently visited",
   failed: "That did not work. Try again.",
+  pencil: "Apple Pencil",
+  pencilHelp: "Pages hear a double-tap or squeeze of Apple Pencil. Try it on a test page.",
+  pencilTest: "Open Pencil test",
 } as const;

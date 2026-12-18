@@ -150,6 +150,12 @@ pub(crate) async fn mac_session(app: AppHandle) -> Reply<MacSession> {
     blocking(move || ops::mac_session(&app)).await
 }
 
+/// Opens the built-in Apple Pencil test page in a new tab.
+#[tauri::command]
+pub(crate) fn pencil_test_open(app: AppHandle) -> Reply<String> {
+    ops::open_pencil_test(&app)
+}
+
 #[tauri::command]
 pub(crate) fn settings_set(app: AppHandle, settings: Settings) {
     ops::set_settings(&app, settings);

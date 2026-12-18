@@ -97,6 +97,8 @@ type Commands = {
   sync_set_enabled: [{ enabled: boolean }, void];
   mac_session: [Record<string, never>, MacSession];
   settings_set: [{ settings: Settings }, void];
+  /** Opens the built-in Apple Pencil test page in a new tab; returns its id. */
+  pencil_test_open: [Record<string, never>, string];
 };
 
 export type Command = keyof Commands;

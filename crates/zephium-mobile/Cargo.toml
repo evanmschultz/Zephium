@@ -53,6 +53,8 @@ objc2-ui-kit = { version = "=0.3.2", default-features = false, features = [
   "UIApplication",
   "UIControl",
   "UIEvent",
+  "UIInteraction",
+  "UIPencilInteraction",
   "UIRefreshControl",
   "UIResponder",
   "UIScrollView",

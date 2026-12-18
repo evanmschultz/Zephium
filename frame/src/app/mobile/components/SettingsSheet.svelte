@@ -149,6 +149,14 @@
       {/if}
     </SettingsGroup>
 
+    <SettingsGroup title={copy.pencil} description={copy.pencilHelp}>
+      <div class="row">
+        <Button variant="secondary" onclick={() => void app.openPencilTest()}
+          >{copy.pencilTest}</Button
+        >
+      </div>
+    </SettingsGroup>
+
     {#if sync.paired}
       <SettingsGroup title={copy.onYourMac}>
         <MacSession {app} />

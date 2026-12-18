@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use super::pages::{self, on_main, PageAction};
-use super::{ops, Shared, MAIN_WINDOW};
+use super::{ops, pencil, Shared, MAIN_WINDOW};
+use crate::pencil_event::{Kind, Phase};
 
 const IN_FILE: &str = "debug-in.json";
 const OUT_FILE: &str = "debug-out.jsonl";
@@ -169,6 +170,25 @@ fn run_step(app: &AppHandle, dir: &Path, step: &Value) -> Value {
         }
         "share" => reply(ops::share(app, id())),
         "blocking" => json!(super::blocking::status()),
+        "pencil_test" => reply(ops::open_pencil_test(app)),
+        "pencil" => {
+            let kind = match text(step, "kind") {
+                Some("squeeze") => Kind::Squeeze,
+                _ => Kind::Tap,
+            };
+            let phase = match text(step, "phase") {
+                Some("began") => Phase::Began,
+                Some("changed") => Phase::Changed,
+                Some("cancelled") => Phase::Cancelled,
+                _ => Phase::Ended,
+            };
+            let hover = step
+                .get("hover")
+                .and_then(Value::as_array)
+                .and_then(|point| Some((point.first()?.as_f64()?, point.get(1)?.as_f64()?)));
+            on_main(app, move |app| pencil::fake(app, kind, phase, hover));
+            json!("sent")
+        }
         other => json!({"error": format!("unknown op {other}")}),
     }
 }

@@ -10,7 +10,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use objc2::rc::Retained;
-use objc2::MainThreadMarker;
+use objc2::runtime::AnyObject;
+use objc2::{msg_send, MainThreadMarker};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSDictionary, NSString, NSURL};
 use objc2_ui_kit::{UIApplication, UIViewAutoresizing};
@@ -18,14 +19,16 @@ use objc2_web_kit::WKContentRuleList;
 use tauri::{AppHandle, Manager};
 use wry::{
     AppleNavigationAction, AppleNavigationType, NavigationFailure, PageLoadEvent, WebViewBuilder,
-    WebViewExtIOS,
+    WebViewExtIOS, WryWebView,
 };
 
 use super::observer::PageObserver;
+use super::pencil;
 use super::ui::{self, PageUiDelegate};
 use super::{emit_state, ops, Shared, MAIN_WINDOW};
 use crate::layout::Layout;
 use crate::model::NEW_TAB_URL;
+use crate::pencil_event::{PENCIL_TEST_HTML, PENCIL_TEST_URL, SUPPORT_SCRIPT};
 
 struct Page {
     // Dropped first: it stops observing while the view is still alive.
@@ -124,6 +127,28 @@ fn navigation_policy(
     false
 }
 
+/// A main-frame navigation to the test page's address. The app's own load
+/// passes. WebKit would fetch the address for a reload or a step through
+/// history, and it never resolves, so the app loads the page again instead.
+/// A page's link or form does not reach it.
+fn test_page_policy(app: &AppHandle, id: &str, action: &AppleNavigationAction) -> bool {
+    match action.navigation_type {
+        AppleNavigationType::Other => true,
+        AppleNavigationType::Reload | AppleNavigationType::BackForward => {
+            let id = id.to_owned();
+            on_main(app, move |_| {
+                PAGES.with_borrow(|pages| {
+                    if let Some(page) = pages.views.get(&id) {
+                        load(&page.view, PENCIL_TEST_URL);
+                    }
+                });
+            });
+            false
+        }
+        _ => false,
+    }
+}
+
 /// What a person is told when a page did not load.
 fn failure_text(failure: NavigationFailure) -> &'static str {
     match failure {
@@ -162,6 +187,28 @@ fn slot(root: &objc2_ui_kit::UIView, layout: Option<Layout>) -> Option<CGRect> {
     })
 }
 
+/// Loads `url` in `view`. The Pencil test page comes from the app itself,
+/// under its own address, so it reloads and restores like any page.
+fn load(view: &wry::WebView, url: &str) {
+    if url != PENCIL_TEST_URL {
+        if let Err(error) = view.load_url(url) {
+            eprintln!("zephium-mobile: page not loaded: {error}");
+        }
+        return;
+    }
+    let Some(base) = NSURL::URLWithString(&NSString::from_str(PENCIL_TEST_URL)) else {
+        return;
+    };
+    let html = NSString::from_str(PENCIL_TEST_HTML);
+    let web = view.webview();
+    // SAFETY: WKWebView `loadHTMLString:baseURL:` with a string and a URL,
+    // on the main thread; the navigation it returns is not needed.
+    unsafe {
+        let _: Option<Retained<AnyObject>> =
+            msg_send![&*web, loadHTMLString: &*html, baseURL: &*base];
+    }
+}
+
 /// A tab not loading when its view is made was restored at launch.
 fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool, restored: bool) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -173,14 +220,19 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
     };
     let load_id = id.to_owned();
     let policy_app = app.clone();
+    let policy_id = id.to_owned();
     let failed_app = app.clone();
     let failed_id = id.to_owned();
     // No address yet: the view first takes its place and gets its delegates,
     // so the first load already shows in the right rect and can open dialogs.
     let built = WebViewBuilder::new()
         .with_incognito(private)
+        .with_initialization_script_for_main_only(SUPPORT_SCRIPT, true)
         .with_back_forward_navigation_gestures(true)
         .with_apple_navigation_action_handler(move |url, action| {
+            if url == PENCIL_TEST_URL && action.target_is_main_frame == Some(true) {
+                return test_page_policy(&policy_app, &policy_id, &action);
+            }
             navigation_policy(&policy_app, private, url, action)
         })
         .with_navigation_failure_handler(move |_, failure, _| {
@@ -228,10 +280,9 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
         web.setFrame(frame);
     }
     ui::enable_swipes(&web);
+    pencil::attach(mtm, app, &web);
     let observer = PageObserver::new(mtm, app.clone(), id.to_owned(), private, restored, web);
-    if let Err(error) = view.load_url(url) {
-        eprintln!("zephium-mobile: page not loaded: {error}");
-    }
+    load(&view, url);
     pages.views.insert(
         id.to_owned(),
         Page {
@@ -301,9 +352,7 @@ pub(crate) fn navigate(app: &AppHandle, id: String, url: String) {
     on_main(app, move |app| {
         PAGES.with_borrow_mut(|pages| {
             if let Some(page) = pages.views.get(&id) {
-                if let Err(error) = page.view.load_url(&url) {
-                    eprintln!("zephium-mobile: page not loaded: {error}");
-                }
+                load(&page.view, &url);
             }
             place(app, pages);
         });
@@ -375,6 +424,34 @@ pub(crate) fn gestures(
     on_main(app, move |_| {
         let web = PAGES.with_borrow(|pages| pages.views.get(&id).map(|p| p.view.webview()));
         done(web.map(|web| ui::gestures(&web)).unwrap_or_default());
+    });
+}
+
+/// Runs the script `make` builds in the active tab's page, when that page is
+/// shown; otherwise drops it. On the main thread.
+pub(crate) fn run_in_active(app: &AppHandle, make: impl FnOnce(&WryWebView) -> String) {
+    let id = {
+        let shared = app.state::<Shared>();
+        let model = shared.model();
+        model.active_id().map(str::to_owned)
+    };
+    let Some(id) = id else {
+        return;
+    };
+    let _ = PAGES.try_with(|pages| {
+        let Ok(pages) = pages.try_borrow() else {
+            return;
+        };
+        let Some(page) = pages.views.get(&id) else {
+            return;
+        };
+        let web = page.view.webview();
+        if web.isHidden() {
+            return;
+        }
+        if let Err(error) = page.view.evaluate_script(&make(&web)) {
+            eprintln!("zephium-mobile: page event not sent: {error}");
+        }
     });
 }
 

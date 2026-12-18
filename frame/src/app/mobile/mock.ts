@@ -271,6 +271,13 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       state.settings = { ...settings };
       emit();
     },
+    pencil_test_open: () => {
+      const opened = tab("https://pencil-test.zephium.invalid/", "Pencil test");
+      state.tabs.push(opened);
+      state.activeId = opened.id;
+      emit();
+      return opened.id;
+    },
   };
 
   return {

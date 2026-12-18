@@ -1,4 +1,5 @@
 import type {
+  AppletInfo,
   Args,
   Command,
   HistoryEntry,
@@ -61,6 +62,17 @@ const SEED: Array<[string, string]> = [
   ["https://doc.rust-lang.org/book/", "The Rust Programming Language"],
 ];
 
+const APPLET: AppletInfo = {
+  name: "lara",
+  server: "mac.tail1234.ts.net",
+  lastSyncAt: null,
+  lastError: null,
+  pendingEntries: 2,
+  pendingBlobs: 0,
+  syncing: false,
+  ready: true,
+};
+
 const MAC: MacSession = {
   spaces: [
     {
@@ -94,6 +106,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
   const noticeListeners = new Set<(message: string) => void>();
   const calls: MockTransport["calls"] = [];
   const failing = new Set<Command>();
+  const applets: AppletInfo[] = options.paired ? [{ ...APPLET }] : [];
   let nextTab = 1;
   let nextVisit = 1;
   const tab = (url: string, title: string, extra: Partial<Tab> = {}): Tab => ({
@@ -290,6 +303,30 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     settings_set: ({ settings }) => {
       state.settings = { ...settings };
       emit();
+    },
+    applets_list: () => applets.map((applet) => ({ ...applet })),
+    applet_pair: ({ link }) => {
+      const name = new URLSearchParams(link.slice(link.indexOf("?") + 1)).get("name");
+      if (!name) throw new Error("not an applet pairing link");
+      if (!applets.some((applet) => applet.name === name))
+        applets.push({ ...APPLET, name, ready: false });
+    },
+    applet_sync_now: ({ name }) => {
+      const applet = applets.find((item) => item.name === name);
+      if (!applet) throw new Error("not added");
+      Object.assign(applet, { lastSyncAt: now() * 1000, pendingEntries: 0, pendingBlobs: 0 });
+      return { ...applet };
+    },
+    applet_open: ({ name }) => {
+      const opened = tab(`applet://${name}/`, name);
+      state.tabs.push(opened);
+      state.activeId = opened.id;
+      emit();
+      return opened.id;
+    },
+    applet_remove: ({ name }) => {
+      const at = applets.findIndex((applet) => applet.name === name);
+      if (at >= 0) applets.splice(at, 1);
     },
     pencil_test_open: () => {
       const opened = tab("https://pencil-test.zephium.invalid/", "Pencil test");

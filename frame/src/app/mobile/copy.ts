@@ -59,6 +59,26 @@ export const copy = {
   privacy: "Privacy",
   contentBlocking: "Block ads and trackers",
   contentBlockingHelp: "Uses Zephium's built-in lists.",
+  applets: "Applets",
+  appletsHelp:
+    "Web apps you add from their own server. Each runs from a copy on this device and syncs its notes over Tailscale.",
+  appletsEmpty: "No applets yet.",
+  addApplet: "Add an applet",
+  appletPasteHelp: "Make a pairing link on the applet's server and paste it here.",
+  appletLinkLabel: "Applet pairing link",
+  appletPlaceholder: "zephium-applet://pair?…",
+  appletInvalid: "That is not an applet pairing link.",
+  appletAdd: "Add",
+  appletOpen: (name: string) => `Open ${name}`,
+  appletSyncNow: (name: string) => `Sync ${name} now`,
+  appletRemove: (name: string) => `Remove ${name}`,
+  appletRemoveConfirm: (name: string, unsent: number) =>
+    unsent === 0
+      ? `Remove ${name}? Its synced notes stay on its server. Its settings and other values kept only on this device are deleted.`
+      : `Remove ${name}? ${unsent} ${unsent === 1 ? "note or file" : "notes and files"} on this device ${unsent === 1 ? "is" : "are"} not synced yet and would be lost, with its settings and other values kept only on this device.`,
+  appletSyncing: "Syncing…",
+  appletUnsent: (n: number) => (n === 1 ? "1 change waits to sync" : `${n} changes wait to sync`),
+  appletNotReady: "Not on this device yet: opens once fetched",
   sync: "Sync with your Mac",
   syncHelp: "History syncs with Zephium on your Mac over Tailscale. Nothing goes through a cloud.",
   pairTitle: "Pair with your Mac",

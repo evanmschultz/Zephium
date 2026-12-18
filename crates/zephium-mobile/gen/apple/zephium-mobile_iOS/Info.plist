@@ -28,6 +28,14 @@
 				<string>zephium-sync</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.evanmschultz.zephium.applet-pairing</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>zephium-applet</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleVersion</key>
 	<string>0.1.0</string>

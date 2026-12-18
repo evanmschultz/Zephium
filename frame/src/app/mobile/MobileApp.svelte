@@ -127,7 +127,7 @@
   {:else if app.sheet === "history"}
     <HistorySheet {app} {transport} {wide} />
   {:else if app.sheet === "settings"}
-    <SettingsSheet {app} {wide} />
+    <SettingsSheet {app} {transport} {wide} />
   {:else if app.sheet === "mac"}
     <MacSheet {app} {wide} />
   {/if}

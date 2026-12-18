@@ -29,6 +29,8 @@ const PERMISSION_PROMPT: isize = 0;
 const ALERT_STYLE: isize = 1;
 const ACTION_DEFAULT: isize = 0;
 const ACTION_CANCEL: isize = 1;
+/// `UIAlertActionStyleDestructive`.
+const ACTION_DESTRUCTIVE: isize = 2;
 /// Longest dialog text shown, in characters.
 const MAX_DIALOG_CHARS: usize = 2_000;
 
@@ -382,6 +384,15 @@ impl Button {
         Self {
             label,
             style: ACTION_CANCEL,
+            action: Box::new(action),
+        }
+    }
+
+    /// A button for an act the person should weigh, drawn in red.
+    pub(crate) fn destructive(label: &'static str, action: impl FnOnce() + 'static) -> Self {
+        Self {
+            label,
+            style: ACTION_DESTRUCTIVE,
             action: Box::new(action),
         }
     }

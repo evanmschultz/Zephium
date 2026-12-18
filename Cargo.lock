@@ -7938,6 +7938,7 @@ dependencies = [
 name = "zephium-mobile"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "block2",
  "objc2",
  "objc2-core-foundation",
@@ -7945,6 +7946,10 @@ dependencies = [
  "objc2-ui-kit",
  "objc2-web-kit",
  "raw-window-handle",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "tauri",

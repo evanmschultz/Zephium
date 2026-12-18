@@ -20,7 +20,9 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Replaces `path` with `bytes` in one step: a reader sees the old file or
-/// the new one, never a part. The file is mode 0600 on Unix.
+/// the new one, never a part. The file is mode 0600 on Unix, and there the
+/// folder is synced after the rename, so a crash cannot bring back the old
+/// file once this returns.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
@@ -42,7 +44,17 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    fs::rename(temporary, path)
+    fs::rename(temporary, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Reads at most `max_bytes`; `None` when the file is missing, larger, or

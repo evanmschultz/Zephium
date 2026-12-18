@@ -1,5 +1,7 @@
 //! The Tauri app. iOS only.
 
+mod applet_door;
+mod applet_host;
 mod approval;
 mod blocking;
 mod commands;
@@ -110,6 +112,7 @@ pub(crate) fn emit_notice(app: &AppHandle, message: &str) {
 pub fn run() {
     let built = tauri::Builder::default()
         .manage(Shared::default())
+        .manage(applet_host::AppletState::default())
         .invoke_handler(tauri::generate_handler![
             commands::mobile_bootstrap,
             commands::tab_open,
@@ -136,6 +139,11 @@ pub fn run() {
             commands::mac_session,
             commands::settings_set,
             commands::pencil_test_open,
+            applet_host::applets_list,
+            applet_host::applet_pair,
+            applet_host::applet_sync_now,
+            applet_host::applet_open,
+            applet_host::applet_remove,
         ])
         .setup(|app| setup(app.handle()).map_err(|error| error.into()))
         .build(tauri::generate_context!());
@@ -201,6 +209,7 @@ fn setup(app: &AppHandle) -> Result<(), String> {
     if let Some(pending) = pending {
         approval::start(app, &pending);
     }
+    applet_host::start(app, &dir);
 
     let opening = app.clone();
     std::thread::Builder::new()
@@ -240,6 +249,7 @@ fn on_event(app: &AppHandle, event: RunEvent) {
         }
         RunEvent::Opened { urls } => {
             pair_link::opened(app, &urls);
+            applet_host::opened(app, &urls);
             return;
         }
         _ => return,
@@ -250,9 +260,11 @@ fn on_event(app: &AppHandle, event: RunEvent) {
             shared.sync.foreground(true);
             shared.sync.trigger(Trigger::Foreground);
             pages::on_main(app, pair_link::ask_waiting);
+            pages::on_main(app, applet_host::on_front);
         }
         WindowEvent::Focused(false) => {
             shared.sync.foreground(false);
+            applet_host::leaving(app);
             // The app may be suspended next: write buffered visits and sync
             // them inside a background task, which iOS lets finish.
             let Some(backend) = shared.backend() else {

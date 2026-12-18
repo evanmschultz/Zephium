@@ -67,7 +67,9 @@ pub struct PageState {
 const MAX_SAVED_TEXT: usize = 16 * 1024;
 
 fn restorable(url: &str) -> bool {
-    url == NEW_TAB_URL || url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    url == NEW_TAB_URL
+        || url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+        || crate::applet::is_applet_url(url)
 }
 
 impl Model {

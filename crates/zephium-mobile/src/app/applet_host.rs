@@ -1,0 +1,858 @@
+//! The applet bridge on iOS: the paired applets, their stores and copies,
+//! the `applet:` scheme the page views load them from, the door's calls, the
+//! sync worker, the pairing dialog, and the chrome's Applets commands. The
+//! logic is in `crate::applet`; this is the glue.
+//!
+//! Threads: door calls run in order on one thread, so a page's appends land
+//! in the order it made them; sync rounds run on another; a page request, a
+//! blob fetched for a page, and a first fetch of an applet's files each get
+//! a short-lived thread of their own, a few at a time.
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+
+use objc2::{msg_send, MainThreadMarker};
+use objc2_foundation::NSString;
+use objc2_ui_kit::UIApplication;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager};
+use url::Url;
+use wry::http::{Request as HttpRequest, Response as HttpResponse};
+use wry::RequestAsyncResponder;
+
+use super::pages::{self, on_main};
+use super::ui::{self, Button};
+use super::{applet_door, emit_notice, emit_state, scene, Shared};
+use crate::applet::calls::{self, Call, CallId, SINCE_BYTES};
+use crate::applet::copy::{offline_page, Copy, Updated};
+use crate::applet::link::{self, AppletLink, LinkError};
+use crate::applet::net::Https;
+use crate::applet::registry::{Opened, Registry};
+use crate::applet::store::{Status, Store};
+use crate::applet::{self as bridge, sync, AppletInfo, Clock, SystemClock, APPLET_SCHEME};
+
+/// The event that carries the Applets list to the chrome after a change.
+pub(crate) const APPLETS_EVENT: &str = "mobile://applets";
+/// How often an open applet syncs.
+const PERIOD: Duration = Duration::from_secs(180);
+/// Page requests and blob fetches running at once, at most.
+const MAX_SIDE_CALLS: usize = 4;
+
+type Reply<T> = Result<T, String>;
+type Done = Box<dyn FnOnce(Result<(), String>, Status) + Send>;
+
+enum Job {
+    /// One round for one applet; `done` hears how it ended.
+    Round(String, Option<Done>),
+    /// One round for every applet with work, as the app leaves the front.
+    Leaving(Box<dyn FnOnce() + Send>),
+}
+
+struct DoorJob {
+    tab: String,
+    generation: u64,
+    name: String,
+    text: String,
+    limited: bool,
+}
+
+/// One opened applet.
+struct Applet {
+    link: Mutex<AppletLink>,
+    store: Mutex<Store>,
+    copy: Copy,
+}
+
+#[derive(Default)]
+pub(crate) struct AppletState {
+    hub: OnceLock<Arc<Hub>>,
+}
+
+struct Hub {
+    registry: Registry,
+    /// The applets opened now; pairing and removing go through it.
+    applets: Opened<Applet>,
+    syncing: Mutex<HashSet<String>>,
+    fetching: Mutex<HashSet<String>>,
+    /// Tabs showing an applet now: tab id to name.
+    tabs: Mutex<HashMap<String, String>>,
+    jobs: Mutex<Option<Sender<Job>>>,
+    calls: Mutex<Option<Sender<DoorJob>>>,
+    side_calls: AtomicUsize,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn hub(app: &AppHandle) -> Option<Arc<Hub>> {
+    app.try_state::<AppletState>()?.hub.get().cloned()
+}
+
+impl Hub {
+    /// The opened applet `name`, opening its store when needed.
+    fn applet(&self, name: &str) -> Reply<Arc<Applet>> {
+        self.applets.get_or_open(name, |paired, paths| {
+            let store = Store::open(&paths).map_err(|e| e.to_string())?;
+            Ok(Applet {
+                link: Mutex::new(paired.link),
+                store: Mutex::new(store),
+                copy: Copy::new(&paths.copy(), name),
+            })
+        })
+    }
+
+    /// The person asked for a sync: entries the server refused go again.
+    fn retry_refused(&self, applet: &Applet) {
+        if let Err(error) = lock(&applet.store).retry_refused() {
+            eprintln!("zephium-mobile: refused entries not set to go again: {error}");
+        }
+    }
+
+    fn info(&self, name: &str) -> Option<AppletInfo> {
+        let paired = self.registry.get(name)?;
+        let (status, ready) = match self.applet(name) {
+            Ok(applet) => (
+                lock(&applet.store).status().unwrap_or_default(),
+                applet.copy.current().is_some(),
+            ),
+            Err(_) => (Status::default(), false),
+        };
+        Some(AppletInfo {
+            name: name.to_owned(),
+            server: paired.link.base.authority(),
+            last_sync_at: status.last_sync_ms,
+            last_error: status.last_error,
+            pending_entries: status.pending_entries,
+            pending_blobs: status.pending_blobs,
+            syncing: lock(&self.syncing).contains(name),
+            ready,
+        })
+    }
+
+    fn list(&self) -> Vec<AppletInfo> {
+        self.registry
+            .list()
+            .iter()
+            .filter_map(|p| self.info(&p.link.name))
+            .collect()
+    }
+
+    fn status_json(&self, applet: &Applet) -> Value {
+        let link = lock(&applet.link).clone();
+        let status = lock(&applet.store).status().unwrap_or_default();
+        calls::status_json(&link, &status, lock(&self.syncing).contains(&link.name))
+    }
+
+    fn trigger(&self, job: Job) {
+        if let Some(tx) = lock(&self.jobs).as_ref() {
+            let _ = tx.send(job);
+        }
+    }
+
+    /// Takes a side-call slot, if one is free.
+    fn side_slot(self: &Arc<Self>) -> Option<SideSlot> {
+        let taken = self.side_calls.fetch_add(1, Ordering::AcqRel);
+        if taken >= MAX_SIDE_CALLS {
+            self.side_calls.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(SideSlot(self.clone()))
+    }
+}
+
+struct SideSlot(Arc<Hub>);
+
+impl Drop for SideSlot {
+    fn drop(&mut self) {
+        self.0.side_calls.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Sends the Applets list to the chrome.
+fn emit_list(app: &AppHandle) {
+    if let Some(hub) = hub(app) {
+        if let Err(error) = app.emit(APPLETS_EVENT, hub.list()) {
+            eprintln!("zephium-mobile: applets event not sent: {error}");
+        }
+    }
+}
+
+/// Makes the hub and starts its threads. `data_dir` is Application Support.
+pub(crate) fn start(app: &AppHandle, data_dir: &Path) {
+    let registry = Registry::new(data_dir);
+    let hub = Arc::new(Hub {
+        applets: Opened::new(registry.clone()),
+        registry,
+        syncing: Mutex::new(HashSet::new()),
+        fetching: Mutex::new(HashSet::new()),
+        tabs: Mutex::new(HashMap::new()),
+        jobs: Mutex::new(None),
+        calls: Mutex::new(None),
+        side_calls: AtomicUsize::new(0),
+    });
+    let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let (call_tx, call_rx) = mpsc::channel::<DoorJob>();
+    *lock(&hub.jobs) = Some(job_tx);
+    *lock(&hub.calls) = Some(call_tx);
+    if app.state::<AppletState>().hub.set(hub).is_err() {
+        return;
+    }
+    let sync_app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("zephium-applet-sync".into())
+        .spawn(move || sync_worker(&sync_app, &job_rx));
+    if let Err(error) = spawned {
+        eprintln!("zephium-mobile: applet sync thread not started: {error}");
+    }
+    let door_app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("zephium-applet-door".into())
+        .spawn(move || {
+            while let Ok(job) = call_rx.recv() {
+                run_call(&door_app, job);
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("zephium-mobile: applet door thread not started: {error}");
+    }
+}
+
+fn sync_worker(app: &AppHandle, jobs: &mpsc::Receiver<Job>) {
+    loop {
+        let job = match jobs.recv_timeout(PERIOD) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => {
+                let Some(hub) = hub(app) else { continue };
+                let open: HashSet<String> = lock(&hub.tabs).values().cloned().collect();
+                for name in open {
+                    let _ = run_round(app, &hub, &name);
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let Some(hub) = hub(app) else { continue };
+        match job {
+            Job::Round(name, done) => {
+                let outcome = run_round(app, &hub, &name);
+                if let Some(done) = done {
+                    let (result, status) = outcome.unwrap_or_else(|e| (Err(e), Status::default()));
+                    done(result, status);
+                }
+            }
+            Job::Leaving(done) => {
+                let open: HashSet<String> = lock(&hub.tabs).values().cloned().collect();
+                for paired in hub.registry.list() {
+                    let name = paired.link.name;
+                    let pending = hub
+                        .info(&name)
+                        .is_some_and(|i| i.pending_entries + i.pending_blobs > 0);
+                    if pending || open.contains(&name) {
+                        let _ = run_round(app, &hub, &name);
+                    }
+                }
+                done();
+            }
+        }
+    }
+}
+
+/// One round for `name`; tells its pages and the chrome how it ended.
+fn run_round(app: &AppHandle, hub: &Arc<Hub>, name: &str) -> Reply<(Result<(), String>, Status)> {
+    let applet = hub.applet(name)?;
+    lock(&hub.syncing).insert(name.to_owned());
+    emit_list(app);
+    let link = lock(&applet.link).clone();
+    let (result, status) = sync::round_and_record(&applet.store, &link, &Https, &SystemClock);
+    lock(&hub.syncing).remove(name);
+    let mut detail = calls::status_json(&link, &status, false);
+    let pulled = result.as_ref().map_or(0, |r| r.pulled);
+    detail["pulled"] = json!(pulled);
+    applet_door::broadcast(app, name.to_owned(), calls::sync_event_script(&detail));
+    emit_list(app);
+    Ok((result.map(|_| ()).map_err(|e| e.to_string()), status))
+}
+
+/// A page's call, from the main thread: queued for the door thread.
+pub(crate) fn call(
+    app: &AppHandle,
+    tab: String,
+    generation: u64,
+    name: String,
+    text: String,
+    limited: bool,
+) {
+    let Some(hub) = hub(app) else {
+        return;
+    };
+    if let Some(tx) = lock(&hub.calls).as_ref() {
+        let _ = tx.send(DoorJob {
+            tab,
+            generation,
+            name,
+            text,
+            limited,
+        });
+    };
+}
+
+fn run_call(app: &AppHandle, job: DoorJob) {
+    let Ok((id, call)) = calls::parse(&job.text) else {
+        return;
+    };
+    let (tab, generation, name) = (job.tab.clone(), job.generation, job.name.clone());
+    let answer = |result: Result<Value, String>| {
+        let script = calls::settle_script(&id, &result);
+        applet_door::reply(app, tab.clone(), generation, name.clone(), script);
+    };
+    if job.limited {
+        return answer(Err("too many host calls at once; try again shortly".into()));
+    }
+    let call = match call {
+        Ok(call) => call,
+        Err(error) => return answer(Err(error)),
+    };
+    let Some(hub) = hub(app) else {
+        return answer(Err("the applet host is not ready".into()));
+    };
+    let applet = match hub.applet(&job.name) {
+        Ok(applet) => applet,
+        Err(error) => return answer(Err(error)),
+    };
+    let clock = SystemClock;
+    let result = match call {
+        Call::Append { kind, payload, id } => {
+            let device = lock(&applet.link).device.clone();
+            lock(&applet.store)
+                .append(&device, clock.now_ms(), &kind, &payload, id.as_deref())
+                .map(|a| json!({"order": a.order, "id": a.id, "device": a.device, "seq": a.seq, "time": a.time}))
+                .map_err(|e| e.to_string())
+        }
+        Call::Since { after, limit } => lock(&applet.store)
+            .since(after, limit, SINCE_BYTES)
+            .map(|page| {
+                let entries: Vec<Value> = page.entries.iter().map(calls::entry_json).collect();
+                json!({"entries": entries, "last": page.last, "more": page.more})
+            })
+            .map_err(|e| e.to_string()),
+        Call::BlobPut { bytes } => {
+            let size = bytes.len();
+            lock(&applet.store)
+                .put_blob(&bytes)
+                .map(|hash| json!({"hash": hash, "size": size}))
+                .map_err(|e| e.to_string())
+        }
+        Call::BlobGet { hash } => {
+            let local = lock(&applet.store).get_blob(&hash);
+            match local {
+                Ok(Some(bytes)) => Ok(calls::blob_json(Some(&bytes))),
+                Ok(None) => {
+                    return side_call(app, &hub, job, id.clone(), applet, move |applet| {
+                        let link = lock(&applet.link).clone();
+                        sync::fetch_blob(&applet.store, &link, &Https, &SystemClock, &hash)
+                            .map(|bytes| calls::blob_json(bytes.as_deref()))
+                            .map_err(|e| e.to_string())
+                    })
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        Call::KvGet { key } => lock(&applet.store)
+            .kv_get(&key)
+            .map(|v| v.unwrap_or(Value::Null))
+            .map_err(|e| e.to_string()),
+        Call::KvSet { key, value } => lock(&applet.store)
+            .kv_set(&key, &value)
+            .map(|()| Value::Null)
+            .map_err(|e| e.to_string()),
+        Call::KvDelete { key } => lock(&applet.store)
+            .kv_delete(&key)
+            .map(Value::Bool)
+            .map_err(|e| e.to_string()),
+        Call::SyncStatus => Ok(hub.status_json(&applet)),
+        Call::SyncNow => {
+            hub.retry_refused(&applet);
+            let reply_app = app.clone();
+            let reply_hub = hub.clone();
+            let reply_applet = applet.clone();
+            let (tab, generation, name, id) = (tab.clone(), generation, name.clone(), id.clone());
+            hub.trigger(Job::Round(
+                job.name.clone(),
+                Some(Box::new(move |_, _| {
+                    let status = reply_hub.status_json(&reply_applet);
+                    let script = calls::settle_script(&id, &Ok(status));
+                    applet_door::reply(&reply_app, tab, generation, name, script);
+                })),
+            ));
+            return;
+        }
+        Call::Request(request) => {
+            return side_call(app, &hub, job, id.clone(), applet, move |applet| {
+                let link = lock(&applet.link).clone();
+                calls::send_api(&link, &Https, &request)
+            });
+        }
+    };
+    answer(result);
+}
+
+/// Runs a slow call on its own thread, a few at a time.
+fn side_call(
+    app: &AppHandle,
+    hub: &Arc<Hub>,
+    job: DoorJob,
+    id: CallId,
+    applet: Arc<Applet>,
+    work: impl FnOnce(&Applet) -> Result<Value, String> + Send + 'static,
+) {
+    let Some(slot) = hub.side_slot() else {
+        let script = calls::settle_script(
+            &id,
+            &Err("too many requests are running; try again shortly".into()),
+        );
+        applet_door::reply(app, job.tab, job.generation, job.name, script);
+        return;
+    };
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("zephium-applet-call".into())
+        .spawn(move || {
+            let _slot = slot;
+            let result = work(&applet);
+            let script = calls::settle_script(&id, &result);
+            applet_door::reply(&app, job.tab, job.generation, job.name, script);
+        });
+    if let Err(error) = spawned {
+        eprintln!("zephium-mobile: applet call thread not started: {error}");
+    }
+}
+
+/// Tab `tab` now shows applet `name`, or no applet.
+pub(crate) fn tab_shows(app: &AppHandle, tab: &str, name: Option<String>) {
+    let Some(hub) = hub(app) else {
+        return;
+    };
+    let opened = {
+        let mut tabs = lock(&hub.tabs);
+        let before = tabs.get(tab).cloned();
+        match &name {
+            Some(name) => tabs.insert(tab.to_owned(), name.clone()),
+            None => tabs.remove(tab),
+        };
+        name.filter(|n| before.as_ref() != Some(n))
+    };
+    if let Some(name) = opened {
+        if hub.registry.get(&name).is_some() {
+            refresh_copy(app, &hub, &name);
+            hub.trigger(Job::Round(name, None));
+        }
+    }
+}
+
+/// Fetches the applet's files in the background when the server has a new
+/// version; the next start of the applet uses them (`Copy::start`), and
+/// entries the server refused go again, since it may read them now. Once at
+/// a time.
+fn refresh_copy(app: &AppHandle, hub: &Arc<Hub>, name: &str) {
+    if !lock(&hub.fetching).insert(name.to_owned()) {
+        return;
+    }
+    let hub = hub.clone();
+    let app = app.clone();
+    let name = name.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("zephium-applet-files".into())
+        .spawn(move || {
+            if let Ok(applet) = hub.applet(&name) {
+                let link = lock(&applet.link).clone();
+                match applet.copy.update(&link, &Https) {
+                    Ok(Updated::New(_) | Updated::Next(_)) => hub.retry_refused(&applet),
+                    Ok(Updated::Same(_)) => {}
+                    Err(error) => {
+                        eprintln!("zephium-mobile: the applet {name} was not updated: {error}");
+                    }
+                }
+            }
+            lock(&hub.fetching).remove(&name);
+            emit_list(&app);
+        });
+    if let Err(error) = spawned {
+        eprintln!("zephium-mobile: applet files thread not started: {error}");
+    }
+}
+
+fn response(status: u16, media_type: &str, bytes: Vec<u8>) -> HttpResponse<Cow<'static, [u8]>> {
+    HttpResponse::builder()
+        .status(status)
+        .header("Content-Type", media_type)
+        .header("Cache-Control", "no-cache")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Cow::Owned(bytes))
+        .unwrap_or_else(|_| HttpResponse::new(Cow::Borrowed(&[][..])))
+}
+
+/// The `applet:` scheme of tab `tab`'s page view: the applet's own files
+/// from its kept copy, only while the view shows that applet or is opening
+/// it (`applet_door::serves`), so a web page in the tab gets nothing. With no
+/// copy yet, the first request fetches one (once at a time); with no network
+/// either, the entry page says so in plain words.
+pub(crate) fn scheme_handler(
+    app: AppHandle,
+    tab: String,
+) -> impl Fn(wry::WebViewId<'_>, HttpRequest<Vec<u8>>, RequestAsyncResponder) + Send + Sync + 'static
+{
+    move |_, request, responder| {
+        let app = app.clone();
+        let uri = request.uri().to_string();
+        // WebKit starts scheme tasks on the main thread, where the tab's
+        // state lives; anywhere else the request is refused.
+        let serves = MainThreadMarker::new().is_some()
+            && bridge::applet_name_of(&uri).is_some_and(|name| applet_door::serves(&tab, &name));
+        if !serves {
+            responder.respond(response(404, "text/plain", b"not found".to_vec()));
+            return;
+        }
+        let method = request.method().as_str().to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("zephium-applet-file".into())
+            .spawn(move || responder.respond(serve(&app, &uri, &method)));
+        if let Err(error) = spawned {
+            eprintln!("zephium-mobile: applet file thread not started: {error}");
+        }
+    }
+}
+
+fn serve(app: &AppHandle, uri: &str, method: &str) -> HttpResponse<Cow<'static, [u8]>> {
+    let Ok(url) = Url::parse(uri) else {
+        return response(400, "text/plain", b"bad address".to_vec());
+    };
+    let Some(name) = bridge::applet_name_of(uri) else {
+        return response(404, "text/plain", b"not found".to_vec());
+    };
+    if method != "GET" && method != "HEAD" {
+        return response(405, "text/plain", b"GET only".to_vec());
+    }
+    let Some(hub) = hub(app) else {
+        return response(503, "text/plain", b"not ready".to_vec());
+    };
+    let applet = match hub.applet(&name) {
+        Ok(applet) => applet,
+        Err(error) => {
+            return response(
+                404,
+                "text/html; charset=utf-8",
+                offline_page(&name, &error).into_bytes(),
+            )
+        }
+    };
+    let path = url.path();
+    let entry = matches!(path, "" | "/" | "/index.html");
+    if entry {
+        // The applet starts: a version fetched while it was open goes in place.
+        if let Err(error) = applet.copy.start() {
+            eprintln!("zephium-mobile: the applet {name}'s new version waits: {error}");
+        }
+    }
+    if let Some(served) = applet.copy.serve(path) {
+        return response(200, &served.media_type, served.bytes);
+    }
+    if !entry || applet.copy.current().is_some() {
+        return response(404, "text/plain", b"not found".to_vec());
+    }
+    // The first start: fetch the copy now, once at a time.
+    let why = if lock(&hub.fetching).insert(name.clone()) {
+        let link = lock(&applet.link).clone();
+        let result = applet.copy.update(&link, &Https);
+        lock(&hub.fetching).remove(&name);
+        emit_list(app);
+        match result {
+            Ok(_) => match applet.copy.serve(path) {
+                Some(served) => return response(200, &served.media_type, served.bytes),
+                None => "the fetched copy has no start page".to_owned(),
+            },
+            Err(error) => error.to_string(),
+        }
+    } else {
+        "it is being fetched now; reload in a moment".to_owned()
+    };
+    response(
+        200,
+        "text/html; charset=utf-8",
+        offline_page(&name, &why).into_bytes(),
+    )
+}
+
+/// Whether tab `tab`'s page view may navigate to applet address `url`. A
+/// main-frame navigation admitted lets the view fetch that applet's files.
+pub(crate) fn admits(
+    app: &AppHandle,
+    tab: &str,
+    url: &str,
+    action: &wry::AppleNavigationAction,
+) -> bool {
+    let Some(hub) = hub(app) else {
+        return false;
+    };
+    let kind = match action.navigation_type {
+        wry::AppleNavigationType::BackForward | wry::AppleNavigationType::Reload => {
+            bridge::NavKind::History
+        }
+        _ => bridge::NavKind::Page,
+    };
+    let source = action
+        .source
+        .as_ref()
+        .map(|s| (s.scheme.as_str(), s.host.as_str(), s.is_main_frame));
+    let admitted = bridge::admits_navigation(
+        url,
+        |name| hub.registry.get(name).is_some(),
+        action.target_is_main_frame,
+        kind,
+        source,
+        applet_door::is_expected(tab, url),
+    );
+    if admitted && action.target_is_main_frame == Some(true) {
+        applet_door::admitted(tab, url);
+    }
+    admitted
+}
+
+/// The app leaves the front: each applet with notes to send, or open, gets
+/// one more round inside a background task iOS lets finish.
+pub(crate) fn leaving(app: &AppHandle) {
+    let Some(hub) = hub(app) else {
+        return;
+    };
+    let task = begin_background_task();
+    let ending = app.clone();
+    hub.trigger(Job::Leaving(Box::new(move || {
+        on_main(&ending, move |_| end_background_task(task));
+    })));
+}
+
+/// `UIBackgroundTaskInvalid`.
+const NO_TASK: usize = 0;
+
+thread_local! {
+    static TASK: Cell<usize> = const { Cell::new(NO_TASK) };
+}
+
+fn begin_background_task() -> usize {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return NO_TASK;
+    };
+    if TASK.get() != NO_TASK {
+        return NO_TASK;
+    }
+    let application = UIApplication::sharedApplication(mtm);
+    let name = NSString::from_str("Zephium applet sync");
+    let expired = block2::RcBlock::new(|| end_background_task(TASK.get()));
+    // SAFETY: UIApplication `beginBackgroundTaskWithName:expirationHandler:`
+    // with its documented argument types, on the main thread.
+    let task: usize = unsafe {
+        msg_send![&*application, beginBackgroundTaskWithName: &*name, expirationHandler: &*expired]
+    };
+    TASK.set(task);
+    task
+}
+
+fn end_background_task(task: usize) {
+    if task == NO_TASK || TASK.get() != task {
+        return;
+    }
+    TASK.set(NO_TASK);
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let application = UIApplication::sharedApplication(mtm);
+    // SAFETY: UIApplication `endBackgroundTask:` with a task it returned, on
+    // the main thread.
+    unsafe {
+        let () = msg_send![&*application, endBackgroundTask: task];
+    }
+}
+
+thread_local! {
+    /// The newest opened or pasted pairing link, until its dialog shows.
+    static WAITING: RefCell<Option<Result<AppletLink, LinkError>>> = const { RefCell::new(None) };
+    /// A pairing dialog is on screen.
+    static ASKING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// iOS opened the app with `urls`; addresses of other schemes are ignored.
+pub(crate) fn opened(app: &AppHandle, urls: &[Url]) {
+    let Some(read) = link::read_opened(urls.iter().map(Url::as_str)) else {
+        return;
+    };
+    WAITING.set(Some(read));
+    on_main(app, ask_waiting);
+}
+
+/// Shows the waiting link's dialog once the window is in front; called again
+/// when the window comes to the front. One dialog at a time.
+pub(crate) fn ask_waiting(app: &AppHandle) {
+    if ASKING.get() {
+        return;
+    }
+    let Some(presenter) = scene::front_window(app).and_then(|window| ui::window_presenter(&window))
+    else {
+        return;
+    };
+    let Some(waiting) = WAITING.take() else {
+        return;
+    };
+    let asking = Rc::new(Asking(app.clone()));
+    ASKING.set(true);
+    match waiting {
+        Ok(link) => {
+            let before = hub(app)
+                .and_then(|hub| hub.registry.get(&link.name))
+                .map(|paired| paired.link);
+            let title = link::confirm_title(&link);
+            let message = link::confirm_message(&link, before.as_ref());
+            let moves = link::moves_server(&link, before.as_ref());
+            let cancel = Rc::clone(&asking);
+            let pair_app = app.clone();
+            let confirm = move || {
+                drop(asking);
+                // Disk work (the registry, the store, a repair) runs off the
+                // main thread.
+                let spawned = std::thread::Builder::new()
+                    .name("zephium-applet-pair".into())
+                    .spawn(move || match pair(&pair_app, &link) {
+                        Ok(()) => emit_notice(&pair_app, &link::paired_notice(&link)),
+                        Err(error) => emit_notice(&pair_app, &error),
+                    });
+                if let Err(error) = spawned {
+                    eprintln!("zephium-mobile: applet pairing thread not started: {error}");
+                }
+            };
+            let buttons = vec![
+                Button::cancel(link::CANCEL_BUTTON, move || drop(cancel)),
+                if moves {
+                    Button::destructive(link::CONFIRM_BUTTON, confirm)
+                } else {
+                    Button::new(link::CONFIRM_BUTTON, confirm)
+                },
+            ];
+            ui::alert(&presenter, &title, &message, buttons);
+        }
+        Err(error) => {
+            let buttons = vec![Button::cancel(link::OK_BUTTON, move || drop(asking))];
+            ui::alert(
+                &presenter,
+                link::REFUSED_TITLE,
+                &link::refused_message(&error),
+                buttons,
+            );
+        }
+    }
+}
+
+/// Held by the dialog's buttons; the dialog has closed once the last goes.
+struct Asking(AppHandle);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        ASKING.set(false);
+        on_main(&self.0, ask_waiting);
+    }
+}
+
+/// Keeps a confirmed pairing. A new device id for an applet already here
+/// takes over its unsent notes; nothing local is dropped.
+fn pair(app: &AppHandle, link: &AppletLink) -> Reply<()> {
+    let hub = hub(app).ok_or("the applet host is not ready")?;
+    let before = hub
+        .applets
+        .pair(link, SystemClock.now_ms())
+        .map_err(|e| e.to_string())?;
+    let applet = hub.applet(&link.name)?;
+    *lock(&applet.link) = link.clone();
+    let device_changed = before.is_some_and(|b| b.link.device != link.device);
+    if device_changed {
+        lock(&applet.store)
+            .repair(&link.device)
+            .map_err(|e| e.to_string())?;
+    }
+    emit_list(app);
+    refresh_copy(app, &hub, &link.name);
+    hub.trigger(Job::Round(link.name.clone(), None));
+    Ok(())
+}
+
+/// The window came to the front.
+pub(crate) fn on_front(app: &AppHandle) {
+    ask_waiting(app);
+}
+
+#[tauri::command(async)]
+pub(crate) fn applets_list(app: AppHandle) -> Vec<AppletInfo> {
+    hub(&app).map(|hub| hub.list()).unwrap_or_default()
+}
+
+/// A link pasted in Settings: checked, then the same native dialog as a
+/// link iOS opens.
+#[tauri::command]
+pub(crate) fn applet_pair(app: AppHandle, link: String) -> Reply<()> {
+    let parsed = AppletLink::parse(&link).map_err(|error| link::refused_message(&error))?;
+    WAITING.set(Some(Ok(parsed)));
+    on_main(&app, ask_waiting);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn applet_sync_now(app: AppHandle, name: String) -> Reply<AppletInfo> {
+    let hub = hub(&app).ok_or("the applet host is not ready")?;
+    hub.registry.get(&name).ok_or("this applet is not added")?;
+    if let Ok(applet) = hub.applet(&name) {
+        hub.retry_refused(&applet);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    hub.trigger(Job::Round(
+        name.clone(),
+        Some(Box::new(move |_, _| {
+            let _ = tx.send(());
+        })),
+    ));
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = rx.recv_timeout(Duration::from_secs(600));
+        hub.info(&name)
+            .ok_or_else(|| "this applet is not added".to_owned())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Opens applet `name` in a new tab.
+#[tauri::command]
+pub(crate) fn applet_open(app: AppHandle, name: String) -> Reply<String> {
+    let hub = hub(&app).ok_or("the applet host is not ready")?;
+    hub.registry.get(&name).ok_or("this applet is not added")?;
+    let url = format!("{APPLET_SCHEME}://{name}/");
+    let id = app
+        .state::<Shared>()
+        .model()
+        .open(&url, false)
+        .map_err(|e| e.to_string())?;
+    pages::refresh(&app);
+    emit_state(&app);
+    Ok(id)
+}
+
+/// Removes applet `name` and every file it kept here. The chrome asks first.
+#[tauri::command(async)]
+pub(crate) fn applet_remove(app: AppHandle, name: String) -> Reply<()> {
+    let hub = hub(&app).ok_or("the applet host is not ready")?;
+    let removed = hub.applets.remove(&name).map_err(|e| e.to_string());
+    emit_list(&app);
+    removed
+}

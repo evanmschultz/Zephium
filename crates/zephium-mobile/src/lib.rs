@@ -7,6 +7,7 @@
 //! Desktop hosts compile only the pure modules below, so the workspace's
 //! clippy and tests stay green on macOS and Windows.
 
+pub mod applet;
 pub mod approval;
 pub mod backend;
 pub mod camera;

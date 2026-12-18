@@ -7,13 +7,15 @@
   import Switch from "$shared/ui/Switch";
   import type { MobileController } from "../controller.svelte";
   import { copy } from "../copy";
-  import type { SearchEngine } from "../ipc";
+  import type { SearchEngine, Transport } from "../ipc";
   import { relativeTime } from "../model/format";
   import { isPairingLink } from "../model/pairing";
+  import AppletsGroup from "./AppletsGroup.svelte";
   import MacSession from "./MacSession.svelte";
   import Sheet from "./Sheet.svelte";
 
-  let { app, wide }: { app: MobileController; wide: boolean } = $props();
+  let { app, transport, wide }: { app: MobileController; transport: Transport; wide: boolean } =
+    $props();
 
   const uid = $props.id();
   let link = $state("");
@@ -179,6 +181,8 @@
         </div>
       {/if}
     </SettingsGroup>
+
+    <AppletsGroup {app} {transport} />
 
     <SettingsGroup title={copy.pencil} description={copy.pencilHelp}>
       <div class="row">

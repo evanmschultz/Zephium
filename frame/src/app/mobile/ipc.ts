@@ -80,6 +80,20 @@ type MacSpace = {
 
 export type MacSession = { spaces: MacSpace[] };
 
+/** A paired applet as Settings shows it; times are epoch milliseconds. */
+export type AppletInfo = {
+  name: string;
+  /** The applet server's name and port. */
+  server: string;
+  lastSyncAt?: number | null;
+  lastError?: string | null;
+  pendingEntries: number;
+  pendingBlobs: number;
+  syncing: boolean;
+  /** A copy is on this device, so the applet opens offline. */
+  ready: boolean;
+};
+
 /** CSS px insets of the page area inside the window. */
 export type PageLayout = {
   top: number;
@@ -121,6 +135,14 @@ type Commands = {
   settings_set: [{ settings: Settings }, void];
   /** Opens the built-in Apple Pencil test page in a new tab; returns its id. */
   pencil_test_open: [Record<string, never>, string];
+  applets_list: [Record<string, never>, AppletInfo[]];
+  /** Checks a pasted applet pairing link; native then asks the person to confirm. */
+  applet_pair: [{ link: string }, void];
+  applet_sync_now: [{ name: string }, AppletInfo];
+  /** Opens the applet in a new tab; returns its id. */
+  applet_open: [{ name: string }, string];
+  /** Removes the applet and every note it kept on this device. */
+  applet_remove: [{ name: string }, void];
 };
 
 export type Command = keyof Commands;

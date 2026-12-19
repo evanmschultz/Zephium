@@ -8,7 +8,9 @@
 //! and each page view gets its own as well, in case WebKit's content view
 //! ever keeps the event to its own view. Whichever fires first is sent; the
 //! same event seen by a second interaction is dropped by its timestamp.
-//! Only the active tab's page receives the event, and only while it is shown.
+//! The shown page under the pencil's hover point receives the event, in a
+//! split either pane; with no point over a page, the active tab's page
+//! receives it, with no point, and only while it is shown.
 //!
 //! Hover and touch samples, the page's calls and the ink surface live in
 //! `pencil_page.rs`; this file also holds what both share: the clocks, the
@@ -263,8 +265,19 @@ fn deliver(app: &AppHandle, mtm: MainThreadMarker, input: Input) {
     };
     let preferred = PreferredAction::from_raw(raw.0);
     let time = event_unix_ms(now_unix_ms(), uptime(), input.uptime);
-    pages::run_in_active(app, move |web| {
-        let hover = input.hover.and_then(|pose| {
+    // The page under the pencil gets the event, in a split either pane; with
+    // no page under it, the active one gets it without the point.
+    // A made-up pose (the development driver) has no view: its point is in
+    // the active page's view, so it stays with the active page.
+    let at = input
+        .hover
+        .as_ref()
+        .and_then(|pose| pose.view.clone().map(|view| (view, pose.point)));
+    let made_up = input.hover.as_ref().is_some_and(|pose| pose.view.is_none());
+    let at_ref = at.as_ref().map(|(view, point)| (&**view, *point));
+    pages::run_in_pencil_target(app, at_ref, move |web, with_point| {
+        let keep = with_point || made_up;
+        let hover = input.hover.filter(|_| keep).and_then(|pose| {
             let page: &UIView = web;
             let from = pose.view.as_deref().unwrap_or(page);
             Hover::new(

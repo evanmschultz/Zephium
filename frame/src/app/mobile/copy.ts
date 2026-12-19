@@ -63,7 +63,7 @@ export const copy = {
   engines: { duckduckgo: "DuckDuckGo", google: "Google" },
   pageLayout: "Page layout",
   pageLayoutHelp:
-    "Whole screen gives the page all of it. Tap the round floating button, drag it anywhere, or press Option-Command-T to show the bars. Command-L opens the address. An applet always takes the whole screen.",
+    "Whole screen gives the page all of it. Tap the round floating button, drag it anywhere, or press Option-Command-T to show the bars. Command-L opens the address. An applet takes the whole screen, unless it is opened beside a page on iPad.",
   pageLayouts: { whole: "Whole screen", standard: "Standard" },
   privacy: "Privacy",
   contentBlocking: "Block ads and trackers",
@@ -260,8 +260,12 @@ export const copy = {
   pencilTest: "Open Pencil test",
   keyboard: "Keyboard and trackpad",
   keyboardHelp:
-    "Hold Command to see every shortcut. Command-T opens a tab, Command-W closes it, Command-L the address, Control-Tab the next tab, Shift-Command-L the sidebar. In an applet, Option-Command-B goes back to Zephium and Option-Command-T shows the spaces and applets. Tab moves between controls and Escape closes a panel. Secondary-click a tab for more.",
+    "Hold Command to see every shortcut. Command-T opens a tab, Command-W closes it, Command-L the address, Control-Tab the next tab, Shift-Command-L the sidebar. In an applet, Option-Command-B goes back to Zephium and Option-Command-T shows the spaces and applets. With two panes on iPad, Option-Command-[ and ] focus the left and right pane, and Shift-Option-Command-Left and Right move the divider. Tab moves between controls and Escape closes a panel. Secondary-click a tab for more.",
   keyboardTest: "Open keyboard and trackpad test",
   tabActions: (title: string) => `Actions for ${title}`,
   duplicateTab: "Duplicate tab",
+  openBeside: "Open beside",
+  openAppletBeside: (name: string) => `Open ${name} beside`,
+  appletActions: (name: string) => `${name} actions`,
+  closeSplit: "Close split",
 } as const;

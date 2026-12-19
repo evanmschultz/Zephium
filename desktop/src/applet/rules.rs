@@ -106,6 +106,72 @@ impl AppletRect {
     }
 }
 
+/// The bar the chrome draws over an applet beside the pages, in points: the
+/// applet's name and its stage controls. The view starts under it.
+pub(super) const SIDE_BAR: f64 = 44.0;
+/// The applet's share beside the pages when none was kept.
+pub(super) const SIDE_RATIO: f64 = 0.4;
+
+impl AppletRect {
+    /// The applet's strip beside the pages split into the chrome's bar on
+    /// top and the view under it; `None` when the strip is too short to hold
+    /// both.
+    pub(crate) fn under_bar(self) -> Option<(Self, Self)> {
+        let all = [self.x, self.y, self.width, self.height];
+        if !all.iter().all(|n| n.is_finite()) || self.width < 1.0 || self.height < SIDE_BAR + 1.0 {
+            return None;
+        }
+        let bar = Self {
+            height: SIDE_BAR,
+            ..self
+        };
+        let view = Self {
+            y: self.y + SIDE_BAR,
+            height: self.height - SIDE_BAR,
+            ..self
+        };
+        Some((bar, view))
+    }
+}
+
+/// A daily cap as Settings sends it: left out keeps the present one; else
+/// a whole number from 0 (no cap) up to `max`.
+pub(super) fn check_cap(cap: Option<f64>, max: u64) -> Result<Option<u64>, String> {
+    let Some(cap) = cap else {
+        return Ok(None);
+    };
+    // `max` is far below 2^53, so the float holds it exactly.
+    if !cap.is_finite() || cap < 0.0 || cap.fract() != 0.0 || cap > max as f64 {
+        return Err(format!(
+            "a daily cap must be a whole number from 0 (no cap) to {max}"
+        ));
+    }
+    Ok(Some(cap as u64))
+}
+
+/// The applet scheme (`zephium_applet::APPLET_SCHEME`, a macOS-only
+/// dependency).
+const APPLET_SCHEME: &str = "applet";
+
+/// The highest daily caps (`zephium_applet::connections::usage`).
+pub(super) const MAX_TOKEN_CAP: u64 = 1_000_000_000_000;
+pub(super) const MAX_REQUEST_CAP: u64 = 10_000_000;
+
+/// Entries a file picker may hand an applet page, at most.
+pub(super) const MAX_PICKED: usize = 1024;
+
+/// Whether a file picker opened by a frame of `origin` belongs to applet
+/// `name`'s view: only its own `applet://<name>` origin may ask.
+pub(super) fn picker_belongs(scheme: &str, host: &str, name: &str) -> bool {
+    scheme == APPLET_SCHEME && host == name && check_name(name).is_ok()
+}
+
+/// Whether the person's pick may go back to the page: at least one entry,
+/// one alone unless the input takes several, and never past the bound.
+pub(super) fn pick_fits(count: usize, multiple: bool) -> bool {
+    count > 0 && count <= MAX_PICKED && (multiple || count == 1)
+}
+
 /// Crashes of one view's page in a row, with no page finished between, after
 /// which it is not loaded again until the person opens it again.
 pub(super) const MAX_CRASHES: u8 = 3;
@@ -389,6 +455,53 @@ mod tests {
         book.not_made("lara");
         assert_eq!(book.shown(), None);
         assert_eq!(book.open("lara"), (Show::Make, None));
+    }
+
+    #[test]
+    fn an_applet_beside_the_pages_keeps_a_bar_over_its_view() {
+        let (bar, view) = rect(600.0, 8.0, 400.0, 700.0).under_bar().unwrap();
+        assert_eq!(bar, rect(600.0, 8.0, 400.0, SIDE_BAR));
+        assert_eq!(view, rect(600.0, 8.0 + SIDE_BAR, 400.0, 700.0 - SIDE_BAR));
+        assert_eq!(
+            rect(0.0, 0.0, 400.0, SIDE_BAR).under_bar(),
+            None,
+            "no room for the view"
+        );
+        assert_eq!(rect(0.0, 0.0, 0.5, 700.0).under_bar(), None);
+        assert_eq!(rect(f64::NAN, 0.0, 400.0, 700.0).under_bar(), None);
+    }
+
+    #[test]
+    fn a_daily_cap_is_a_whole_number_in_bounds_or_left_out() {
+        assert_eq!(check_cap(None, 10), Ok(None));
+        assert_eq!(check_cap(Some(0.0), 10), Ok(Some(0)));
+        assert_eq!(check_cap(Some(10.0), 10), Ok(Some(10)));
+        for bad in [-1.0, 1.5, 11.0, f64::NAN, f64::INFINITY] {
+            assert!(check_cap(Some(bad), 10).is_err(), "{bad}");
+        }
+        let max = 1_000_000_000_000;
+        assert_eq!(check_cap(Some(max as f64), max), Ok(Some(max)));
+    }
+
+    #[test]
+    fn only_the_applets_own_page_may_open_a_file_picker() {
+        assert!(picker_belongs("applet", "lara", "lara"));
+        assert!(!picker_belongs("applet", "notes", "lara"), "another applet");
+        assert!(!picker_belongs("https", "lara", "lara"), "a web page");
+        assert!(
+            !picker_belongs("applet", "Lara", "Lara"),
+            "a name the rules refuse"
+        );
+        assert!(!picker_belongs("applet", "", ""));
+    }
+
+    #[test]
+    fn a_pick_goes_back_only_when_it_fits_the_input() {
+        assert!(pick_fits(1, false));
+        assert!(pick_fits(3, true));
+        assert!(!pick_fits(0, true), "nothing picked");
+        assert!(!pick_fits(2, false), "one file input");
+        assert!(!pick_fits(MAX_PICKED + 1, true));
     }
 
     #[test]

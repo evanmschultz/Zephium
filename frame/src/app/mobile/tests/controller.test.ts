@@ -460,6 +460,63 @@ describe("MobileController", () => {
   });
 });
 
+describe("split screen on iPad", () => {
+  it("opens a tab beside the one in front; the new one is focused, and Close split ends it", async () => {
+    const { app } = await started({ device: "iPad" });
+    const [first, second] = app.state.tabs;
+    expect(app.canSplit).toBe(true);
+    expect(app.canOpenBeside(first!.id)).toBe(false);
+    expect(app.canOpenBeside(second!.id)).toBe(true);
+    app.open("tabs");
+    await app.openBeside(second!.id);
+    expect(app.sheet).toBeNull();
+    expect(app.split).toEqual({ left: first!.id, right: second!.id, shown: true });
+    expect(app.activeTab?.id).toBe(second!.id);
+    expect(app.inSplit(first!.id) && app.inSplit(second!.id)).toBe(true);
+    // Another tab in front alone: the split stays, but does not show.
+    await app.activate(app.state.tabs[2]!.id);
+    expect(app.split?.shown).toBe(false);
+    await app.activate(first!.id);
+    expect(app.split?.shown).toBe(true);
+    await app.closeSplit();
+    expect(app.split).toBeNull();
+    expect(app.activeTab?.id).toBe(first!.id);
+  });
+
+  it("an applet beside a page is a pane: the bars stay and it has no Back button", async () => {
+    const { app } = await started({ device: "iPad", paired: true });
+    await app.setPageLayout("standard");
+    expect(app.canOpenAppletBeside("lara")).toBe(true);
+    await app.openAppletBeside("lara");
+    expect(app.split?.shown).toBe(true);
+    expect(app.frontApplet).toBeNull();
+    expect(app.navigationShown).toBe(true);
+    expect(app.canOpenAppletBeside("lara")).toBe(false);
+    // Alone again, it takes the whole screen.
+    await app.closeSplit();
+    expect(app.frontApplet).toBe("lara");
+    expect(app.navigationShown).toBe(false);
+  });
+
+  it("closing a pane leaves the pane beside it in front", async () => {
+    const { app } = await started({ device: "iPad" });
+    const [first, second] = app.state.tabs;
+    await app.openBeside(second!.id);
+    await app.closeTab(second!.id);
+    expect(app.split).toBeNull();
+    expect(app.activeTab?.id).toBe(first!.id);
+  });
+
+  it("an iPhone never splits, and a refusal says native's words", async () => {
+    const { app } = await started({ device: "iPhone" });
+    expect(app.canSplit).toBe(false);
+    expect(app.canOpenBeside(app.state.tabs[1]!.id)).toBe(false);
+    await app.openBeside(app.state.tabs[1]!.id);
+    expect(app.split).toBeNull();
+    expect(app.notice).toBe("Only an iPad shows two pages side by side.");
+  });
+});
+
 describe("HistoryModel", () => {
   it("pages newest first without repeating a visit", async () => {
     const transport = createMockTransport({ now: () => 1_700_000_000 });

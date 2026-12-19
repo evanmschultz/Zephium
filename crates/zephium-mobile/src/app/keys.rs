@@ -27,6 +27,7 @@ use super::pages::PageAction;
 use super::{ops, pages, ui, Shared};
 use crate::contract::ChromeCommand;
 use crate::shortcuts::{self, Binding, Context, Menu, Shortcut, BINDINGS};
+use crate::split::{self, Side};
 
 /// `UIMenuElementAttributesHidden` (UIMenuElement.h).
 const ATTRIBUTE_HIDDEN: usize = 1 << 2;
@@ -336,7 +337,8 @@ fn context(app: &AppHandle) -> Context {
         can_go_forward: tab.is_some_and(|tab| tab.can_go_forward),
         closed: model.can_reopen(),
         sheet: super::page_host::sheet_open(),
-        applet: model.applet_in_front(),
+        applet: model.applet_alone(),
+        split: model.split_shown(),
     }
 }
 
@@ -386,6 +388,10 @@ pub(crate) fn perform(app: &AppHandle, shortcut: Shortcut, keys: Option<(String,
         Shortcut::NextSpace => super::library::step_space(app, true),
         Shortcut::PreviousSpace => super::library::step_space(app, false),
         Shortcut::LeaveApplet => ops::leave_applet(app),
+        Shortcut::FocusLeftPane => ops::focus_pane(app, Side::Left),
+        Shortcut::FocusRightPane => ops::focus_pane(app, Side::Right),
+        Shortcut::DividerLeft => ops::step_split(app, -split::STEP).map(drop),
+        Shortcut::DividerRight => ops::step_split(app, split::STEP).map(drop),
         Shortcut::CloseSheet => {
             ops::chrome_command(app, ChromeCommand::CloseSheet);
             // The page under the sheet gets the keys back, as in Safari.

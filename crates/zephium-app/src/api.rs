@@ -585,6 +585,10 @@ pub enum Command {
         /// Leaving: the page in front takes the keyboard back.
         focus_page: bool,
     },
+    /// Fork: the desktop's ear for where an applet beside the pages stands.
+    AppletPlaceWatch {
+        watch: crate::shell::AppletWatch,
+    },
     BrowserChromeRestored {
         revision: u64,
         applied: bool,

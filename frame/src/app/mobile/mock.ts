@@ -43,6 +43,8 @@ export type MockOptions = {
   loadMs?: number;
   /** Seconds since the epoch, for deterministic tests. */
   now?: () => number;
+  /** What the device says it is, as native reads it ("iPhone", "iPad"). */
+  device?: string;
   onLayout?: (layout: PageLayout) => void;
 };
 
@@ -266,6 +268,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       : { paired: false, enabled: false },
     settings: { searchEngine: "duckduckgo", contentBlocking: true, pageLayout: "whole" },
     navigation: false,
+    ...(options.device ? { device: options.device } : {}),
   };
   state.activeId = state.tabs[0]?.id ?? null;
   const library: LibraryState = options.paired ? linkedLibrary(now()) : localLibrary();
@@ -320,6 +323,11 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     for (const listener of libraryListeners) listener(sent);
   };
   const emit = () => {
+    // As native: the split shows while one of its tabs is in front; the
+    // preview's window is always wide enough.
+    if (state.split)
+      state.split.shown =
+        state.activeId === state.split.left || state.activeId === state.split.right;
     const sent = copyOf(state);
     for (const listener of listeners) listener(sent);
     emitLibrary();
@@ -329,6 +337,21 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     const found = state.tabs.find((item) => item.id === id);
     if (!found) throw new Error("no such tab");
     return found;
+  };
+  /** As native: `id` goes beside the tab in front, which keeps its pane, and takes the focus. */
+  const openBeside = (id: string) => {
+    const focused = state.activeId;
+    if (!focused || focused === id) throw new Error("no other page is in front to open it beside");
+    const split = state.split;
+    if (split && (split.left === focused || split.right === focused)) {
+      if (split.left !== id && split.right !== id) {
+        if (split.left === focused) split.right = id;
+        else split.left = id;
+      }
+    } else {
+      state.split = { left: focused, right: id, shown: true };
+    }
+    state.activeId = id;
   };
   const resolve = (input: string) => {
     if (looksLikeAddress(input))
@@ -597,7 +620,23 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       const mates = state.tabs.filter((tab) => spaceOf(tab.id) === space);
       const mate = mates.findIndex((tab) => tab.id === id);
       state.tabs.splice(at, 1);
-      if (state.activeId === id) state.activeId = (mates[mate + 1] ?? mates[mate - 1])?.id ?? null;
+      // A pane closing ends the split; the pane beside it stays in front.
+      const split = state.split;
+      const beside = split?.left === id ? split.right : split?.right === id ? split.left : null;
+      if (beside) state.split = null;
+      if (state.activeId === id)
+        state.activeId = beside ?? (mates[mate + 1] ?? mates[mate - 1])?.id ?? null;
+      emit();
+    },
+    tab_open_beside: ({ id }) => {
+      if (!(state.device ?? "").startsWith("iPad"))
+        throw new Error("only an iPad shows two pages side by side");
+      openBeside(find(id).id);
+      emit();
+    },
+    split_close: () => {
+      if (!state.split) throw new Error("no pages are side by side");
+      state.split = null;
       emit();
     },
     tab_activate: ({ id }) => {
@@ -733,6 +772,23 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
         state.tabs.push(opened);
       }
       state.activeId = opened.id;
+      emit();
+      return opened.id;
+    },
+    applet_open_beside: ({ name }) => {
+      if (!(state.device ?? "").startsWith("iPad"))
+        throw new Error("only an iPad shows two pages side by side");
+      if (!applets.some((applet) => applet.name === name))
+        throw new Error("this applet is not added");
+      const url = `applet://${name}/`;
+      if (!state.activeId || find(state.activeId).url === url)
+        throw new Error("no other page is in front to open it beside");
+      let opened = state.tabs.find((each) => each.url === url);
+      if (!opened) {
+        opened = tab(url, name);
+        state.tabs.push(opened);
+      }
+      openBeside(opened.id);
       emit();
       return opened.id;
     },

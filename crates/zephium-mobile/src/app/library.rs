@@ -53,6 +53,9 @@ pub(crate) fn run(app: &AppHandle, command: LibraryCommand) -> Reply<LibraryRepl
         .handle(command, paired)
         .map_err(|error| error.to_string())?;
     let front = apply(app, service, handled.effects);
+    if split_in_one_space(app, service) {
+        pages::refresh(app);
+    }
     // A new space shown (picked, or the one shown deleted) brings its own
     // tab forward, or its start page.
     let shown = selects || service.current_space() != before;
@@ -68,6 +71,24 @@ pub(crate) fn run(app: &AppHandle, command: LibraryCommand) -> Reply<LibraryRepl
         pages::focus_active(app);
     }
     Ok(handled.reply)
+}
+
+/// Two panes show one space: a split whose web tabs now sit in two spaces
+/// (a pane moved to another space) ends, and the focused pane stays.
+/// Returns whether it ended.
+fn split_in_one_space(app: &AppHandle, service: &LibraryService) -> bool {
+    let shared = app.state::<Shared>();
+    let pair = {
+        let model = shared.model();
+        model
+            .active_id()
+            .and_then(|active| Some((active.to_owned(), model.split_partner(active)?)))
+    };
+    let Some((active, partner)) = pair else {
+        return false;
+    };
+    let (here, there) = (service.space_of(&active), service.space_of(&partner));
+    crate::split::spaces_differ(here.as_deref(), there.as_deref()) && shared.model().close_split()
 }
 
 /// Makes the tab changes a library change asks for, in order. True when a

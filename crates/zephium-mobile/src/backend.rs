@@ -478,7 +478,21 @@ mod tests {
                 title: "A".into(),
             }],
             active: Some(0),
+            split: None,
         };
+        backend.save_tabs(&tabs).unwrap();
+        assert_eq!(backend.load_tabs(), tabs);
+        let split = SavedTabs {
+            tabs: vec![tabs.tabs[0].clone(), tabs.tabs[0].clone()],
+            split: Some(crate::model::SavedSplit {
+                left: 0,
+                right: 1,
+                ratio: 0.4,
+            }),
+            ..tabs.clone()
+        };
+        backend.save_tabs(&split).unwrap();
+        assert_eq!(backend.load_tabs(), split);
         backend.save_tabs(&tabs).unwrap();
         assert_eq!(backend.load_tabs(), tabs);
     }

@@ -718,15 +718,23 @@ export const commands = {
 	/**  One sync round now; entries the server refused go again. */
 	appletSyncNow: (name: string) => __TAURI_INVOKE<AppletSynced>("applet_sync_now", { name }),
 	/**
-	 *  Shows applet `name` over `rect` of the main window (CSS px from its top
-	 *  left), takes every page off the stage and gives the applet keyboard
-	 *  focus. Its view is made once and kept while hidden, so the page keeps its
-	 *  state. `from_page`: the keyboard was in a page, so it goes back there
-	 *  when the person leaves; otherwise it goes back to the chrome.
+	 *  Shows applet `name` and gives it keyboard focus. With `beside` left
+	 *  out it holds the whole window over `rect` (CSS px from the window's top
+	 *  left) and every page leaves the stage; with `beside` it stands beside
+	 *  the pages, at the right edge when true, where the shell lays it out. The
+	 *  applet that shows already only changes its stage. Its view is made once
+	 *  and kept while hidden, so the page keeps its state. `from_page`: the
+	 *  keyboard was in a page, so it goes back there when the person leaves;
+	 *  otherwise it goes back to the chrome.
 	 */
-	appletOpen: (name: string, rect: AppletRect, fromPage: boolean) => __TAURI_INVOKE<AppletDone>("applet_open", { name, rect, fromPage }),
-	/**  Moves the applet that shows to `rect`. False when none shows. */
-	appletSetRect: (rect: AppletRect) => __TAURI_INVOKE<boolean>("applet_set_rect", { rect }),
+	appletOpen: (name: string, rect: AppletRect, fromPage: boolean, beside: boolean | null) => __TAURI_INVOKE<AppletDone>("applet_open", { name, rect, fromPage, beside }),
+	/**
+	 *  Moves the applet that shows to `rect`. Beside the pages, `rect` is the
+	 *  strip the person asks for by moving the divider: the shell keeps its
+	 *  width within bounds and lays both parts out. Answers where the applet
+	 *  stands as far as is known now.
+	 */
+	appletSetRect: (rect: AppletRect) => __TAURI_INVOKE<AppletPlace>("applet_set_rect", { rect }),
 	/**
 	 *  Hides the applet that shows, puts the pages back on the stage and gives
 	 *  the keyboard back to where it was. The view stays, so the applet opens
@@ -743,9 +751,11 @@ export const commands = {
 	appletConnectionsList: (name: string) => __TAURI_INVOKE<AppletConnections>("applet_connections_list", { name }),
 	/**
 	 *  Adds or changes connection `name` of `applet`. `key` may be left out to
-	 *  keep the present one, unless the server changes.
+	 *  keep the present one, unless the server changes. `token_cap` and
+	 *  `request_cap` (a day; 0: no cap) left out keep the present ones, or the
+	 *  defaults for a new connection.
 	 */
-	appletConnectionSave: (applet: string, name: string, base: string, key: string | null) => __TAURI_INVOKE<AppletConnections>("applet_connection_save", { applet, name, base, key }),
+	appletConnectionSave: (applet: string, name: string, base: string, key: string | null, tokenCap: number | null, requestCap: number | null) => __TAURI_INVOKE<AppletConnections>("applet_connection_save", { applet, name, base, key, tokenCap, requestCap }),
 	/**  Removes connection `name` of `applet` and its key. */
 	appletConnectionRemove: (applet: string, name: string) => __TAURI_INVOKE<AppletConnections>("applet_connection_remove", { applet, name }),
 	haptic: (kind: HapticKind) => __TAURI_INVOKE<void>("haptic", { kind }),
@@ -1117,6 +1127,12 @@ export type AppletConnection = {
 	name: string,
 	/**  The https address and path prefix, such as https://api.openai.com/v1. */
 	base: string,
+	/**  Tokens a day; 0: no cap. */
+	token_cap: number | null,
+	/**  Requests a day; 0: no cap. */
+	request_cap: number | null,
+	/**  Today's use on this Mac, when it was read. */
+	usage: AppletUsage | null,
 };
 
 /**  An applet's outside AI connections after a read or a change. */
@@ -1134,12 +1150,50 @@ export type AppletPairing =
 /**  The link or the pairing was refused; `message` says why. */
 { kind: "refused"; message: string };
 
+/**  Where the applet that shows stands now. */
+export type AppletPlace =
+/**  No applet shows. */
+{ kind: "none" } |
+/**  It holds the whole window under the band. */
+{ kind: "whole" } |
+/**
+ *  It stands beside the pages; `view` is where, once the shell has laid
+ *  it out.
+ */
+{ kind: "beside"; view: AppletSideView | null };
+
 /**  Where an applet view sits: CSS px from the main window's top left. */
 export type AppletRect = {
 	x: number | null,
 	y: number | null,
 	width: number | null,
 	height: number | null,
+};
+
+/**
+ *  Where an applet beside the pages stands, as the chrome draws around it:
+ *  CSS px from the main window's top left.
+ */
+export type AppletSideView = {
+	/**  The bar over the applet: its name and stage controls. */
+	bar: AppletRect,
+	/**  The applet's page, under the bar. */
+	view: AppletRect,
+	/**
+	 *  The gap between the applet and the pages, drawn as a divider. Null
+	 *  while the window is too narrow for both parts: the applet then takes
+	 *  the whole content region and the pages wait off the stage.
+	 */
+	divider: AppletRect | null,
+	/**  The applet's share of the content width as kept, from 0.2 to 0.8. */
+	ratio: number | null,
+	/**
+	 *  The share its strip shows now, after each part's narrowest width:
+	 *  what the divider reads out. 1 with no divider.
+	 */
+	share: number | null,
+	/**  The applet stands at the right edge. */
+	right: boolean,
 };
 
 /**  One paired applet as Settings shows it. */
@@ -1161,10 +1215,30 @@ export type AppletSummary = {
 	 *  chrome opens it again as it starts.
 	 */
 	resume?: boolean,
+	/**
+	 *  When it opens again as it starts: beside the pages, at the right
+	 *  edge when true. Left out: the whole window.
+	 */
+	beside?: boolean | null,
 };
 
 /**  One applet after a sync the person asked for. */
 export type AppletSynced = { kind: "synced"; applet: AppletSummary } | { kind: "refused"; message: string };
+
+/**  Today's use of one outside connection on this Mac, against its caps. */
+export type AppletUsage = {
+	tokens_today: number | null,
+	requests_today: number | null,
+	/**  0: no cap. */
+	token_cap: number | null,
+	/**  0: no cap. */
+	request_cap: number | null,
+	/**
+	 *  When both counts go back to 0: the next local midnight, in Unix
+	 *  milliseconds.
+	 */
+	resets_at: number | null,
+};
 
 /**
  *  Stable diagnostics classification. Native/parser text and filter content

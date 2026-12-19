@@ -4,7 +4,19 @@
   import Button from "$shared/ui/Button";
   import Icon from "$shared/ui/Icon";
   import ClipboardIcon from "@hugeicons/core-free-icons/ClipboardIcon";
-  import { appletsCopy as copy, isConnectionBase, isConnectionName } from "../../lib/applets";
+  import {
+    DEFAULT_REQUEST_CAP,
+    DEFAULT_TOKEN_CAP,
+    MAX_REQUEST_CAP,
+    MAX_TOKEN_CAP,
+    appletsCopy as copy,
+    capReached,
+    capText,
+    formatCount,
+    isConnectionBase,
+    isConnectionName,
+    parseCap,
+  } from "../../lib/applets";
 
   let { applet }: { applet: string } = $props();
 
@@ -15,6 +27,8 @@
   let name = $state("");
   let base = $state("");
   let key = $state("");
+  let tokenCap = $state("");
+  let requestCap = $state("");
   let error = $state<string | null>(null);
   let saving = $state(false);
   let confirming = $state<string | null>(null);
@@ -43,7 +57,11 @@
   const adding = $derived(editing === "");
   const nameOk = $derived(isConnectionName(name));
   const baseOk = $derived(isConnectionBase(base));
-  const ready = $derived(nameOk && baseOk && (!adding || key.trim() !== ""));
+  const tokens = $derived(parseCap(tokenCap, MAX_TOKEN_CAP));
+  const requests = $derived(parseCap(requestCap, MAX_REQUEST_CAP));
+  const ready = $derived(
+    nameOk && baseOk && tokens !== null && requests !== null && (!adding || key.trim() !== ""),
+  );
 
   /** Takes a list answer; a refusal's words come back for the caller. */
   function take(answer: AppletConnections): string | null {
@@ -71,6 +89,8 @@
     editing = connection?.name ?? "";
     name = connection?.name ?? "";
     base = connection?.base ?? "";
+    tokenCap = String(connection?.token_cap ?? DEFAULT_TOKEN_CAP);
+    requestCap = String(connection?.request_cap ?? DEFAULT_REQUEST_CAP);
     void tick().then(() => (connection ? baseField : nameField)?.focus());
   }
 
@@ -80,6 +100,8 @@
     name = "";
     base = "";
     key = "";
+    tokenCap = "";
+    requestCap = "";
     error = null;
     focusAfter(was ? editId(was) : null);
   }
@@ -113,6 +135,8 @@
           name.trim(),
           base.trim(),
           key.trim() === "" ? null : key,
+          tokens,
+          requests,
         ),
       );
       if (refused) error = refused;
@@ -149,6 +173,25 @@
         <div class="what">
           <strong>{connection.name}</strong>
           <span>{connection.base}</span>
+          {#if connection.usage}
+            <span
+              >{copy.connectionToday(
+                formatCount(connection.usage.tokens_today),
+                capText(connection.usage.token_cap),
+                formatCount(connection.usage.requests_today),
+                capText(connection.usage.request_cap),
+              )}</span
+            >
+            {#if capReached(connection.usage)}
+              <span class="warning">{copy.connectionCapReached}</span>
+            {/if}
+          {/if}
+          {#if connection.token_cap === 0}
+            <span class="warning">{copy.connectionNoTokenCap}</span>
+          {/if}
+          {#if connection.request_cap === 0}
+            <span class="warning">{copy.connectionNoRequestCap}</span>
+          {/if}
         </div>
         <div class="buttons">
           <Button
@@ -249,6 +292,43 @@
         </button>
       </div>
       <p id={`${uid}-key-help`}>{adding ? copy.connectionKeyHelp : copy.connectionKeyKeep}</p>
+      <p id={`${uid}-caps-help`}>{copy.connectionCapsHelp}</p>
+      <label for={`${uid}-tokens`}>{copy.connectionTokenCap}</label>
+      <input
+        id={`${uid}-tokens`}
+        bind:value={tokenCap}
+        type="text"
+        inputmode="numeric"
+        autocomplete="off"
+        spellcheck="false"
+        aria-describedby={tokens === null || tokens === 0
+          ? `${uid}-caps-help ${uid}-tokens-note`
+          : `${uid}-caps-help`}
+        aria-invalid={tokens === null}
+      />
+      {#if tokens === null}
+        <p id={`${uid}-tokens-note`} class="error">{copy.connectionCapInvalid}</p>
+      {:else if tokens === 0}
+        <p id={`${uid}-tokens-note`} class="warning">{copy.connectionNoTokenCap}</p>
+      {/if}
+      <label for={`${uid}-requests`}>{copy.connectionRequestCap}</label>
+      <input
+        id={`${uid}-requests`}
+        bind:value={requestCap}
+        type="text"
+        inputmode="numeric"
+        autocomplete="off"
+        spellcheck="false"
+        aria-describedby={requests === null || requests === 0
+          ? `${uid}-caps-help ${uid}-requests-note`
+          : `${uid}-caps-help`}
+        aria-invalid={requests === null}
+      />
+      {#if requests === null}
+        <p id={`${uid}-requests-note`} class="error">{copy.connectionCapInvalid}</p>
+      {:else if requests === 0}
+        <p id={`${uid}-requests-note`} class="warning">{copy.connectionNoRequestCap}</p>
+      {/if}
       {#if error}
         <p class="error" role="alert">{error}</p>
       {/if}
@@ -403,5 +483,11 @@
     margin: 0;
     color: var(--color-danger);
     font-size: 13px;
+  }
+
+  .what .warning,
+  form p.warning {
+    color: var(--color-text);
+    font-weight: 600;
   }
 </style>

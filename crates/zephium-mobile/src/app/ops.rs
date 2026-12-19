@@ -16,6 +16,7 @@ use crate::nav_button::{Anchor, DeviceClass};
 use crate::pencil_event::PENCIL_TEST_URL;
 use crate::schedule::{Scope, Trigger};
 use crate::shortcuts::{self, Shortcut};
+use crate::split::{self, Side};
 use crate::test_pages::KEYBOARD_TEST_URL;
 
 type Reply<T> = Result<T, String>;
@@ -181,8 +182,11 @@ pub(crate) fn close_tab(app: &AppHandle, id: String) -> Reply<()> {
     {
         let shared = app.state::<Shared>();
         let mut model = shared.model();
+        // The focused pane of a split closing leaves the pane beside it in
+        // front, not a neighbour in the list.
+        let beside = model.active_id() == Some(id.as_str()) && model.split_partner(&id).is_some();
         model.close(&id).map_err(|e| e.to_string())?;
-        match next {
+        match next.filter(|_| !beside) {
             Some(Some(next)) => {
                 let _ = model.activate(&next);
             }
@@ -334,6 +338,113 @@ pub(crate) fn leave_applet(app: &AppHandle) -> Reply<()> {
     emit_state(app);
     pages::focus_active(app);
     Ok(())
+}
+
+/// Refuses split work on an iPhone, which never splits.
+fn pad_only() -> Reply<()> {
+    if super::split_host::is_pad() {
+        Ok(())
+    } else {
+        Err("only an iPad shows two pages side by side".into())
+    }
+}
+
+/// Opens tab `id` beside the tab in front, as "Open beside" does; `id`
+/// takes the focus. iPad only.
+pub(crate) fn open_beside(app: &AppHandle, id: &str) -> Reply<()> {
+    pad_only()?;
+    // Two panes show one space: a tab of another space is refused.
+    let shared = app.state::<Shared>();
+    let focused = shared.model().active_id().map(str::to_owned);
+    if let (Some(service), Some(focused)) = (shared.library(), focused) {
+        let (here, there) = (service.space_of(&focused), service.space_of(id));
+        if split::spaces_differ(here.as_deref(), there.as_deref()) {
+            return Err("that tab is in another space".into());
+        }
+    }
+    app.state::<Shared>()
+        .model()
+        .open_beside(id)
+        .map_err(|e| e.to_string())?;
+    pages::refresh(app);
+    emit_state(app);
+    pages::focus_active(app);
+    Ok(())
+}
+
+/// Opens applet `name` beside the tab in front, as a pane. iPad only. The
+/// caller checks that the applet is added.
+pub(crate) fn open_applet_beside(app: &AppHandle, name: &str) -> Reply<String> {
+    pad_only()?;
+    let id = app
+        .state::<Shared>()
+        .model()
+        .open_applet_beside(name)
+        .map_err(|e| e.to_string())?;
+    pages::refresh(app);
+    emit_state(app);
+    pages::focus_active(app);
+    Ok(id)
+}
+
+/// Ends the split, as "Close split" does: the focused pane stays, alone.
+pub(crate) fn close_split(app: &AppHandle) -> Reply<()> {
+    if !app.state::<Shared>().model().close_split() {
+        return Err("no pages are side by side".into());
+    }
+    pages::refresh(app);
+    emit_state(app);
+    pages::focus_active(app);
+    Ok(())
+}
+
+/// Gives the focus to the pane on `side`, as Option-Command-[ and ] do,
+/// and says which pane took it. On the main thread.
+pub(crate) fn focus_pane(app: &AppHandle, side: Side) -> Reply<()> {
+    let tab = app
+        .state::<Shared>()
+        .model()
+        .focus_pane(side)
+        .ok_or("that pane is focused already")?;
+    pages::refresh(app);
+    emit_state(app);
+    pages::focus_active(app);
+    announce_focused(app, &tab);
+    Ok(())
+}
+
+/// Says which pane took the focus: by the keys, or by a touch in it.
+pub(crate) fn announce_focused(app: &AppHandle, tab: &str) {
+    let name = app
+        .state::<Shared>()
+        .model()
+        .tab(tab)
+        .map(|tab| split::pane_name(&tab.url, &tab.title))
+        .unwrap_or_default();
+    super::ui::announce(&split::focused_text(&name));
+}
+
+/// Moves the divider by `by` of the width, as the keyboard and VoiceOver
+/// do; returns the share the left pane shows next. On the main thread.
+pub(crate) fn step_split(app: &AppHandle, by: f64) -> Reply<f64> {
+    let (from, layout) = super::split_host::shown_ratio().ok_or("no pages are side by side")?;
+    let to = layout.clamp(from + by);
+    if app.state::<Shared>().model().set_split_ratio(to) {
+        pages::refresh(app);
+        emit_state(app);
+    }
+    Ok(to)
+}
+
+/// Sets how the split shares the width, as a drag of the divider does;
+/// kept on disk once the drag is `done`.
+pub(crate) fn set_split_ratio(app: &AppHandle, ratio: f64, done: bool) {
+    if app.state::<Shared>().model().set_split_ratio(ratio) {
+        pages::refresh(app);
+    }
+    if done {
+        emit_state(app);
+    }
 }
 
 /// Opens the sheet with the spaces and the applets, as a long press on the

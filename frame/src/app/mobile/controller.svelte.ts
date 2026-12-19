@@ -137,8 +137,17 @@ export class MobileController {
    * or the applet did not load (its failure shows with the bars).
    */
   frontApplet = $derived(
-    this.ready && this.activeTab && !this.failure ? appletNameOf(this.activeTab.url) : null,
+    this.ready && this.activeTab && !this.failure && !this.state.split?.shown
+      ? appletNameOf(this.activeTab.url)
+      : null,
   );
+  /** Two tabs side by side, shown or not; native keeps it. */
+  split = $derived(this.state.split ?? null);
+  /**
+   * An iPad puts two tabs side by side; an iPhone never does. Native
+   * decides as well, and refuses a split on an iPhone.
+   */
+  canSplit = $derived((this.state.device ?? "").startsWith("iPad"));
   /** Whether the bars show; see {@link showsNavigation}. Never over an applet. */
   navigationShown = $derived(
     this.frontApplet === null &&
@@ -226,6 +235,42 @@ export class MobileController {
     this.#closeAll();
     if (this.frontApplet === name) return;
     await this.#attempt(() => this.#call("applet_open", { name }));
+  }
+
+  /** Whether "Open beside" can put tab `id` beside the tab in front. */
+  canOpenBeside(id: string): boolean {
+    return this.canSplit && !!this.activeTab && this.activeTab.id !== id;
+  }
+
+  /** Whether "Open beside" can put applet `name` beside the tab in front. */
+  canOpenAppletBeside(name: string): boolean {
+    return this.canSplit && !!this.activeTab && appletNameOf(this.activeTab.url) !== name;
+  }
+
+  /** Whether tab `id` is one of the two side by side. */
+  inSplit(id: string): boolean {
+    return this.split?.left === id || this.split?.right === id;
+  }
+
+  /**
+   * Opens tab `id` beside the tab in front, as "Open beside" does: the two
+   * share the page area, and `id` takes the focus. In a split already, it
+   * takes the place of the pane that is not focused.
+   */
+  async openBeside(id: string): Promise<void> {
+    this.#closeAll();
+    await this.#refusable(() => this.#call("tab_open_beside", { id }));
+  }
+
+  /** Opens applet `name` beside the tab in front, as a pane, not the whole screen. */
+  async openAppletBeside(name: string): Promise<void> {
+    this.#closeAll();
+    await this.#refusable(() => this.#call("applet_open_beside", { name }));
+  }
+
+  /** Ends the split: the focused pane fills the page area alone. */
+  async closeSplit(): Promise<void> {
+    await this.#refusable(() => this.#call("split_close", {}));
   }
 
   dispose(): void {
@@ -688,6 +733,15 @@ export class MobileController {
 
   #call<C extends Command>(command: C, args: Args<C>): Promise<Reply<C>> {
     return this.#transport.invoke(command, args);
+  }
+
+  /** Runs `work`; a refusal shows native's own words. */
+  async #refusable(work: () => Promise<unknown>): Promise<void> {
+    try {
+      await work();
+    } catch (error) {
+      this.#say(refusalOf(error));
+    }
   }
 
   async #attempt(work: () => Promise<unknown>): Promise<boolean> {

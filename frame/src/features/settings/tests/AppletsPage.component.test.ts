@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { render } from "vitest-browser-svelte";
 import { page, userEvent } from "vitest/browser";
 import type {
+  AppletConnection,
   AppletConnections,
   AppletDone,
   AppletPairing,
@@ -37,6 +38,15 @@ vi.mock("$shared/ipc/bindings", async () => {
     appletConnectionSave: native.save,
     appletConnectionRemove: native.removeConnection,
   });
+});
+
+const connection = (overrides: Partial<AppletConnection> = {}): AppletConnection => ({
+  name: "openai",
+  base: "https://api.openai.com/v1",
+  token_cap: 2_000_000,
+  request_cap: 2_000,
+  usage: null,
+  ...overrides,
 });
 
 const lara = (overrides: Partial<AppletSummary> = {}): AppletSummary => ({
@@ -137,11 +147,11 @@ test("a pasted link goes to native only when it is whole, and a refusal is read 
 test("a connection's key is never shown, and leaving it empty keeps the present one", async () => {
   native.connections.mockResolvedValue({
     kind: "list",
-    connections: [{ name: "openai", base: "https://api.openai.com/v1" }],
+    connections: [connection()],
   });
   native.save.mockResolvedValue({
     kind: "list",
-    connections: [{ name: "openai", base: "https://api.example.com/v1" }],
+    connections: [connection({ base: "https://api.example.com/v1" })],
   } satisfies AppletConnections);
   render(AppletsPage);
   await page.getByText("AI connections (1)").click();
@@ -151,7 +161,14 @@ test("a connection's key is never shown, and leaving it empty keeps the present 
   await expect.element(page.getByLabelText("API key", { exact: true })).toHaveValue("");
   await base.fill("https://api.example.com/v1");
   await page.getByRole("button", { name: "Save" }).click();
-  expect(native.save).toHaveBeenCalledWith("lara", "openai", "https://api.example.com/v1", null);
+  expect(native.save).toHaveBeenCalledWith(
+    "lara",
+    "openai",
+    "https://api.example.com/v1",
+    null,
+    2_000_000,
+    2_000,
+  );
   await expect.element(page.getByText("https://api.example.com/v1")).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Edit openai" })).toHaveFocus();
 });
@@ -171,4 +188,65 @@ test("a refused connection keeps the form open and says why", async () => {
   await page.getByRole("button", { name: "Add connection" }).click();
   await expect.element(page.getByRole("alert")).toHaveTextContent("the address must be https");
   await expect.element(page.getByLabelText("API key", { exact: true })).toHaveValue("");
+});
+
+test("each connection shows today's use against its caps, and the caps can be set", async () => {
+  native.connections.mockResolvedValue({
+    kind: "list",
+    connections: [
+      connection({
+        request_cap: 0,
+        usage: {
+          tokens_today: 2_000_000,
+          requests_today: 12,
+          token_cap: 2_000_000,
+          request_cap: 0,
+          resets_at: 1_700_000_000_000,
+        },
+      }),
+    ],
+  });
+  native.save.mockResolvedValue({
+    kind: "list",
+    connections: [connection({ token_cap: 500_000, request_cap: 100 })],
+  } satisfies AppletConnections);
+  render(AppletsPage);
+  await page.getByText("AI connections (1)").click();
+  await expect
+    .element(page.getByText("Today: 2,000,000 of 2,000,000 tokens, 12 of no cap requests."))
+    .toBeVisible();
+  await expect
+    .element(page.getByText("A daily cap is reached. Requests start again at midnight."))
+    .toBeVisible();
+  await expect
+    .element(
+      page.getByText("No request cap: this connection may make any number of requests a day."),
+    )
+    .toBeVisible();
+
+  await page.getByRole("button", { name: "Edit openai" }).click();
+  const tokens = page.getByRole("textbox", { name: "Tokens a day" });
+  const requests = page.getByRole("textbox", { name: "Requests a day" });
+  await expect.element(tokens).toHaveValue("2000000");
+  await expect.element(requests).toHaveValue("0");
+  await tokens.fill("lots");
+  await expect.element(tokens).toHaveAttribute("aria-invalid", "true");
+  await expect.element(page.getByRole("button", { name: "Save" })).toBeDisabled();
+  await tokens.fill("500,000");
+  await requests.fill("100");
+  // Every id a cap field names for its description is on the page.
+  for (const field of [tokens, requests]) {
+    const ids = (field.element().getAttribute("aria-describedby") ?? "").split(" ");
+    expect(ids.length).toBeGreaterThan(0);
+    for (const id of ids) expect(document.getElementById(id), id).not.toBeNull();
+  }
+  await page.getByRole("button", { name: "Save" }).click();
+  expect(native.save).toHaveBeenCalledWith(
+    "lara",
+    "openai",
+    "https://api.openai.com/v1",
+    null,
+    500_000,
+    100,
+  );
 });

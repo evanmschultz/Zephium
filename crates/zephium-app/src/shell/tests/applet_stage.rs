@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::shell::applet_stage::{
-    AppletEdge, AppletStage, MAX_SIDE_RATIO, MIN_SIDE_RATIO, MIN_SIDE_WIDTH,
+    AppletEdge, AppletPlacement, AppletStage, MAX_SIDE_RATIO, MIN_SIDE_RATIO, MIN_SIDE_WIDTH,
 };
 
 fn last_region(engine: &FakeEngine) -> Option<Rect> {
@@ -292,4 +292,290 @@ fn leaving_for_a_page_gives_it_the_keyboard_after_it_shows_again() {
     shell.handle(Command::applet_stage_whole());
     shell.handle(Command::applet_stage_none(false));
     assert_eq!(focus_calls(&engine).len(), 1);
+}
+
+#[test]
+fn a_side_stage_is_a_two_leaf_split_with_its_divider_in_the_gap() {
+    for edge in [AppletEdge::Left, AppletEdge::Right] {
+        let regions = AppletStage::Side { edge, ratio: 0.3 }.regions(region(), 8.0);
+        let (applet, pages) = (regions.applet.unwrap(), regions.pages.unwrap());
+        let divider = regions.divider.expect("a divider stands between the parts");
+        assert_eq!(divider.width, 8.0, "{edge:?}");
+        assert_eq!((divider.y, divider.height), (region().y, region().height));
+        let (first, second) = match edge {
+            AppletEdge::Left => (applet, pages),
+            AppletEdge::Right => (pages, applet),
+        };
+        assert_eq!(divider.x, first.x + first.width, "{edge:?}");
+        assert_eq!(second.x, divider.x + divider.width, "{edge:?}");
+    }
+    assert_eq!(AppletStage::None.regions(region(), 8.0).divider, None);
+    assert_eq!(AppletStage::Whole.regions(region(), 8.0).divider, None);
+}
+
+#[test]
+fn a_pointer_on_the_divider_names_the_applet_share() {
+    for (edge, right) in [(AppletEdge::Left, false), (AppletEdge::Right, true)] {
+        let placement = AppletStage::Side { edge, ratio: 0.3 }
+            .placement(region(), 8.0)
+            .unwrap();
+        assert_eq!(placement.right, right);
+        let divider = placement.divider.unwrap();
+        let middle = divider.x + divider.width / 2.0;
+        assert!((placement.ratio_at(middle) - 0.3).abs() < 1e-9, "{edge:?}");
+        // Dragged toward the applet's own edge, it narrows.
+        let toward = if right { 100.0 } else { -100.0 };
+        assert!(placement.ratio_at(middle + toward) < 0.3, "{edge:?}");
+        // Far past either end, the share is held between its bounds.
+        assert_eq!(
+            placement.ratio_at(-10_000.0),
+            if right {
+                MAX_SIDE_RATIO
+            } else {
+                MIN_SIDE_RATIO
+            }
+        );
+        assert_eq!(
+            placement.ratio_at(10_000.0),
+            if right {
+                MIN_SIDE_RATIO
+            } else {
+                MAX_SIDE_RATIO
+            }
+        );
+        assert_eq!(
+            placement.ratio_at(f64::NAN),
+            0.5,
+            "not a number is the middle"
+        );
+    }
+    assert_eq!(AppletStage::Whole.placement(region(), 8.0), None);
+    let narrow = Rect::new(0.0, 0.0, MIN_SIDE_WIDTH * 2.0, 400.0);
+    let side = AppletStage::Side {
+        edge: AppletEdge::Left,
+        ratio: 0.5,
+    };
+    let fallback = side
+        .placement(narrow, 8.0)
+        .expect("a narrow region still places the applet");
+    assert_eq!(
+        fallback.applet, narrow,
+        "no room to stand beside: it takes all"
+    );
+    assert_eq!(fallback.divider, None);
+    assert_eq!(fallback.share, 1.0);
+}
+
+#[test]
+fn the_shown_share_is_the_strip_not_the_kept_ratio() {
+    // 600 points to share: a kept 0.2 is held to 240 points, 40% shown.
+    let tight = Rect::new(0.0, 0.0, 608.0, 400.0);
+    let placement = AppletStage::Side {
+        edge: AppletEdge::Right,
+        ratio: 0.2,
+    }
+    .placement(tight, 8.0)
+    .unwrap();
+    assert_eq!(placement.ratio, 0.2);
+    assert!((placement.share - 0.4).abs() < 1e-9, "{}", placement.share);
+}
+
+fn watched(shell: &mut Shell) -> Arc<Mutex<Vec<Option<AppletPlacement>>>> {
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let ear = heard.clone();
+    shell.handle(Command::applet_place_watch(move |placement| {
+        ear.lock().unwrap().push(placement);
+    }));
+    heard
+}
+
+#[test]
+fn the_desktop_hears_where_the_applet_beside_the_pages_stands_once_per_change() {
+    let (mut shell, engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let first = active_id(&screen);
+    navigate_and_commit(&mut shell, first, "example.com");
+    let full = last_region(&engine).expect("the page has a place");
+    let gap = shell.windows.focused().unwrap().metrics.gap;
+    let heard = watched(&mut shell);
+    assert!(
+        heard.lock().unwrap().is_empty(),
+        "nothing stands beside yet"
+    );
+
+    shell.handle(Command::applet_stage_side(true, 0.4, false));
+    let want = AppletStage::Side {
+        edge: AppletEdge::Right,
+        ratio: 0.4,
+    }
+    .placement(full, gap);
+    assert!(want.is_some());
+    assert_eq!(*heard.lock().unwrap(), vec![want]);
+    assert_eq!(
+        last_region(&engine),
+        want.map(|_| {
+            AppletStage::Side {
+                edge: AppletEdge::Right,
+                ratio: 0.4,
+            }
+            .regions(full, gap)
+            .pages
+            .unwrap()
+        })
+    );
+
+    // A layout that moves nothing says nothing.
+    let _ = shell.relayout();
+    assert_eq!(heard.lock().unwrap().len(), 1);
+
+    // The window narrows: the applet moves with it.
+    shell.handle(Command::SetWindowSize(Size::new(1000.0, 800.0)));
+    assert_eq!(heard.lock().unwrap().len(), 2);
+    let moved = heard.lock().unwrap()[1].unwrap();
+    assert!(moved.region.width < full.width);
+
+    shell.handle(Command::applet_stage_whole());
+    assert_eq!(heard.lock().unwrap().last().copied(), Some(None));
+    shell.handle(Command::applet_stage_none(false));
+    assert_eq!(heard.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_chrome_overlay_takes_the_applet_beside_the_pages_off_the_stage_until_it_closes() {
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let first = active_id(&screen);
+    navigate_and_commit(&mut shell, first, "example.com");
+    let heard = watched(&mut shell);
+    shell.handle(Command::applet_stage_side(false, 0.3, false));
+    let before = heard.lock().unwrap().last().copied().flatten();
+    assert!(before.is_some());
+    shell.handle(Command::SetChromeModal(true));
+    assert_eq!(
+        heard.lock().unwrap().last().copied(),
+        Some(None),
+        "no native view stays over a chrome overlay"
+    );
+    shell.handle(Command::SetChromeModal(false));
+    assert_eq!(heard.lock().unwrap().last().copied().flatten(), before);
+}
+
+#[test]
+fn a_narrow_window_gives_the_applet_beside_the_pages_the_whole_region_and_back() {
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let first = active_id(&screen);
+    navigate_and_commit(&mut shell, first, "example.com");
+    let heard = watched(&mut shell);
+    shell.handle(Command::applet_stage_side(true, 0.4, false));
+    let wide = heard.lock().unwrap().last().copied().flatten().unwrap();
+    assert!(wide.divider.is_some());
+
+    // Too narrow for both parts: the applet takes the whole region, with no
+    // divider, and the desktop still hears where it stands.
+    shell.handle(Command::SetWindowSize(Size::new(
+        MIN_SIDE_WIDTH * 2.0,
+        600.0,
+    )));
+    let narrow = heard
+        .lock()
+        .unwrap()
+        .last()
+        .copied()
+        .flatten()
+        .expect("the narrow applet still has a place");
+    assert_eq!(narrow.divider, None);
+    assert_eq!(narrow.applet, narrow.region);
+    assert!(narrow.right);
+
+    // Wide again: the strip and its divider come back at the kept share.
+    shell.handle(Command::SetWindowSize(Size::new(1400.0, 800.0)));
+    let back = heard.lock().unwrap().last().copied().flatten().unwrap();
+    assert!(back.divider.is_some());
+    assert_eq!(back.ratio, 0.4);
+}
+
+/// A chrome that shows every page at once and keeps each frame it is given.
+#[derive(Default)]
+struct FrameChrome(Mutex<Vec<ChromeFrame>>);
+
+impl GeometryChrome for FrameChrome {
+    fn position(&self, frame: ChromeFrame) -> bool {
+        self.0.lock().unwrap().push(frame);
+        true
+    }
+}
+
+impl PresentationChrome for FrameChrome {
+    fn restore_browser_chrome(
+        &self,
+        _revision: u64,
+        _items: ItemsState,
+        _done: ChromePresentationCallback,
+    ) -> ChromePresentationDispatch {
+        ChromePresentationDispatch::Applied
+    }
+
+    fn apply_tab_for_presentation(
+        &self,
+        _presentation: ChromePresentation,
+        _done: ChromePresentationCallback,
+    ) -> ChromePresentationDispatch {
+        ChromePresentationDispatch::Applied
+    }
+}
+
+#[test]
+fn beside_an_applet_the_chrome_fills_the_window_and_the_pages_stay_on_the_stage() {
+    let engine = Arc::new(FakeEngine::default());
+    let chrome = Arc::new(FrameChrome::default());
+    let screen: Screen = Arc::new(Mutex::new(ItemsState {
+        projection_revision: String::new(),
+        profile: None,
+        spaces: Vec::new(),
+        active_space_id: None,
+        nodes: Vec::new(),
+        tabs: Vec::new(),
+        active: None,
+        split_group: None,
+    }));
+    let sink = screen.clone();
+    let mut shell = Shell::new_with_failure(
+        engine.clone(),
+        Arc::new(FakeStore::default()),
+        Arc::new(ImmediateAllowAllCompiler),
+        Box::new(|_| {}),
+        chrome.clone(),
+        Box::new(move |p| apply_projection(&mut sink.lock().unwrap(), p)),
+    );
+    shell.disable_native_notification_source_for_test();
+    shell.handle(Command::SetWindowSize(Size::new(1200.0, 800.0)));
+    shell.handle(Command::Bootstrap);
+    let first = active_id(&screen);
+    navigate_and_commit(&mut shell, first, "example.com");
+    let last = || chrome.0.lock().unwrap().last().copied();
+    assert!(
+        last().is_some_and(|frame| !frame.fill_width),
+        "with no applet the chrome is the column"
+    );
+    shell.handle(Command::applet_stage_side(false, 0.3, false));
+    assert!(last().is_some_and(|frame| frame.fill_width));
+    assert!(shell
+        .visible_tree()
+        .is_some_and(|tree| tree.contains(first)));
+    shell.handle(Command::applet_stage_none(false));
+    assert!(last().is_some_and(|frame| !frame.fill_width));
+}
+
+#[test]
+fn the_page_beside_an_applet_takes_the_keyboard_without_a_new_layout() {
+    let (mut shell, engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let first = active_id(&screen);
+    navigate_and_commit(&mut shell, first, "example.com");
+    shell.handle(Command::applet_stage_side(false, 0.3, false));
+    let layouts = engine.layout_regions.lock().unwrap().len();
+    shell.handle(Command::applet_stage_side(false, 0.3, true));
+    assert_eq!(engine.layout_regions.lock().unwrap().len(), layouts);
+    assert_eq!(focus_calls(&engine), vec![format!("focus {first}")]);
 }

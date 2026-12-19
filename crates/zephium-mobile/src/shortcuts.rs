@@ -47,6 +47,12 @@ pub enum Shortcut {
     CloseSheet,
     /// Leaves the applet that fills the screen, as its Back button does.
     LeaveApplet,
+    /// Gives the keys to the left or right pane of a split (iPad).
+    FocusLeftPane,
+    FocusRightPane,
+    /// Moves the divider of a split one step left or right (iPad).
+    DividerLeft,
+    DividerRight,
 }
 
 /// The menu of the iPadOS menu bar a shortcut sits in.
@@ -388,6 +394,38 @@ pub const BINDINGS: &[Binding] = &[
         OPTION | COMMAND,
         Menu::View,
     ),
+    // A split's panes and divider, only while one shows. Command-[ and ] are
+    // Back and Forward, and Option-Command-Arrow switches spaces, so the
+    // panes take Option-Command-[ and ], and the divider adds Shift to the
+    // spaces' arrows.
+    shown(
+        Shortcut::FocusLeftPane,
+        "Focus Left Pane",
+        "[",
+        OPTION | COMMAND,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::FocusRightPane,
+        "Focus Right Pane",
+        "]",
+        OPTION | COMMAND,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::DividerLeft,
+        "Move Divider Left",
+        "UIKeyInputLeftArrow",
+        SHIFT | OPTION | COMMAND,
+        Menu::Window,
+    ),
+    shown(
+        Shortcut::DividerRight,
+        "Move Divider Right",
+        "UIKeyInputRightArrow",
+        SHIFT | OPTION | COMMAND,
+        Menu::Window,
+    ),
     shown(Shortcut::Settings, "Settings…", ",", COMMAND, Menu::App),
     // Escape is the page's own key; it is taken only while a sheet of the
     // chrome is open (see `available`), and is in no menu.
@@ -432,6 +470,10 @@ impl Shortcut {
             Self::Settings => "settings".into(),
             Self::CloseSheet => "close-sheet".into(),
             Self::LeaveApplet => "leave-applet".into(),
+            Self::FocusLeftPane => "focus-left-pane".into(),
+            Self::FocusRightPane => "focus-right-pane".into(),
+            Self::DividerLeft => "divider-left".into(),
+            Self::DividerRight => "divider-right".into(),
         }
     }
 
@@ -479,6 +521,8 @@ pub struct Context {
     pub spaces: usize,
     /// An applet fills the screen.
     pub applet: bool,
+    /// Two panes show side by side.
+    pub split: bool,
 }
 
 /// Whether `shortcut` can act now. One that cannot is greyed in the menu
@@ -512,6 +556,10 @@ pub fn available(shortcut: Shortcut, now: Context) -> bool {
         | Shortcut::Settings => true,
         Shortcut::CloseSheet => now.sheet,
         Shortcut::LeaveApplet => now.applet,
+        Shortcut::FocusLeftPane
+        | Shortcut::FocusRightPane
+        | Shortcut::DividerLeft
+        | Shortcut::DividerRight => now.split,
     }
 }
 
@@ -620,12 +668,13 @@ mod tests {
             );
         }
         // An arrow only with Option and Command, which no page or field uses
-        // on iPad (the Mac's keys for spaces); never a function key.
+        // on iPad (the Mac's keys for spaces), and Shift added for the
+        // divider; never a function key.
         for binding in BINDINGS {
             let arrow = binding.input.ends_with("Arrow");
+            let held = binding.modifiers & !SHIFT;
             assert!(
-                !binding.input.starts_with("UIKeyInput")
-                    || (arrow && binding.modifiers == OPTION | COMMAND),
+                !binding.input.starts_with("UIKeyInput") || (arrow && held == OPTION | COMMAND),
                 "{} takes an arrow or a function key",
                 binding.title
             );
@@ -768,6 +817,7 @@ mod tests {
             sheet: false,
             spaces: 3,
             applet: false,
+            split: false,
         };
         let start = Context {
             tabs: 1,
@@ -853,6 +903,62 @@ mod tests {
         ];
         for (name, shortcut, now, expected) in cases {
             assert_eq!(available(shortcut, now), expected, "{name}");
+        }
+        // The panes' and the divider's keys act only while a split shows;
+        // otherwise they go on to the page.
+        let split = Context {
+            split: true,
+            ..page
+        };
+        for shortcut in [
+            Shortcut::FocusLeftPane,
+            Shortcut::FocusRightPane,
+            Shortcut::DividerLeft,
+            Shortcut::DividerRight,
+        ] {
+            assert!(!available(shortcut, page), "{shortcut:?} without a split");
+            assert!(available(shortcut, split), "{shortcut:?} in a split");
+        }
+    }
+
+    #[test]
+    fn split_keys_clash_with_nothing_and_leave_the_page_its_keys() {
+        let keys = |shortcut: Shortcut| {
+            BINDINGS
+                .iter()
+                .filter(|b| b.shortcut == shortcut)
+                .map(|b| (b.input, b.modifiers))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(Shortcut::FocusLeftPane), [("[", OPTION | COMMAND)]);
+        assert_eq!(keys(Shortcut::FocusRightPane), [("]", OPTION | COMMAND)]);
+        assert_eq!(
+            keys(Shortcut::DividerLeft),
+            [("UIKeyInputLeftArrow", SHIFT | OPTION | COMMAND)]
+        );
+        assert_eq!(
+            keys(Shortcut::DividerRight),
+            [("UIKeyInputRightArrow", SHIFT | OPTION | COMMAND)]
+        );
+        // Back, Forward, the spaces and leaving an applet keep their keys.
+        assert_eq!(keys(Shortcut::Back), [("[", COMMAND)]);
+        assert_eq!(keys(Shortcut::Forward), [("]", COMMAND)]);
+        assert_eq!(
+            keys(Shortcut::NextSpace),
+            [("UIKeyInputRightArrow", OPTION | COMMAND)]
+        );
+        assert_eq!(keys(Shortcut::LeaveApplet), [("b", OPTION | COMMAND)]);
+        // Shift-Option-Arrow and Shift-Command-Arrow select text in a field.
+        for (input, modifiers) in [
+            ("UIKeyInputLeftArrow", SHIFT | OPTION),
+            ("UIKeyInputRightArrow", SHIFT | COMMAND),
+        ] {
+            assert!(
+                !BINDINGS
+                    .iter()
+                    .any(|b| b.input == input && b.modifiers == modifiers),
+                "{input} {modifiers:#x} is the field's"
+            );
         }
     }
 

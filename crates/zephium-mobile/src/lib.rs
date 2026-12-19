@@ -25,6 +25,7 @@ pub mod pencil_event;
 pub mod pencil_host;
 pub mod schedule;
 pub mod shortcuts;
+pub mod split;
 pub mod test_pages;
 
 /// The applet bridge lives in the fork crate `zephium-applet`; these keep the

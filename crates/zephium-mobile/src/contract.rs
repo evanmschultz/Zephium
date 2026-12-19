@@ -47,6 +47,21 @@ pub struct State {
     /// What this device is ("iPhone", "iPad"), as the system says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Two tabs side by side on an iPad, while there are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SplitView>,
+}
+
+/// The split as the chrome sees it: which tab is on each side, and whether
+/// it shows now. It shows while one of its tabs is in front (the focused
+/// pane) and the window is wide enough; otherwise the tab in front fills the
+/// page area alone, an applet the whole screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitView {
+    pub left: String,
+    pub right: String,
+    pub shown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -187,8 +202,23 @@ mod tests {
             settings: Settings::default(),
             navigation: false,
             device: Some("iPad".into()),
+            split: None,
         };
         let value = serde_json::to_value(&state).unwrap();
+        assert!(value.get("split").is_none());
+        let split = serde_json::to_value(State {
+            split: Some(SplitView {
+                left: "t1".into(),
+                right: "t2".into(),
+                shown: true,
+            }),
+            ..state.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            split["split"],
+            serde_json::json!({"left": "t1", "right": "t2", "shown": true})
+        );
         assert_eq!(value["activeId"], "t1");
         assert_eq!(value["tabs"][0]["canGoBack"], true);
         assert!(value["tabs"][0].get("faviconUrl").is_none());

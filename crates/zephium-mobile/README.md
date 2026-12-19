@@ -107,10 +107,30 @@ Settings › Page layout: **Whole screen** (the default) or **Standard**.
 - A sheet that leaves part of the page free (the phone's menu, every iPad
   panel) keeps the page visible around it, dimmed; a tap there closes the
   sheet.
+- Split (iPad only): "Open beside" in a tab's menu, or in an applet's menu
+  in the switcher, puts it beside the tab in front, and the two share the
+  page area (`src/split.rs`, on `zephium_core::split`, held to two panes
+  for now). The tab in front is the focused pane: the address bar, Apple
+  Pencil, the shortcuts and an applet's replies go to it. A touch in the
+  other pane focuses it; a thick ring, not only a colour, marks the focused
+  pane. The divider (`src/app/split_host.rs`) has a 44-point target; a
+  finger, the Pencil or a pointer drags it, the arrows move it once it has
+  the keyboard focus, and VoiceOver adjusts it ("Divider between ..." with
+  each pane's share). The share stays between a fifth and four fifths, and
+  each pane at least 280 points while there is room. An applet in a pane
+  is a pane: the bars stay and it has no Back button. Another tab in front
+  shows alone and the split waits; either pane's menu offers "Close split",
+  and closing a pane's tab ends it. The split is kept across a relaunch,
+  unless a pane is private. A window narrower than 700 points (Split View,
+  Stage Manager, a narrow portrait) shows the focused pane alone, an applet
+  over the whole screen, until it is wide again. An iPhone never splits.
 
 The debug driver (`src/app/debug.rs`) drives it: `nav_press`, `nav_key`
 (`toggle` or `address`), `nav_drag` (`to`), `nav_page_touch`,
-`nav_pencil` (`down`, `hover`) and `nav_describe`.
+`nav_pencil` (`down`, `hover`) and `nav_describe`; for a split,
+`split_beside` (`id` or `applet`), `split_close`, `split_touch`
+(`at`), `split_drag` (`x`), `split_adjust` (`up`) and
+`split_describe`.
 
 ## Keyboard and trackpad
 
@@ -138,6 +158,8 @@ reach the page or the field.
 | Shift-Command-L | Show or hide the sidebar (the tabs on a phone) |
 | Option-Command-T | Show or hide the navigation (in an applet: the switcher) |
 | Option-Command-B | Back to Zephium, out of the applet in front (only then) |
+| Option-Command-[ and Option-Command-] | Focus the left or right pane (iPad, while two panes show) |
+| Shift-Option-Command-Left and Right | Move the divider between two panes (iPad, while they show) |
 | Shift-Command-\\ | Show all tabs |
 | Command-Y | History |
 | Command-comma | Settings |

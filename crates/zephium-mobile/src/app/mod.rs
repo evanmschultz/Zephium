@@ -19,6 +19,7 @@ mod pencil;
 mod pencil_page;
 mod scanner;
 mod scene;
+mod split_host;
 mod sync;
 mod ui;
 
@@ -134,6 +135,8 @@ pub fn run() {
             commands::tab_open,
             commands::tab_close,
             commands::tab_activate,
+            commands::tab_open_beside,
+            commands::split_close,
             commands::tab_navigate,
             commands::tab_back,
             commands::tab_forward,
@@ -161,6 +164,7 @@ pub fn run() {
             applet_host::applet_pair,
             applet_host::applet_sync_now,
             applet_host::applet_open,
+            applet_host::applet_open_beside,
             applet_host::applet_remove,
             applet_host::applet_connections_list,
             applet_host::applet_connection_save,

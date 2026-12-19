@@ -25,7 +25,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use wry::http::{Request as HttpRequest, Response as HttpResponse};
 use wry::RequestAsyncResponder;
 use zephium_applet::calls::{self, Bucket, Call, CallId, Slots, SINCE_BYTES};
-use zephium_applet::connections::usage::{Metered, UsageScan};
+use zephium_applet::connections::usage::{CapsChange, Metered, UsageScan};
 use zephium_applet::connections::{
     self, Connection, ConnectionFile, ConnectionInfo, Key, KeyStore, Meter, OutsideRequest, Streams,
 };
@@ -39,6 +39,7 @@ use zephium_applet::{self as bridge, sync, AppletInfo, Clock, DeviceClock, Syste
 use super::keychain::Keychain;
 use super::{
     door, rules, AppletConnection, AppletDone, AppletPairing, AppletSummary, AppletSynced,
+    AppletUsage,
 };
 
 /// How often an open applet syncs.
@@ -142,17 +143,33 @@ fn summary(info: AppletInfo) -> AppletSummary {
         syncing: info.syncing,
         ready: info.ready,
         resume: false,
+        beside: None,
     }
 }
 
-fn connection_views(list: &[Connection]) -> Vec<AppletConnection> {
+/// The connections as Settings shows them: caps and today's use, never a
+/// key.
+fn connection_views(applet: &Applet, list: &[Connection]) -> Vec<AppletConnection> {
     list.iter()
-        .map(ConnectionInfo::from)
-        .map(|info| AppletConnection {
-            name: info.name,
-            base: info.base,
-        })
+        .map(|c| ConnectionInfo::with_usage(c, &applet.meter, &DeviceClock))
+        .map(connection_view)
         .collect()
+}
+
+fn connection_view(info: ConnectionInfo) -> AppletConnection {
+    AppletConnection {
+        name: info.name,
+        base: info.base,
+        token_cap: info.token_cap,
+        request_cap: info.request_cap,
+        usage: info.usage.map(|usage| AppletUsage {
+            tokens_today: usage.tokens_today,
+            requests_today: usage.requests_today,
+            token_cap: usage.token_cap,
+            request_cap: usage.request_cap,
+            resets_at: usage.resets_at,
+        }),
+    }
 }
 
 impl Hub {
@@ -998,6 +1015,9 @@ pub(super) fn list(app: &AppHandle) -> Vec<AppletSummary> {
         .map(summary)
         .map(|mut applet| {
             applet.resume = resume == Some(applet.name.as_str());
+            if applet.resume {
+                applet.beside = saved.beside(&applet.name).map(|(right, _)| right);
+            }
             applet
         })
         .collect()
@@ -1095,7 +1115,7 @@ pub(super) fn connections_list(app: &AppHandle, name: &str) -> Reply<Vec<AppletC
     hub.registry.get(name).ok_or("this applet is not added")?;
     let applet = hub.applet(name)?;
     let list = lock(&applet.connections).load()?;
-    Ok(connection_views(&list))
+    Ok(connection_views(&applet, &list))
 }
 
 pub(super) fn connection_save(
@@ -1104,12 +1124,21 @@ pub(super) fn connection_save(
     name: &str,
     base: &str,
     key: Option<&str>,
+    (tokens, requests): (Option<u64>, Option<u64>),
 ) -> Reply<Vec<AppletConnection>> {
     let hub = hub(app).ok_or("the applet host is not ready")?;
     hub.registry.get(applet).ok_or("this applet is not added")?;
     let opened = hub.applet(applet)?;
-    let list = lock(&opened.connections).save_one(applet, hub.keys.as_ref(), name, base, key)?;
-    Ok(connection_views(&list))
+    let caps = CapsChange { tokens, requests };
+    let list = lock(&opened.connections).save_one_with_caps(
+        applet,
+        hub.keys.as_ref(),
+        name,
+        base,
+        key,
+        caps,
+    )?;
+    Ok(connection_views(&opened, &list))
 }
 
 pub(super) fn connection_remove(
@@ -1121,7 +1150,7 @@ pub(super) fn connection_remove(
     hub.registry.get(applet).ok_or("this applet is not added")?;
     let opened = hub.applet(applet)?;
     let list = lock(&opened.connections).remove_one(applet, hub.keys.as_ref(), name)?;
-    Ok(connection_views(&list))
+    Ok(connection_views(&opened, &list))
 }
 
 #[cfg(test)]
@@ -1152,6 +1181,9 @@ mod tests {
         assert_eq!(rules::MAX_NAME_BYTES, link::MAX_NAME_CHARS);
         assert_eq!(rules::MAX_BASE_BYTES, connections::MAX_BASE_BYTES);
         assert_eq!(rules::MAX_KEY_BYTES, connections::MAX_KEY_BYTES);
+        assert!(rules::picker_belongs(bridge::APPLET_SCHEME, "lara", "lara"));
+        assert_eq!(rules::MAX_TOKEN_CAP, connections::usage::MAX_TOKEN_CAP);
+        assert_eq!(rules::MAX_REQUEST_CAP, connections::usage::MAX_REQUEST_CAP);
         for name in ["lara", "a-1", "Lara", "-x", "", "lära"] {
             assert_eq!(
                 rules::check_name(name).is_ok(),
@@ -1159,6 +1191,39 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn settings_sees_the_caps_and_todays_use_never_a_key() {
+        let info = ConnectionInfo {
+            name: "openai".into(),
+            base: "https://api.openai.com/v1".into(),
+            token_cap: 2_000_000,
+            request_cap: 0,
+            usage: Some(connections::usage::Usage {
+                tokens_today: 1_234,
+                requests_today: 5,
+                token_cap: 2_000_000,
+                request_cap: 0,
+                resets_at: 1_700_000_000_000,
+            }),
+        };
+        let view = connection_view(info.clone());
+        assert_eq!((view.token_cap, view.request_cap), (2_000_000, 0));
+        let usage = view.usage.unwrap();
+        assert_eq!((usage.tokens_today, usage.requests_today), (1_234, 5));
+        assert_eq!(usage.resets_at, 1_700_000_000_000);
+        let text = serde_json::to_string(&connection_view(info)).unwrap();
+        assert!(!text.contains("key"), "{text}");
+        let unread = connection_view(ConnectionInfo {
+            usage: None,
+            ..ConnectionInfo::from(&Connection {
+                name: "x".into(),
+                base: connections::OutsideBase::parse("https://api.example.com/v1").unwrap(),
+                caps: Default::default(),
+            })
+        });
+        assert_eq!(unread.usage, None);
     }
 
     #[test]

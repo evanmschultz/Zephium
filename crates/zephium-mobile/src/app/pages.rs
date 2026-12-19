@@ -31,6 +31,7 @@ use crate::layout::{Layout, PageRect, Placement};
 use crate::model::NEW_TAB_URL;
 use crate::pencil_event::support_script;
 use crate::shortcuts::{self, Shortcut};
+use crate::split::{self, PaneSplit};
 use crate::test_pages::{self, KEYBOARD_TEST_URL};
 
 struct Page {
@@ -363,34 +364,106 @@ fn create(app: &AppHandle, pages: &mut Pages, id: &str, url: &str, private: bool
     );
 }
 
+/// A tab that shows a page view: not the start page, not a failed load.
+struct Showing {
+    id: String,
+    url: String,
+    private: bool,
+    /// Not loading when its view is made: it was restored at launch.
+    restored: bool,
+}
+
+fn showing(tab: &crate::contract::Tab) -> Option<Showing> {
+    (tab.error.is_none() && !blank(&tab.url)).then(|| Showing {
+        id: tab.id.clone(),
+        url: tab.url.clone(),
+        private: tab.private,
+        restored: !tab.loading,
+    })
+}
+
+/// The split that shows, with what each pane shows: left first, its tab,
+/// its view when it has one, and its name for VoiceOver.
+struct SplitNow {
+    split: PaneSplit,
+    focused: String,
+    panes: Vec<(String, Option<Showing>, String)>,
+}
+
 fn place(app: &AppHandle, pages: &mut Pages) {
-    let active = {
+    let root = page_host::prepare(app);
+    // Only an iPad, and only a window wide enough, shows two panes.
+    let fits = super::split_host::is_pad()
+        && root
+            .as_ref()
+            .is_some_and(|root| root.bounds().size.width >= split::MIN_WINDOW);
+    let (active, split, fits_changed) = {
         let shared = app.state::<Shared>();
-        let model = shared.model();
-        model
+        let mut model = shared.model();
+        let changed = model.set_split_fits(fits);
+        let active = model
             .active_id()
             .and_then(|id| model.tab(id))
-            .filter(|tab| tab.error.is_none())
-            .map(|tab| (tab.id.clone(), tab.url.clone(), tab.private, !tab.loading))
+            .and_then(showing);
+        let split = model
+            .split_shown()
+            .then(|| model.split().cloned())
+            .flatten();
+        let split = split
+            .zip(model.active_id().map(str::to_owned))
+            .map(|(split, focused)| {
+                let panes = split
+                    .tabs()
+                    .into_iter()
+                    .map(|id| {
+                        let tab = model.tab(id);
+                        let name = tab
+                            .map_or_else(String::new, |tab| split::pane_name(&tab.url, &tab.title));
+                        (id.to_owned(), tab.and_then(showing), name)
+                    })
+                    .collect();
+                SplitNow {
+                    split,
+                    focused,
+                    panes,
+                }
+            });
+        (active, split, changed)
     };
-    let shown = active.filter(|(_, url, _, _)| !blank(url));
-    if let Some((id, url, private, restored)) = &shown {
+    if fits_changed {
+        // The chrome hears whether the split shows; later, as the map is
+        // in use now.
+        on_main(app, emit_state);
+    }
+    if let (Some(split), Some(root)) = (split, root.as_ref()) {
+        if place_split(app, pages, root, split) {
+            return;
+        }
+    }
+    super::split_host::update(app, None);
+    if let Some(Showing {
+        id,
+        url,
+        private,
+        restored,
+    }) = &active
+    {
         if !pages.views.contains_key(id) {
             create(app, pages, id, url, *private, *restored);
         }
     }
     // An applet in front takes the bare whole screen, whatever the page
     // layout says (`Layout::for_applet`).
-    let applet = shown
+    let applet = active
         .as_ref()
-        .is_some_and(|(_, url, _, _)| crate::applet::is_applet_url(url));
+        .is_some_and(|shown| crate::applet::is_applet_url(&shown.url));
     let layout = if applet {
         pages.layout.map(Layout::for_applet)
     } else {
         pages.layout
     };
-    let shown_id = shown.map(|(id, _, _, _)| id);
-    let placed = page_host::prepare(app).and_then(|root| {
+    let shown_id = active.map(|shown| shown.id);
+    let placed = root.and_then(|root| {
         if applet {
             let bounds = root.bounds();
             pages
@@ -413,6 +486,58 @@ fn place(app: &AppHandle, pages: &mut Pages) {
         }
     }
     page_host::update(layout, showing, applet);
+}
+
+/// Shows the two panes of `now` side by side in the page area, an applet
+/// in its pane like any page. False when they cannot show (a sheet hides
+/// the page area, or the window is too narrow): the focused pane then shows
+/// alone.
+fn place_split(
+    app: &AppHandle,
+    pages: &mut Pages,
+    root: &objc2_ui_kit::UIView,
+    now: SplitNow,
+) -> bool {
+    let Some(base) = placement(root, pages.layout) else {
+        return false;
+    };
+    let width = root.bounds().size.width;
+    let Some(layout) = now.split.layout(width, base.frame) else {
+        return false;
+    };
+    let mut placed: HashMap<String, Placement> = HashMap::new();
+    let mut names = Vec::with_capacity(2);
+    for (id, shown, name) in now.panes {
+        names.push(name);
+        let Some(shown) = shown else {
+            continue;
+        };
+        if !pages.views.contains_key(&id) {
+            create(app, pages, &id, &shown.url, shown.private, shown.restored);
+        }
+        if let Some(pane) = layout.rect_of(&id).and_then(|rect| base.pane(rect)) {
+            placed.insert(id, pane);
+        }
+    }
+    for (id, page) in &mut pages.views {
+        match placed.get(id) {
+            Some(pane) => show(page, pane),
+            _ => page.view.webview().setHidden(true),
+        }
+    }
+    let [left, right]: [String; 2] = names.try_into().unwrap_or_default();
+    page_host::update(pages.layout, Some(base.clone()), false);
+    super::split_host::update(
+        app,
+        Some(super::split_host::Shown {
+            layout,
+            focused: now.focused,
+            names: [left, right],
+            bounds: base.visible_bounds(),
+            touches: base.touches,
+        }),
+    );
+    true
 }
 
 /// Removes the page view of tab `id` and shows the active tab.
@@ -644,6 +769,56 @@ pub(crate) fn active_view(app: &AppHandle) -> Option<Retained<WryWebView>> {
         .active_id()
         .map(str::to_owned)?;
     PAGES.with_borrow(|pages| pages.views.get(&id).map(|p| p.view.webview()))
+}
+
+/// Runs the script `make` builds in the shown page a pencil event goes to:
+/// the one under `point` of view `from` when it is over a shown page (in a
+/// split, either pane), else the active tab's. `make` hears whether the
+/// point goes with the event (`split::pencil_target`). On the main thread.
+pub(crate) fn run_in_pencil_target(
+    app: &AppHandle,
+    at: Option<(&objc2_ui_kit::UIView, CGPoint)>,
+    make: impl FnOnce(&WryWebView, bool) -> String,
+) {
+    let active = {
+        let shared = app.state::<Shared>();
+        let model = shared.model();
+        model.active_id().map(str::to_owned)
+    };
+    let Some(active) = active else {
+        return;
+    };
+    let _ = PAGES.try_with(|pages| {
+        let Ok(pages) = pages.try_borrow() else {
+            return;
+        };
+        let under = at.and_then(|(from, point)| {
+            pages.views.iter().find_map(|(id, page)| {
+                let web = page.view.webview();
+                if web.isHidden() {
+                    return None;
+                }
+                let inside = from.convertPoint_toView(point, Some(&web));
+                let size = web.bounds().size;
+                let holds = inside.x >= 0.0
+                    && inside.y >= 0.0
+                    && inside.x < size.width
+                    && inside.y < size.height;
+                holds.then_some(id.as_str())
+            })
+        });
+        let (target, with_point) = split::pencil_target(&active, under);
+        let Some(page) = pages.views.get(target) else {
+            return;
+        };
+        let web = page.view.webview();
+        if web.isHidden() {
+            return;
+        }
+        if let Err(error) = page.view.evaluate_script(&make(&web, with_point)) {
+            eprintln!("zephium-mobile: page event not sent: {error}");
+        }
+    });
 }
 
 /// Runs the script `make` builds in the active tab's page, when that page is

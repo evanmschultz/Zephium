@@ -207,7 +207,7 @@ impl AgentLifecycleOwner {
 }
 
 mod applet_stage;
-pub(crate) use applet_stage::AppletStage;
+pub(crate) use applet_stage::{AppletStage, AppletWatch};
 mod browser_pages;
 mod kept_sites;
 mod spaces;
@@ -336,6 +336,7 @@ pub struct Shell {
     work_pane_generation: u32,
     /// Fork: how much of the window an applet takes.
     applet_stage: applet_stage::AppletStage,
+    applet_side: applet_stage::SideWatch,
     runtime_restart_required: bool,
     /// Profiles whose browser engine only a restart can trust again.
     restart_profiles: std::collections::HashSet<ProfileId>,
@@ -587,6 +588,7 @@ impl Shell {
             work_pane: None,
             work_pane_generation: 0,
             applet_stage: applet_stage::AppletStage::None,
+            applet_side: Default::default(),
             runtime_restart_required: false,
             restart_profiles: std::collections::HashSet::new(),
             session_set_aside: false,
@@ -1263,6 +1265,7 @@ impl Shell {
             Command::AppletStageSet { stage, focus_page } => {
                 self.set_applet_stage(stage, focus_page)
             }
+            Command::AppletPlaceWatch { watch } => self.set_applet_watch(watch),
             Command::ResourceCall {
                 expected_profile,
                 call,

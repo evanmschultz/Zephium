@@ -1318,6 +1318,17 @@ pub(crate) fn prepare(app: &AppHandle) -> Option<Retained<UIView>> {
     Some(root)
 }
 
+/// The page host and the floating button, once made: the split's divider
+/// and focus mark go between them (`super::split_host`). On the main thread.
+pub(crate) fn layers() -> Option<(Retained<UIView>, Retained<UIView>)> {
+    with_host(|host| {
+        (
+            host.container.clone().into_super(),
+            host.button.clone().into_super(),
+        )
+    })
+}
+
 /// Whether a sheet of the chrome is open, as the chrome last reported. On
 /// the main thread.
 pub(crate) fn sheet_open() -> bool {

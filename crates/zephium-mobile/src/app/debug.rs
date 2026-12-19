@@ -280,6 +280,42 @@ fn run_step(app: &AppHandle, dir: &Path, step: &Value) -> Value {
         // page shortcut sent through the host's key command action, a drag
         // that ends at `to`, a touch on the page, Apple Pencil down or
         // hovering at `hover`.
+        // Two panes side by side (iPad): open a tab or an applet beside the
+        // one in front, close the split, and what the divider and the
+        // focus ring show.
+        "split_beside" => match text(step, "applet") {
+            Some(name) => reply(ops::open_applet_beside(app, name)),
+            None => reply(ops::open_beside(app, &id())),
+        },
+        "split_close" => reply(ops::close_split(app)),
+        "split_adjust" => {
+            let up = step.get("up").and_then(Value::as_bool).unwrap_or(true);
+            on_main(app, move |_| super::split_host::fake_adjust(up));
+            json!("adjusted")
+        }
+        "split_touch" => {
+            let Some(at) = step.get("at").and_then(point) else {
+                return json!({"error": "no point"});
+            };
+            on_main(app, move |app| super::split_host::fake_touch(app, at));
+            json!("touched")
+        }
+        "split_drag" => {
+            let Some(to) = step.get("x").and_then(Value::as_f64) else {
+                return json!({"error": "no x"});
+            };
+            on_main(app, move |app| super::split_host::fake_drag(app, to));
+            json!("dragged")
+        }
+        "split_describe" => {
+            let out = dir.to_owned();
+            let label = step.clone();
+            on_main(app, move |_| {
+                let found = super::split_host::describe();
+                write_out(&out, &json!({"step": label, "async": found}));
+            });
+            json!("queued")
+        }
         "nav_press" => {
             on_main(app, page_host::fake_press);
             json!("pressed")

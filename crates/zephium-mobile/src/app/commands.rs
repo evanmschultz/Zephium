@@ -44,6 +44,18 @@ pub(crate) fn tab_activate(app: AppHandle, id: String) -> Reply<()> {
     ops::activate_and_focus(&app, &id)
 }
 
+/// Opens tab `id` beside the tab in front (iPad): two panes side by side.
+#[tauri::command]
+pub(crate) fn tab_open_beside(app: AppHandle, id: String) -> Reply<()> {
+    ops::open_beside(&app, &id)
+}
+
+/// Ends the split; the focused pane stays.
+#[tauri::command]
+pub(crate) fn split_close(app: AppHandle) -> Reply<()> {
+    ops::close_split(&app)
+}
+
 #[tauri::command]
 pub(crate) fn tab_navigate(app: AppHandle, id: String, input: String) -> Reply<()> {
     ops::navigate(&app, id, &input)?;

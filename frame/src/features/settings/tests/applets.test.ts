@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import type { AppletSummary } from "$shared/ipc/bindings";
-import { isAppletLink, isConnectionBase, isConnectionName, syncLine, unsent } from "../lib/applets";
+import {
+  MAX_REQUEST_CAP,
+  capReached,
+  capText,
+  isAppletLink,
+  isConnectionBase,
+  isConnectionName,
+  parseCap,
+  syncLine,
+  unsent,
+} from "../lib/applets";
 
 const applet = (overrides: Partial<AppletSummary> = {}): AppletSummary => ({
   name: "lara",
@@ -74,5 +84,33 @@ describe("sync line", () => {
 
   it("counts notes and files not yet on the server", () => {
     expect(unsent(applet({ pending_entries: 2, pending_blobs: 1 }))).toBe(3);
+  });
+});
+
+describe("daily caps", () => {
+  it("reads a whole number with separators, up to the bound", () => {
+    expect(parseCap("2,000,000", 1e12)).toBe(2_000_000);
+    expect(parseCap(" 1 000_000 ", 1e12)).toBe(1_000_000);
+    expect(parseCap("0", 10)).toBe(0);
+    expect(parseCap("", 10)).toBeNull();
+    expect(parseCap("1.5", 10)).toBeNull();
+    expect(parseCap("-1", 10)).toBeNull();
+    expect(parseCap("11", 10)).toBeNull();
+    expect(parseCap(String(MAX_REQUEST_CAP + 1), MAX_REQUEST_CAP)).toBeNull();
+  });
+
+  it("says no cap for 0 and knows when a cap is reached", () => {
+    expect(capText(0)).toBe("no cap");
+    expect(capText(2000)).toBe("2,000");
+    const usage = {
+      tokens_today: 10,
+      requests_today: 2,
+      token_cap: 0,
+      request_cap: 2,
+      resets_at: 0,
+    };
+    expect(capReached(usage)).toBe(true);
+    expect(capReached({ ...usage, request_cap: 3 })).toBe(false);
+    expect(capReached({ ...usage, request_cap: 0, token_cap: 10 })).toBe(true);
   });
 });

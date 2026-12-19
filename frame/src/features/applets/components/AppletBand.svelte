@@ -3,10 +3,15 @@
   import { uiCommands } from "$domain/ui-commands";
   import { surface } from "$domain/surface";
   import { tabs } from "$domain/tabs";
+  import { pagePermissions } from "$domain/permissions";
+  import { webext } from "$domain/webext";
   import { commands } from "$shared/ipc/bindings";
   import * as stage from "../lib/stage.svelte";
   import { appletCopy } from "../lib/copy";
   import { wholeRect } from "../lib/rect";
+  // The bar and divider of an applet beside the pages load the first time
+  // one stands there.
+  const loadAppletSide = () => import("./AppletSide.svelte");
 
   /*
    * The thin band over an applet that holds the window: room for the
@@ -17,6 +22,8 @@
 
   let element = $state<HTMLElement>();
   const name = $derived(stage.shownApplet() ?? stage.openingApplet());
+  const whole = $derived(stage.holdsWindow());
+  const side = $derived(stage.sideView());
 
   $effect(() => stage.attachBand(element ?? null));
   onMount(() => stage.watch());
@@ -38,8 +45,20 @@
     untrack(() => stage.frontChanged(page, tab));
   });
 
+  // A consent sheet the chrome draws must not sit under the applet's view:
+  // the applet steps away and the person answers the sheet. Over the whole
+  // window the applet also covers a prompt in the sidebar.
   $effect(() => {
-    if (stage.shownApplet() === null) return;
+    const prompt = pagePermissions.prompt();
+    const asking =
+      (prompt !== null && (whole || prompt.in_sidebar === false)) ||
+      webext.review() !== null ||
+      webext.accessRequest() !== null;
+    if (asking && stage.shownApplet() !== null) untrack(() => void stage.leave());
+  });
+
+  $effect(() => {
+    if (stage.shownApplet() === null || !whole) return;
     const follow = () => {
       const bottom = element?.getBoundingClientRect().bottom ?? 0;
       const rect = wholeRect(bottom, window.innerWidth, window.innerHeight);
@@ -50,7 +69,11 @@
   });
 </script>
 
-{#if name}
+{#if name && side !== null}
+  {#await loadAppletSide() then { default: AppletSide }}
+    <AppletSide {name} view={side} />
+  {/await}
+{:else if name && whole}
   <header
     bind:this={element}
     class="applet-band"
@@ -60,6 +83,16 @@
     <h1 class="applet-name" data-tauri-drag-region>
       {stage.shownApplet() === null ? appletCopy.opening(name) : name}
     </h1>
+    {#if stage.shownApplet() !== null}
+      <button
+        type="button"
+        class="applet-back"
+        aria-label={appletCopy.besideLabel(name)}
+        onclick={() => void stage.showBeside(false)}
+      >
+        {appletCopy.beside}
+      </button>
+    {/if}
     <button
       type="button"
       class="applet-back"

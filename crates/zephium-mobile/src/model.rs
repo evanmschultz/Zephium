@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{Settings, State, SyncStatus, Tab};
+use crate::contract::{Settings, SplitView, State, SyncStatus, Tab};
 use crate::nav_button::ButtonPlaces;
+use crate::split::{self, PaneSplit, Side};
 
 /// URL a new tab opens when none is given.
 pub const NEW_TAB_URL: &str = "about:blank";
@@ -41,6 +42,11 @@ pub struct Model {
     /// Where leaving the applet in front goes: what was in front before the
     /// first applet opened. Never written to disk.
     return_to: Option<ReturnTo>,
+    /// Two tabs side by side on an iPad. It shows while one of them is in
+    /// front, and the one in front is the focused pane.
+    split: Option<PaneSplit>,
+    /// The window is wide enough for two panes; native sets it.
+    split_fits: bool,
 }
 
 /// What was in front before an applet took the screen.
@@ -70,6 +76,8 @@ pub enum ModelError {
     UnknownTab,
     TooManyTabs,
     NotAnApplet,
+    /// "Open beside" needs another tab in front to go beside.
+    NothingBeside,
 }
 
 impl std::fmt::Display for ModelError {
@@ -78,6 +86,7 @@ impl std::fmt::Display for ModelError {
             Self::UnknownTab => "unknown tab",
             Self::TooManyTabs => "too many tabs",
             Self::NotAnApplet => "not an applet",
+            Self::NothingBeside => "no other page is in front to open it beside",
         })
     }
 }
@@ -85,12 +94,24 @@ impl std::fmt::Display for ModelError {
 impl std::error::Error for ModelError {}
 
 /// The tabs kept across a relaunch. Private tabs are never kept.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedTabs {
     pub tabs: Vec<SavedTab>,
     /// Index into `tabs` of the tab that was active.
     pub active: Option<usize>,
+    /// The two tabs side by side; absent from files kept before splits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SavedSplit>,
+}
+
+/// A split kept across a relaunch: indexes into [`SavedTabs::tabs`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSplit {
+    pub left: usize,
+    pub right: usize,
+    pub ratio: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +150,13 @@ impl Model {
             settings: self.settings,
             navigation: self.navigation,
             device: self.device.clone(),
+            split: self.split.as_ref().and_then(|split| {
+                Some(SplitView {
+                    left: split.at(Side::Left)?.to_owned(),
+                    right: split.at(Side::Right)?.to_owned(),
+                    shown: self.split_shown(),
+                })
+            }),
         }
     }
 
@@ -242,6 +270,11 @@ impl Model {
             .ok_or(ModelError::UnknownTab)?;
         let tab = self.tabs.remove(index);
         let was_applet = crate::applet::is_applet_url(&tab.url);
+        // A pane closing ends the split; the tab beside it stays in front.
+        let partner = self.split_partner(id);
+        if self.split.as_ref().is_some_and(|split| split.contains(id)) {
+            self.split = None;
+        }
         if tab.url != NEW_TAB_URL {
             if self.closed.len() >= MAX_CLOSED {
                 self.closed.remove(0);
@@ -256,15 +289,16 @@ impl Model {
         if self.active_id.as_deref() == Some(id) {
             // A closed applet goes back to what was before it; any other
             // tab's neighbour comes forward, never an applet.
-            let back = if was_applet {
+            let back = if was_applet && partner.is_none() {
                 self.return_target()
             } else {
                 None
             };
-            self.active_id = match back {
-                Some(ReturnTo::Tab(id)) => Some(id),
-                Some(ReturnTo::Start) => None,
-                None => self.browsing_neighbour(index),
+            self.active_id = match (partner, back) {
+                (Some(partner), _) => Some(partner),
+                (None, Some(ReturnTo::Tab(id))) => Some(id),
+                (None, Some(ReturnTo::Start)) => None,
+                (None, None) => self.browsing_neighbour(index),
             };
         }
         Ok(())
@@ -292,6 +326,107 @@ impl Model {
         self.active_id().is_some_and(|id| self.is_applet_tab(id))
     }
 
+    /// Whether the applet in front fills the screen: it is not a pane of a
+    /// split that shows. Only then has it the Back button and its keys.
+    pub fn applet_alone(&self) -> bool {
+        self.applet_in_front() && !self.split_shown()
+    }
+
+    /// The two tabs side by side, shown or not.
+    pub fn split(&self) -> Option<&PaneSplit> {
+        self.split.as_ref()
+    }
+
+    /// Whether the split shows: the window is wide enough and one of its
+    /// tabs is in front, the focused pane.
+    pub fn split_shown(&self) -> bool {
+        self.split_fits
+            && self
+                .split
+                .as_ref()
+                .zip(self.active_id.as_deref())
+                .is_some_and(|(split, active)| split.contains(active))
+    }
+
+    /// Native says whether the window is wide enough for two panes.
+    /// Returns whether that changed.
+    pub fn set_split_fits(&mut self, fits: bool) -> bool {
+        let changed = self.split_fits != fits;
+        self.split_fits = fits;
+        changed
+    }
+
+    /// The tab beside `id` in the split, when `id` is in it.
+    pub fn split_partner(&self, id: &str) -> Option<String> {
+        self.split.as_ref()?.other(id).map(str::to_owned)
+    }
+
+    /// Opens tab `id` beside the tab in front, which keeps its pane; `id`
+    /// becomes the focused pane. In a split already, `id` takes the other
+    /// pane's place. Refused with no other tab in front.
+    pub fn open_beside(&mut self, id: &str) -> Result<(), ModelError> {
+        if self.tab(id).is_none() {
+            return Err(ModelError::UnknownTab);
+        }
+        let focused = self
+            .active_id
+            .clone()
+            .filter(|focused| focused != id)
+            .ok_or(ModelError::NothingBeside)?;
+        match self.split.as_mut() {
+            Some(split) if split.contains(&focused) => {
+                if !split.contains(id) {
+                    let other = split.other(&focused).map(str::to_owned);
+                    if let Some(other) = other {
+                        split.replace(&other, id);
+                    }
+                }
+            }
+            _ => self.split = PaneSplit::two(&focused, id, split::EVEN),
+        }
+        self.active_id = Some(id.to_owned());
+        Ok(())
+    }
+
+    /// Opens applet `name` beside the tab in front: its tab when it has
+    /// one, else a new one. The applet is a pane, not the whole screen.
+    pub fn open_applet_beside(&mut self, name: &str) -> Result<String, ModelError> {
+        let focused = self.active_id.clone().ok_or(ModelError::NothingBeside)?;
+        if self.applet_tab(name) == Some(focused.as_str()) {
+            return Err(ModelError::NothingBeside);
+        }
+        let id = self.applet_tab_or_new(name)?;
+        self.open_beside(&id)?;
+        Ok(id)
+    }
+
+    /// Ends the split: the focused pane fills the page area. Returns
+    /// whether there was one.
+    pub fn close_split(&mut self) -> bool {
+        self.split.take().is_some()
+    }
+
+    /// Focuses the pane on `side` of the split that shows. Returns the tab
+    /// that took the focus, or `None` when nothing changed.
+    pub fn focus_pane(&mut self, side: Side) -> Option<String> {
+        if !self.split_shown() {
+            return None;
+        }
+        let tab = self.split.as_ref()?.at(side)?.to_owned();
+        if self.active_id.as_deref() == Some(tab.as_str()) {
+            return None;
+        }
+        self.active_id = Some(tab.clone());
+        Some(tab)
+    }
+
+    /// Sets how the split shares the width. Returns whether it changed.
+    pub fn set_split_ratio(&mut self, ratio: f64) -> bool {
+        self.split
+            .as_mut()
+            .is_some_and(|split| split.set_ratio(ratio))
+    }
+
     /// The tab that shows applet `name`; one applet has one tab.
     pub fn applet_tab(&self, name: &str) -> Option<&str> {
         self.tabs
@@ -305,14 +440,7 @@ impl Model {
     /// remembered for [`Self::leave_applet`]; going from one applet to
     /// another keeps what was before the first.
     pub fn open_applet(&mut self, name: &str) -> Result<String, ModelError> {
-        let url = format!("{}://{name}/", crate::applet::APPLET_SCHEME);
-        if crate::applet::applet_name_of(&url).as_deref() != Some(name) {
-            return Err(ModelError::NotAnApplet);
-        }
-        let id = match self.applet_tab(name) {
-            Some(id) => id.to_owned(),
-            None => self.insert(self.tabs.len(), &url, String::new(), false)?,
-        };
+        let id = self.applet_tab_or_new(name)?;
         if !self.applet_in_front() {
             self.return_to = Some(match self.active_id.take() {
                 Some(before) => ReturnTo::Tab(before),
@@ -321,6 +449,18 @@ impl Model {
         }
         self.active_id = Some(id.clone());
         Ok(id)
+    }
+
+    /// Applet `name`'s tab, made after every other tab when it has none.
+    fn applet_tab_or_new(&mut self, name: &str) -> Result<String, ModelError> {
+        let url = format!("{}://{name}/", crate::applet::APPLET_SCHEME);
+        if crate::applet::applet_name_of(&url).as_deref() != Some(name) {
+            return Err(ModelError::NotAnApplet);
+        }
+        match self.applet_tab(name) {
+            Some(id) => Ok(id.to_owned()),
+            None => self.insert(self.tabs.len(), &url, String::new(), false),
+        }
     }
 
     /// What leaving an applet goes back to, when it is still there.
@@ -337,7 +477,7 @@ impl Model {
     /// Leaves the applet in front for what was in front before it. The
     /// applet's tab stays open, so its page keeps its state.
     pub fn leave_applet(&mut self) -> Leave {
-        if !self.applet_in_front() {
+        if !self.applet_alone() {
             return Leave::NotInApplet;
         }
         let target = self.return_target();
@@ -418,6 +558,14 @@ impl Model {
             .active_id
             .as_deref()
             .and_then(|a| kept.iter().position(|t| t.id == a));
+        let index = |id: &str| kept.iter().position(|t| t.id == id);
+        let split = self.split.as_ref().and_then(|split| {
+            Some(SavedSplit {
+                left: index(split.at(Side::Left)?)?,
+                right: index(split.at(Side::Right)?)?,
+                ratio: split.ratio(),
+            })
+        });
         SavedTabs {
             tabs: kept
                 .into_iter()
@@ -427,6 +575,7 @@ impl Model {
                 })
                 .collect(),
             active,
+            split,
         }
     }
 
@@ -434,6 +583,8 @@ impl Model {
     /// cannot be loaded are skipped. None of them loads until shown.
     pub fn restore(&mut self, saved: SavedTabs) {
         let mut active = None;
+        // The id each saved tab got, for the split.
+        let mut made: Vec<Option<String>> = vec![None; saved.tabs.len()];
         for (index, tab) in saved.tabs.into_iter().enumerate() {
             if self.tabs.len() >= MAX_TABS {
                 break;
@@ -455,6 +606,7 @@ impl Model {
             if saved.active == Some(index) {
                 active = Some(id.clone());
             }
+            made[index] = Some(id.clone());
             self.tabs.push(Tab {
                 id,
                 url: tab.url,
@@ -471,6 +623,12 @@ impl Model {
         self.active_id = active
             .or_else(|| self.active_id.clone())
             .or_else(|| self.tabs.last().map(|t| t.id.clone()));
+        if self.split.is_none() {
+            let id = |index: usize| made.get(index).cloned().flatten();
+            self.split = saved
+                .split
+                .and_then(|kept| PaneSplit::two(&id(kept.left)?, &id(kept.right)?, kept.ratio));
+        }
     }
 }
 
@@ -579,6 +737,7 @@ mod tests {
             })
             .collect(),
             active: Some(0),
+            split: None,
         };
         let mut model = Model::default();
         model.restore(saved);
@@ -871,6 +1030,7 @@ mod tests {
                 })
                 .collect(),
             active: Some(1),
+            split: None,
         });
         let urls: Vec<&str> = model.tabs.iter().map(|t| t.url.as_str()).collect();
         assert_eq!(
@@ -901,6 +1061,279 @@ mod tests {
         model.close(&a).unwrap();
         assert_eq!(model.active_id(), None, "only the applet is left");
         assert_eq!(model.tab_count(), 1);
+    }
+
+    fn web(model: &mut Model, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| model.open(&format!("https://{i}.test/"), false).unwrap())
+            .collect()
+    }
+
+    /// A model whose window is wide enough for a split.
+    fn wide() -> Model {
+        let mut model = Model::default();
+        model.set_split_fits(true);
+        model
+    }
+
+    #[test]
+    fn open_beside_puts_two_tabs_side_by_side_and_focuses_the_new_one() {
+        let mut model = wide();
+        let tabs = web(&mut model, 3);
+        model.activate(&tabs[0]).unwrap();
+        model.open_beside(&tabs[2]).unwrap();
+        let split = model.split().unwrap();
+        assert_eq!(split.tabs(), [tabs[0].as_str(), tabs[2].as_str()]);
+        assert_eq!(
+            model.active_id(),
+            Some(tabs[2].as_str()),
+            "the focused pane"
+        );
+        assert!(model.split_shown());
+        // Beside again from the focused pane: the new tab takes the other
+        // pane's place, and the focused one keeps its own.
+        model.open_beside(&tabs[1]).unwrap();
+        assert_eq!(
+            model.split().unwrap().tabs(),
+            [tabs[1].as_str(), tabs[2].as_str()]
+        );
+        assert_eq!(model.active_id(), Some(tabs[1].as_str()));
+        // Refusals: the tab in front itself, an unknown tab, nothing in front.
+        assert_eq!(model.open_beside(&tabs[1]), Err(ModelError::NothingBeside));
+        assert_eq!(model.open_beside("t99"), Err(ModelError::UnknownTab));
+        model.deactivate();
+        assert_eq!(model.open_beside(&tabs[0]), Err(ModelError::NothingBeside));
+    }
+
+    #[test]
+    fn split_shown_cases() {
+        // (name, window fits, tab in front: index or None, expected)
+        let cases = [
+            ("a pane in front", true, Some(0), true),
+            ("the other pane in front", true, Some(1), true),
+            ("a tab outside the split in front", true, Some(2), false),
+            ("the start page in front", true, None, false),
+            ("a narrow window", false, Some(0), false),
+        ];
+        for (name, fits, front, expected) in cases {
+            let mut model = Model::default();
+            model.set_split_fits(fits);
+            let tabs = web(&mut model, 3);
+            model.activate(&tabs[0]).unwrap();
+            model.open_beside(&tabs[1]).unwrap();
+            match front {
+                Some(index) => model.activate(&tabs[index]).unwrap(),
+                None => model.deactivate(),
+            }
+            assert_eq!(model.split_shown(), expected, "{name}");
+            assert_eq!(
+                model.snapshot().split.map(|split| split.shown),
+                Some(expected),
+                "{name}"
+            );
+            // The split stays until it is closed.
+            assert!(model.split().is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn focus_moves_between_panes_only_while_the_split_shows() {
+        let mut model = wide();
+        let tabs = web(&mut model, 3);
+        model.activate(&tabs[0]).unwrap();
+        model.open_beside(&tabs[1]).unwrap();
+        assert_eq!(model.focus_pane(Side::Left), Some(tabs[0].clone()));
+        assert_eq!(model.active_id(), Some(tabs[0].as_str()));
+        assert_eq!(model.focus_pane(Side::Left), None, "already focused");
+        assert_eq!(model.focus_pane(Side::Right), Some(tabs[1].clone()));
+        model.activate(&tabs[2]).unwrap();
+        assert_eq!(model.focus_pane(Side::Left), None, "not shown");
+        assert_eq!(model.active_id(), Some(tabs[2].as_str()));
+    }
+
+    #[test]
+    fn closing_a_pane_ends_the_split_and_keeps_the_other_in_front() {
+        // (name, close the focused pane, expected in front after)
+        for focused in [true, false] {
+            let mut model = wide();
+            let tabs = web(&mut model, 4);
+            model.activate(&tabs[0]).unwrap();
+            model.open_beside(&tabs[3]).unwrap();
+            let closing = if focused { &tabs[3] } else { &tabs[0] };
+            model.close(closing).unwrap();
+            assert!(model.split().is_none(), "focused {focused}");
+            let expected = if focused { &tabs[0] } else { &tabs[3] };
+            assert_eq!(
+                model.active_id(),
+                Some(expected.as_str()),
+                "focused {focused}: the pane beside, not a neighbour"
+            );
+        }
+        // Closing a tab outside the split keeps it.
+        let mut model = wide();
+        let tabs = web(&mut model, 3);
+        model.activate(&tabs[0]).unwrap();
+        model.open_beside(&tabs[1]).unwrap();
+        model.close(&tabs[2]).unwrap();
+        assert!(model.split().is_some());
+        assert!(model.close_split());
+        assert!(!model.close_split());
+        assert_eq!(model.active_id(), Some(tabs[1].as_str()));
+    }
+
+    #[test]
+    fn an_applet_beside_a_page_is_a_pane_not_the_whole_screen() {
+        let mut model = wide();
+        let tabs = web(&mut model, 2);
+        model.activate(&tabs[0]).unwrap();
+        let lara = model.open_applet_beside("lara").unwrap();
+        assert_eq!(
+            model.split().unwrap().tabs(),
+            [tabs[0].as_str(), lara.as_str()]
+        );
+        assert!(model.applet_in_front());
+        assert!(!model.applet_alone(), "a pane, not the whole screen");
+        // The Back rule is for an applet alone.
+        assert_eq!(model.leave_applet(), Leave::NotInApplet);
+        // Beside itself is refused; another applet's tab goes beside.
+        assert_eq!(
+            model.open_applet_beside("lara"),
+            Err(ModelError::NothingBeside)
+        );
+        assert_eq!(
+            model.open_applet_beside("Not An Applet"),
+            Err(ModelError::NotAnApplet)
+        );
+        // A narrow window shows the applet alone: it has its Back button.
+        model.set_split_fits(false);
+        assert!(model.applet_alone());
+        model.set_split_fits(true);
+        // Opening it alone from the switcher while a page of the split is
+        // in front reuses its tab, which is in the split: the split shows.
+        model.activate(&tabs[0]).unwrap();
+        assert_eq!(model.open_applet("lara").unwrap(), lara);
+        assert!(model.split_shown() && !model.applet_alone());
+        // Another applet opened alone fills the screen; Back goes to the pane
+        // that was focused, and the split shows again.
+        model.open_applet("notes").unwrap();
+        assert!(model.applet_alone());
+        assert_eq!(model.focus_pane(Side::Left), None, "the split is not shown");
+        assert_eq!(model.leave_applet(), Leave::Tab(tabs[0].clone()));
+        assert!(model.split_shown());
+        // With nothing in front, nothing to go beside.
+        model.deactivate();
+        assert_eq!(
+            model.open_applet_beside("notes"),
+            Err(ModelError::NothingBeside)
+        );
+    }
+
+    #[test]
+    fn the_split_is_saved_and_restored() {
+        let mut model = wide();
+        let tabs = web(&mut model, 3);
+        model.activate(&tabs[0]).unwrap();
+        model.open_beside(&tabs[2]).unwrap();
+        assert!(model.set_split_ratio(0.3));
+        assert!(!model.set_split_ratio(0.3));
+        let saved = model.saved_tabs();
+        let kept = saved.split.unwrap();
+        assert_eq!((kept.left, kept.right), (0, 2));
+        assert!((kept.ratio - 0.3).abs() < 1e-9);
+        // Through the file's JSON, as a relaunch reads it.
+        let json = serde_json::to_string(&saved).unwrap();
+        let read: SavedTabs = serde_json::from_str(&json).unwrap();
+        let mut back = wide();
+        back.restore(read);
+        let split = back.split().expect("restored");
+        let urls: Vec<&str> = split
+            .tabs()
+            .into_iter()
+            .map(|id| back.tab(id).unwrap().url.as_str())
+            .collect();
+        assert_eq!(urls, ["https://0.test/", "https://2.test/"]);
+        assert!((split.ratio() - 0.3).abs() < 1e-9);
+        assert!(back.split_shown(), "the focused pane is in front again");
+        // A file from before splits has none.
+        let old: SavedTabs =
+            serde_json::from_str(r#"{"tabs":[{"url":"https://a.test/","title":""}],"active":0}"#)
+                .unwrap();
+        assert_eq!(old.split, None);
+        assert!(!json.is_empty() && !serde_json::to_string(&old).unwrap().contains("split"));
+    }
+
+    #[test]
+    fn a_split_with_a_private_or_lost_tab_is_not_restored() {
+        // A private pane is never kept, so neither is its split.
+        let mut model = wide();
+        let a = model.open("https://a.test/", false).unwrap();
+        let secret = model.open("https://secret.test/", true).unwrap();
+        model.activate(&a).unwrap();
+        model.open_beside(&secret).unwrap();
+        assert_eq!(model.saved_tabs().split, None);
+        // (name, saved split) whose tabs do not all come back.
+        let cases = [
+            (
+                "an index past the end",
+                SavedSplit {
+                    left: 0,
+                    right: 9,
+                    ratio: 0.5,
+                },
+            ),
+            (
+                "a tab skipped at restore",
+                SavedSplit {
+                    left: 0,
+                    right: 1,
+                    ratio: 0.5,
+                },
+            ),
+            (
+                "one tab twice",
+                SavedSplit {
+                    left: 0,
+                    right: 0,
+                    ratio: 0.5,
+                },
+            ),
+        ];
+        for (name, split) in cases {
+            let mut back = wide();
+            back.restore(SavedTabs {
+                tabs: ["https://a.test/", "javascript:alert(1)"]
+                    .into_iter()
+                    .map(|url| SavedTab {
+                        url: url.into(),
+                        title: String::new(),
+                    })
+                    .collect(),
+                active: Some(0),
+                split: Some(split),
+            });
+            assert!(back.split().is_none(), "{name}");
+            assert_eq!(back.tab_count(), 1, "{name}");
+        }
+        // A ratio out of range comes back clamped.
+        let mut back = wide();
+        back.restore(SavedTabs {
+            tabs: ["https://a.test/", "https://b.test/"]
+                .into_iter()
+                .map(|url| SavedTab {
+                    url: url.into(),
+                    title: String::new(),
+                })
+                .collect(),
+            active: Some(0),
+            split: Some(SavedSplit {
+                left: 1,
+                right: 0,
+                ratio: f64::NAN,
+            }),
+        });
+        let split = back.split().unwrap();
+        assert!((split.ratio() - split::EVEN).abs() < 1e-9);
+        assert_eq!(split.at(Side::Left), back.id_at(1));
     }
 
     #[test]

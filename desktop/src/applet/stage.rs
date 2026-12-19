@@ -24,7 +24,8 @@ pub(super) enum Stage {
     #[default]
     None,
     Whole,
-    /// Beside the pages: not offered by the interface yet.
+    /// Beside the pages, at the right edge when `right`, `ratio` of the
+    /// content width.
     Side {
         right: bool,
         ratio: f64,
@@ -47,9 +48,27 @@ impl Saved {
         }
     }
 
+    /// Applet `name` stands beside the pages.
+    pub(super) fn side(name: &str, right: bool, ratio: f64) -> Self {
+        Self {
+            applet: Some(name.to_owned()),
+            stage: Stage::Side { right, ratio },
+        }
+    }
+
     /// The pages have the window.
     pub(super) fn closed() -> Self {
         Self::default()
+    }
+
+    /// The edge and share applet `name` was kept beside the pages at.
+    pub(super) fn beside(&self, name: &str) -> Option<(bool, f64)> {
+        match self.stage {
+            Stage::Side { right, ratio } if self.applet.as_deref() == Some(name) => {
+                Some((right, ratio))
+            }
+            _ => None,
+        }
     }
 
     fn valid(&self) -> bool {
@@ -181,5 +200,10 @@ mod tests {
         assert_eq!(Saved::whole("lara").resume(paired), Some("lara"));
         assert_eq!(Saved::whole("notes").resume(paired), None, "removed since");
         assert_eq!(Saved::closed().resume(paired), None);
+        let side = Saved::side("lara", true, 0.3);
+        assert_eq!(side.resume(paired), Some("lara"));
+        assert_eq!(side.beside("lara"), Some((true, 0.3)));
+        assert_eq!(side.beside("notes"), None);
+        assert_eq!(Saved::whole("lara").beside("lara"), None);
     }
 }

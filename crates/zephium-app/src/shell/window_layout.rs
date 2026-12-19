@@ -110,6 +110,13 @@ impl Shell {
             || self.active_browser_page().is_some()
             || self.focus_covers()
             || self.applet_stage.hides_pages();
+        // Fork: an applet beside the pages leaves the stage under the same
+        // overlays as pages, so none sits under its native view.
+        self.applet_placed(
+            layout::compute(win.size, win.mode, win.metrics, true)
+                .content
+                .filter(|_| !privileged_overlay_active),
+        );
         // `Items` marks a prospective view resident before its CreateView
         // effect is dispatched. While the profile's first explicit native
         // policy is still compiling/installing, that effect is intentionally
@@ -143,6 +150,8 @@ impl Shell {
         // The content stage itself is transparent and presentation-gated, so
         // it can sit above this real UI without painting an artificial box.
         let chrome_present = !privileged_overlay_active
+            // Fork: beside an applet the chrome fills the window under both.
+            && !self.applet_stage.is_side()
             && self.window_visible
             && native_policy_available
             && tree.as_ref().is_some_and(|tree| {

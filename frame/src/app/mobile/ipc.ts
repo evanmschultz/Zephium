@@ -73,7 +73,17 @@ export type State = {
   navigation: boolean;
   /** What this device is ("iPhone", "iPad"), as the system says. */
   device?: string | null;
+  /** Two tabs side by side on an iPad, while there are. */
+  split?: SplitView | null;
 };
+
+/**
+ * The split: which tab is on each side, and whether it shows. It shows while
+ * one of its tabs is in front (the focused pane) and the window is wide
+ * enough; otherwise the tab in front fills the page area alone, an applet
+ * the whole screen.
+ */
+type SplitView = { left: string; right: string; shown: boolean };
 
 export type HistoryEntry = {
   id: number;
@@ -312,6 +322,10 @@ type Commands = {
   tab_open: [{ url: string | null; private: boolean }, string];
   tab_close: [{ id: string }, void];
   tab_activate: [{ id: string }, void];
+  /** Opens a tab beside the tab in front, which keeps its pane (iPad); it takes the focus. */
+  tab_open_beside: [{ id: string }, void];
+  /** Ends the split; the focused pane stays, alone. */
+  split_close: [Record<string, never>, void];
   tab_navigate: [{ id: string; input: string }, void];
   tab_back: [{ id: string }, void];
   tab_forward: [{ id: string }, void];
@@ -348,6 +362,8 @@ type Commands = {
   applet_sync_now: [{ name: string }, AppletInfo];
   /** Brings the applet to the front over the whole screen: its tab, else a new one; returns its id. */
   applet_open: [{ name: string }, string];
+  /** Opens the applet beside the tab in front, as a pane, not the whole screen (iPad); returns its tab's id. */
+  applet_open_beside: [{ name: string }, string];
   /** Removes the applet and every note it kept on this device. */
   applet_remove: [{ name: string }, void];
   /** The applet's outside AI connections; never a key. */

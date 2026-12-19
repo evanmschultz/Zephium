@@ -244,6 +244,12 @@ pub(super) fn serves(name: &str) -> bool {
     DOORS.with_borrow(|doors| doors.get(name).is_some_and(|d| d.applets.serves(name)))
 }
 
+/// The document generation of the view of `name`: it moves with each new
+/// main-frame document and each lost page process.
+pub(super) fn generation(name: &str) -> Option<u64> {
+    DOORS.with_borrow(|doors| doors.get(name).map(|door| door.generation))
+}
+
 /// The view of `name` committed a new main-frame document at `url`.
 pub(super) fn document_changed(app: &AppHandle, name: &str, url: &str) {
     let known = DOORS.with_borrow_mut(|doors| {

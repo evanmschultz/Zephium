@@ -1094,6 +1094,15 @@ pub(crate) fn applet_open(app: AppHandle, name: String) -> Reply<String> {
     Ok(id)
 }
 
+/// Opens applet `name` beside the tab in front, as a pane of a split
+/// (iPad): its tab when it has one, else a new one. Returns the tab's id.
+#[tauri::command]
+pub(crate) fn applet_open_beside(app: AppHandle, name: String) -> Reply<String> {
+    let hub = hub(&app).ok_or("the applet host is not ready")?;
+    hub.registry.get(&name).ok_or("this applet is not added")?;
+    super::ops::open_applet_beside(&app, &name)
+}
+
 /// Removes applet `name` and every file it kept here, and the keys of its
 /// outside connections. The chrome asks first.
 #[tauri::command(async)]

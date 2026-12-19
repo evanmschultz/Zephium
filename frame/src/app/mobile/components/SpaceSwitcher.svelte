@@ -3,8 +3,10 @@
   import Icon from "$shared/ui/Icon";
   import type { MobileController } from "../controller.svelte";
   import { copy } from "../copy";
-  import { arrowMove } from "../model/keyboard";
+  import { longPress } from "../gestures";
+  import { arrowMove, opensContextMenu } from "../model/keyboard";
   import SpaceMark from "./SpaceMark.svelte";
+  import TabMenu, { type MenuItem } from "./TabMenu.svelte";
 
   let { app }: { app: MobileController } = $props();
 
@@ -12,8 +14,35 @@
   const current = $derived(app.currentSpace);
   const applets = $derived(app.applets);
 
+  let switcher: HTMLElement | undefined = $state();
+  let menu = $state<{ name: string; at: { x: number; y: number }; bounds: DOMRect } | null>(null);
+
+  /** An applet's actions: a long press, a secondary click, the menu key or Shift-F10. */
+  function openMenu(name: string, at: { x: number; y: number }) {
+    // An iPhone never splits: the applet's one action is its tap.
+    if (!app.canSplit) return;
+    const area = switcher?.closest<HTMLElement>(".sheet, .sidebar") ?? switcher;
+    if (area) menu = { name, at, bounds: area.getBoundingClientRect() };
+  }
+
+  function actions(name: string): MenuItem[] {
+    const list: MenuItem[] = [
+      { label: copy.appletOpen(name), run: () => void app.openApplet(name) },
+    ];
+    if (app.canOpenAppletBeside(name))
+      list.push({ label: copy.openAppletBeside(name), run: () => void app.openAppletBeside(name) });
+    return list;
+  }
+
   /** Left and Right, Home and End move between the buttons of one strip: the spaces, or the applets. */
   function keydown(event: KeyboardEvent) {
+    const name = (event.currentTarget as HTMLElement).dataset.applet;
+    if (name && opensContextMenu(event)) {
+      event.preventDefault();
+      const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+      openMenu(name, { x: rect.left + 8, y: rect.bottom });
+      return;
+    }
     const strip = (event.currentTarget as HTMLElement).closest("ul");
     const buttons = [...(strip?.querySelectorAll<HTMLElement>("button") ?? [])];
     const index = buttons.indexOf(event.target as HTMLElement);
@@ -27,7 +56,7 @@
 
 <!-- The space shown, which opens its editor, then every space to switch
      to, and New space. -->
-<div class="switcher">
+<div class="switcher" bind:this={switcher}>
   {#if current}
     <div class="current">
       <button
@@ -89,8 +118,18 @@
               aria-label={applet.name}
               aria-current={applet.name === app.frontApplet ? "true" : undefined}
               title={applet.name}
+              data-applet={applet.name}
+              aria-haspopup={app.canSplit ? "menu" : undefined}
+              aria-keyshortcuts={app.canSplit ? "Shift+F10" : undefined}
               onclick={() => void app.openApplet(applet.name)}
               onkeydown={keydown}
+              onpointerdown={(event) => {
+                if (event.button !== 2) return;
+                event.preventDefault();
+                openMenu(applet.name, { x: event.clientX, y: event.clientY });
+              }}
+              oncontextmenu={(event) => event.preventDefault()}
+              {@attach longPress((at) => openMenu(applet.name, at))}
             >
               <SpaceMark space={{ name: applet.name, look: {} }} size={18} />
             </button>
@@ -98,6 +137,15 @@
         {/each}
       </ul>
     </nav>
+  {/if}
+  {#if menu}
+    <TabMenu
+      label={copy.appletActions(menu.name)}
+      items={actions(menu.name)}
+      at={menu.at}
+      bounds={menu.bounds}
+      onclose={() => (menu = null)}
+    />
   {/if}
 </div>
 

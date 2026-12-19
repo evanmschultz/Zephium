@@ -84,6 +84,17 @@ impl PageRect {
         })
     }
 
+    /// The part of `self` inside `other`; `None` when less than a point
+    /// of it is.
+    pub fn intersect(self, other: PageRect) -> Option<PageRect> {
+        Self::from_edges(
+            self.x.max(other.x),
+            self.y.max(other.y),
+            self.right().min(other.right()),
+            self.bottom().min(other.bottom()),
+        )
+    }
+
     /// The parts of `self` outside `hole`: up to four bands.
     fn minus(self, hole: PageRect) -> Vec<PageRect> {
         let left = hole.x.max(self.x);
@@ -271,6 +282,50 @@ impl Placement {
             Some(parts) => parts.iter().any(|part| part.contains(x, y)),
             None => self.frame.contains(x, y),
         }
+    }
+
+    /// The smallest rect around every visible part.
+    pub fn visible_bounds(&self) -> PageRect {
+        let Some(parts) = self.visible.as_ref().filter(|parts| !parts.is_empty()) else {
+            return self.frame;
+        };
+        let left = parts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let top = parts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let right = parts
+            .iter()
+            .map(|p| p.right())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let bottom = parts
+            .iter()
+            .map(|p| p.bottom())
+            .fold(f64::NEG_INFINITY, f64::max);
+        PageRect::from_edges(left, top, right, bottom).unwrap_or(self.frame)
+    }
+
+    /// This placement cut to one pane of a split (`crate::split`): the
+    /// page view takes the pane's rect and shows where both the pane and
+    /// this placement show. `None` when none of the pane shows. A pane is
+    /// never an applet alone, so it has no Back button.
+    pub fn pane(&self, rect: PageRect) -> Option<Placement> {
+        let visible = match &self.visible {
+            None => rect.intersect(self.frame).map(|part| vec![part]),
+            Some(parts) => Some(
+                parts
+                    .iter()
+                    .filter_map(|part| part.intersect(rect))
+                    .collect::<Vec<_>>(),
+            ),
+        }?;
+        if visible.is_empty() {
+            return None;
+        }
+        let whole = visible.len() == 1 && visible[0] == rect;
+        Some(Placement {
+            frame: rect,
+            visible: (!whole).then_some(visible),
+            back: false,
+            ..self.clone()
+        })
     }
 
     /// The visible parts in the page view's own coordinates; `None` when
@@ -622,6 +677,108 @@ mod tests {
         assert!(!placed.navigation);
         assert_eq!(placed.visible.as_ref().map(Vec::len), Some(4));
         assert!(!placed.takes_touch(100.0, 400.0), "a tap closes the panel");
+    }
+
+    #[test]
+    fn a_pane_shows_where_its_placement_does() {
+        // (name, layout, pane rect, expected visible, or None for all)
+        let bare = Layout {
+            whole: true,
+            ..Layout::default()
+        };
+        let bars = Layout {
+            top: 24.0,
+            left: 320.0,
+            whole: true,
+            navigation: true,
+            ..Layout::default()
+        };
+        let standard = Layout {
+            top: 24.0,
+            navigation: true,
+            ..Layout::default()
+        };
+        let left = rect(0.0, 0.0, 601.0, 834.0);
+        let right = rect(609.0, 0.0, 601.0, 834.0);
+        let cases: [(&str, Layout, PageRect, Option<Vec<PageRect>>); 4] = [
+            ("bare whole screen: all of it", bare, left, None),
+            (
+                "the bars cut the left pane under the sidebar",
+                bars,
+                left,
+                Some(vec![rect(320.0, 24.0, 281.0, 810.0)]),
+            ),
+            (
+                "the bars cut only the top of the right pane",
+                bars,
+                right,
+                Some(vec![rect(609.0, 24.0, 601.0, 810.0)]),
+            ),
+            (
+                "standard: a pane inside the page area",
+                standard,
+                rect(0.0, 24.0, 601.0, 810.0),
+                None,
+            ),
+        ];
+        for (name, layout, pane, expected) in cases {
+            let base = layout.placement(PAD.0, PAD.1).unwrap();
+            let placed = base.pane(pane).unwrap();
+            assert_eq!(placed.frame, pane, "{name}");
+            assert_eq!(placed.visible, expected, "{name}");
+            assert!(!placed.back, "{name}");
+            assert_eq!(placed.touches, base.touches, "{name}");
+        }
+        // A pane wholly under a panel does not show.
+        let panel = Layout {
+            whole: true,
+            cover: Some(Cover {
+                x: 0.0,
+                y: 0.0,
+                width: 700.0,
+                height: 834.0,
+            }),
+            ..Layout::default()
+        }
+        .placement(PAD.0, PAD.1)
+        .unwrap();
+        assert_eq!(panel.pane(left), None);
+        assert!(panel.pane(right).unwrap().dimmed);
+    }
+
+    #[test]
+    fn visible_bounds_cases() {
+        let whole = Layout {
+            whole: true,
+            ..Layout::default()
+        }
+        .placement(PAD.0, PAD.1)
+        .unwrap();
+        assert_eq!(whole.visible_bounds(), rect(0.0, 0.0, PAD.0, PAD.1));
+        let panel = Layout {
+            top: 24.0,
+            left: 320.0,
+            whole: true,
+            navigation: true,
+            cover: Some(Cover {
+                x: 400.0,
+                y: 48.0,
+                width: 560.0,
+                height: 500.0,
+            }),
+            ..Layout::default()
+        }
+        .placement(PAD.0, PAD.1)
+        .unwrap();
+        assert_eq!(panel.visible_bounds(), rect(320.0, 24.0, 890.0, 810.0));
+        assert_eq!(
+            rect(0.0, 0.0, 10.0, 10.0).intersect(rect(5.0, 5.0, 10.0, 10.0)),
+            Some(rect(5.0, 5.0, 5.0, 5.0))
+        );
+        assert_eq!(
+            rect(0.0, 0.0, 10.0, 10.0).intersect(rect(20.0, 0.0, 5.0, 5.0)),
+            None
+        );
     }
 
     #[test]

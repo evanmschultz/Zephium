@@ -41,6 +41,10 @@
       list.push({ label: copy.moveToSpace, run: () => app.startMove({ kind: "tab", id: tab.id }) });
     if (!isBlank(tab.url))
       list.push({ label: copy.duplicateTab, run: () => void app.duplicate(tab.id) });
+    if (app.canOpenBeside(tab.id))
+      list.push({ label: copy.openBeside, run: () => void app.openBeside(tab.id) });
+    if (app.inSplit(tab.id))
+      list.push({ label: copy.closeSplit, run: () => void app.closeSplit() });
     list.push({
       label: copy.closeTab(titleOf(tab, copy.untitled)),
       run: () => void app.closeTab(tab.id),

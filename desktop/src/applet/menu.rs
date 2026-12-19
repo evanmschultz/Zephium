@@ -6,9 +6,13 @@
 //! window before any view sees it, and the menu item stays for the pointer,
 //! VoiceOver and Control-F2.
 //!
-//! The item is added when an applet shows and taken out when it leaves. The
-//! menu bar is built elsewhere and may be built again while an applet shows
-//! (a keymap change); the item then comes back with the next open.
+//! While an applet stands beside the pages, "Switch Between Applet and Page"
+//! (F6) moves the keyboard between the applet and the page in front; the
+//! same monitor takes F6 before a page can, and only then.
+//!
+//! The items are added when an applet shows and taken out when it leaves.
+//! The menu bar is built elsewhere and may be built again while an applet
+//! shows (a keymap change); the items then come back with the next open.
 
 use std::cell::RefCell;
 
@@ -23,6 +27,13 @@ pub(super) const BACK: &str = "applet.back";
 /// bookmarks.
 pub(super) const BACK_KEYS: &str = "CmdOrCtrl+Alt+B";
 const BACK_LABEL: &str = "Back to Browser";
+/// The item that moves the keyboard between the applet and the page.
+pub(super) const SWITCH: &str = "applet.switch";
+/// F6, the key many apps move between panes with.
+pub(super) const SWITCH_KEYS: &str = "F6";
+const SWITCH_LABEL: &str = "Switch Between Applet and Page";
+/// The virtual key code of F6 (`kVK_F6`).
+const F6_KEY_CODE: u16 = 0x61;
 /// An item only View holds, which finds it in any language.
 const VIEW_MARK: &str = "nav.reload";
 
@@ -40,6 +51,14 @@ fn view_menu(app: &AppHandle) -> Option<Submenu<Wry>> {
 thread_local! {
     /// The key monitor, while an applet shows. Main thread only.
     static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    /// An applet stands beside the pages, so F6 is the switch's.
+    static BESIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a key press is the switch's: F6 with no modifier but the
+/// function key's own.
+fn is_switch_key(key_code: u16, command: bool, option: bool, shift: bool, control: bool) -> bool {
+    key_code == F6_KEY_CODE && !command && !option && !shift && !control
 }
 
 /// Whether a key press is Back's: Command and Option, no other modifier,
@@ -104,7 +123,21 @@ fn watch_keys(app: &AppHandle, on: bool) {
             typed.as_deref(),
         );
         if !back {
-            return event.as_ptr();
+            let switch = BESIDE.get()
+                && is_switch_key(
+                    event_ref.keyCode(),
+                    flags.contains(NSEventModifierFlags::Command),
+                    flags.contains(NSEventModifierFlags::Option),
+                    flags.contains(NSEventModifierFlags::Shift),
+                    flags.contains(NSEventModifierFlags::Control),
+                );
+            if !switch {
+                return event.as_ptr();
+            }
+            if !event_ref.isARepeat() {
+                super::view::switch_keyboard(&leave_app);
+            }
+            return std::ptr::null_mut();
         }
         if !event_ref.isARepeat() {
             let app = leave_app.clone();
@@ -150,16 +183,48 @@ pub(super) fn offer_back(app: &AppHandle, shown: bool) {
     }
 }
 
-/// Listens for the item. The app's own menu handler hears the id too and
-/// finds no command of its own for it.
+/// Puts the switch in View while an applet stands beside the pages, and
+/// takes it out after. On the main thread.
+pub(super) fn offer_switch(app: &AppHandle, beside: bool) {
+    BESIDE.set(beside);
+    let Some(view) = view_menu(app) else {
+        return;
+    };
+    match (beside, view.get(SWITCH)) {
+        (true, None) => {
+            let item = MenuItemBuilder::with_id(SWITCH, crate::menu_text::label(SWITCH_LABEL))
+                .accelerator(SWITCH_KEYS)
+                .build(app);
+            match item {
+                Ok(item) => {
+                    if let Err(error) = view.append(&item) {
+                        eprintln!("applets: the switch was not added to View: {error}");
+                    }
+                }
+                Err(error) => eprintln!("applets: the switch was not made: {error}"),
+            }
+        }
+        (false, Some(item)) => {
+            let _ = view.remove(&item);
+        }
+        _ => {}
+    }
+}
+
+/// Listens for the items. The app's own menu handler hears the ids too and
+/// finds no command of its own for them.
 pub(super) fn listen(app: &AppHandle) {
-    app.on_menu_event(|app, event| {
-        if event.id().0.as_str() == BACK {
+    app.on_menu_event(|app, event| match event.id().0.as_str() {
+        BACK => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 super::view::leave(&app).await;
             });
         }
+        SWITCH => {
+            super::hub::on_main(app, super::view::switch_keyboard);
+        }
+        _ => {}
     });
 }
 
@@ -179,5 +244,15 @@ mod tests {
         assert!(!is_back_key(false, true, false, false, Some("b")));
         assert!(!is_back_key(true, true, false, false, Some("n")));
         assert!(!is_back_key(true, true, false, false, None));
+    }
+
+    #[test]
+    fn the_switch_is_f6_alone() {
+        assert!(is_switch_key(F6_KEY_CODE, false, false, false, false));
+        assert!(!is_switch_key(F6_KEY_CODE, true, false, false, false));
+        assert!(!is_switch_key(F6_KEY_CODE, false, true, false, false));
+        assert!(!is_switch_key(F6_KEY_CODE, false, false, true, false));
+        assert!(!is_switch_key(F6_KEY_CODE, false, false, false, true));
+        assert!(!is_switch_key(0x62, false, false, false, false), "F7");
     }
 }

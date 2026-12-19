@@ -73,6 +73,12 @@ impl Base {
         })
     }
 
+    /// Any https host and port: an outside AI connection's server, which
+    /// `connections::OutsideBase::parse` checked. Never an applet's server.
+    pub(crate) fn outside(host: String, port: Option<u16>) -> Self {
+        Self { host, port }
+    }
+
     /// The name, without the port.
     pub fn host(&self) -> &str {
         &self.host
@@ -253,6 +259,10 @@ pub const CONFIRM_BUTTON: &str = "Add";
 pub const CANCEL_BUTTON: &str = "Cancel";
 pub const OK_BUTTON: &str = "OK";
 pub const REFUSED_TITLE: &str = "This link cannot add an applet";
+/// The start of the notice when a move to another server stops because the
+/// applet's outside AI connection keys could not all be removed.
+pub const KEYS_NOT_REMOVED: &str =
+    "The applet was not moved: its AI connection keys could not all be removed";
 
 /// The confirm dialog's title.
 pub fn confirm_title(link: &AppletLink) -> String {
@@ -276,7 +286,8 @@ pub fn confirm_message(link: &AppletLink, before: Option<&AppletLink>) -> String
     match before {
         Some(before) if moves_server(link, Some(before)) => message.push_str(&format!(
             " This moves {name} from {old} to {server}. {server} then gets every note of \
-             {name} kept on this device. Add it only if {server} is your own server.",
+             {name} kept on this device, and its outside AI connections and their keys are \
+             removed. Add it only if {server} is your own server.",
             name = link.name,
             old = before.base.authority(),
         )),

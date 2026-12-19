@@ -6,14 +6,15 @@
 //! Threads: door calls run in order on one thread, so a page's appends land
 //! in the order it made them; sync rounds run on another; a page request, a
 //! blob fetched for a page, and a first fetch of an applet's files each get
-//! a short-lived thread of their own, a few at a time.
+//! a short-lived thread of their own, a few at a time; a streamed outside
+//! answer gets a thread of its own, at most `connections::MAX_STREAMS`.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -27,10 +28,15 @@ use url::Url;
 use wry::http::{Request as HttpRequest, Response as HttpResponse};
 use wry::RequestAsyncResponder;
 
+use super::applet_keys::Keychain;
 use super::pages::{self, on_main};
+use super::pencil::uptime;
 use super::ui::{self, Button};
 use super::{applet_door, emit_notice, emit_state, scene, Shared};
-use crate::applet::calls::{self, Call, CallId, SINCE_BYTES};
+use crate::applet::calls::{self, Bucket, Call, CallId, Slots, SINCE_BYTES};
+use crate::applet::connections::{
+    self, Connection, ConnectionFile, ConnectionInfo, Key, KeyStore, OutsideRequest, Streams,
+};
 use crate::applet::copy::{offline_page, Copy, Updated};
 use crate::applet::link::{self, AppletLink, LinkError};
 use crate::applet::net::Https;
@@ -44,6 +50,9 @@ pub(crate) const APPLETS_EVENT: &str = "mobile://applets";
 const PERIOD: Duration = Duration::from_secs(180);
 /// Page requests and blob fetches running at once, at most.
 const MAX_SIDE_CALLS: usize = 4;
+/// Non-streamed outside requests running at once, at most: slots of their
+/// own, so slow outside answers never hold up the applet's own server.
+const MAX_OUTSIDE_CALLS: usize = 4;
 
 type Reply<T> = Result<T, String>;
 type Done = Box<dyn FnOnce(Result<(), String>, Status) + Send>;
@@ -68,6 +77,8 @@ struct Applet {
     link: Mutex<AppletLink>,
     store: Mutex<Store>,
     copy: Copy,
+    /// Its outside AI connections; the lock keeps one change at a time.
+    connections: Mutex<ConnectionFile>,
 }
 
 #[derive(Default)]
@@ -85,7 +96,16 @@ struct Hub {
     tabs: Mutex<HashMap<String, String>>,
     jobs: Mutex<Option<Sender<Job>>>,
     calls: Mutex<Option<Sender<DoorJob>>>,
-    side_calls: AtomicUsize,
+    /// Page requests and blob fetches to the applet's own server.
+    side_calls: Arc<Slots>,
+    /// Non-streamed outside requests.
+    outside_calls: Arc<Slots>,
+    /// Where connection keys are kept.
+    keys: Arc<dyn KeyStore>,
+    /// Streamed outside answers under way.
+    streams: Mutex<Streams>,
+    /// Each applet's outside request rate.
+    outside: Mutex<HashMap<String, Bucket>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -105,6 +125,7 @@ impl Hub {
                 link: Mutex::new(paired.link),
                 store: Mutex::new(store),
                 copy: Copy::new(&paths.copy(), name),
+                connections: Mutex::new(ConnectionFile::new(paths.root())),
             })
         })
     }
@@ -156,24 +177,6 @@ impl Hub {
             let _ = tx.send(job);
         }
     }
-
-    /// Takes a side-call slot, if one is free.
-    fn side_slot(self: &Arc<Self>) -> Option<SideSlot> {
-        let taken = self.side_calls.fetch_add(1, Ordering::AcqRel);
-        if taken >= MAX_SIDE_CALLS {
-            self.side_calls.fetch_sub(1, Ordering::AcqRel);
-            return None;
-        }
-        Some(SideSlot(self.clone()))
-    }
-}
-
-struct SideSlot(Arc<Hub>);
-
-impl Drop for SideSlot {
-    fn drop(&mut self) {
-        self.0.side_calls.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 /// Sends the Applets list to the chrome.
@@ -196,14 +199,32 @@ pub(crate) fn start(app: &AppHandle, data_dir: &Path) {
         tabs: Mutex::new(HashMap::new()),
         jobs: Mutex::new(None),
         calls: Mutex::new(None),
-        side_calls: AtomicUsize::new(0),
+        side_calls: Slots::new(MAX_SIDE_CALLS),
+        outside_calls: Slots::new(MAX_OUTSIDE_CALLS),
+        keys: Arc::new(Keychain),
+        streams: Mutex::new(Streams::default()),
+        outside: Mutex::new(HashMap::new()),
     });
     let (job_tx, job_rx) = mpsc::channel::<Job>();
     let (call_tx, call_rx) = mpsc::channel::<DoorJob>();
     *lock(&hub.jobs) = Some(job_tx);
     *lock(&hub.calls) = Some(call_tx);
+    let sweep_hub = hub.clone();
     if app.state::<AppletState>().hub.set(hub).is_err() {
         return;
+    }
+    // Keys outlive an uninstall and a removal that failed halfway: those of
+    // applets no longer here go. Off the main thread, once a launch.
+    let spawned = std::thread::Builder::new()
+        .name("zephium-applet-keys".into())
+        .spawn(move || {
+            let here = |name: &str| sweep_hub.registry.get(name).is_some();
+            if let Err(error) = connections::delete_orphan_keys(sweep_hub.keys.as_ref(), here) {
+                eprintln!("zephium-mobile: a left-behind connection key was not removed: {error}");
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("zephium-mobile: applet keys thread not started: {error}");
     }
     let sync_app = app.clone();
     let spawned = std::thread::Builder::new()
@@ -355,12 +376,13 @@ fn run_call(app: &AppHandle, job: DoorJob) {
             match local {
                 Ok(Some(bytes)) => Ok(calls::blob_json(Some(&bytes))),
                 Ok(None) => {
-                    return side_call(app, &hub, job, id.clone(), applet, move |applet| {
+                    let slots = hub.side_calls.clone();
+                    return side_call(app, &slots, job, id.clone(), applet, move |applet| {
                         let link = lock(&applet.link).clone();
                         sync::fetch_blob(&applet.store, &link, &Https, &SystemClock, &hash)
                             .map(|bytes| calls::blob_json(bytes.as_deref()))
                             .map_err(|e| e.to_string())
-                    })
+                    });
                 }
                 Err(error) => Err(error.to_string()),
             }
@@ -395,25 +417,168 @@ fn run_call(app: &AppHandle, job: DoorJob) {
             return;
         }
         Call::Request(request) => {
-            return side_call(app, &hub, job, id.clone(), applet, move |applet| {
-                let link = lock(&applet.link).clone();
-                calls::send_api(&link, &Https, &request)
-            });
+            return side_call(
+                app,
+                &hub.side_calls,
+                job,
+                id.clone(),
+                applet,
+                move |applet| {
+                    let link = lock(&applet.link).clone();
+                    calls::send_api(&link, &Https, &SystemClock, &request)
+                },
+            );
         }
+        Call::ConnectionsList => lock(&applet.connections)
+            .load()
+            .map(|list| connections::list_json(&list)),
+        Call::ConnectionsRequest(request) => {
+            let allowed = lock(&hub.outside)
+                .entry(job.name.clone())
+                .or_insert_with(|| {
+                    Bucket::new(connections::REQUEST_BURST, connections::REQUEST_PER_SECOND)
+                })
+                .allow(uptime());
+            if !allowed {
+                return answer(Err("too many outside requests; try again shortly".into()));
+            }
+            let (connection, key) = match outside_target(&hub, &applet, &job.name, &request) {
+                Ok(target) => target,
+                Err(error) => return answer(Err(error)),
+            };
+            if request.stream {
+                return start_stream(app, &hub, job, id.clone(), connection, key, request);
+            }
+            return side_call(
+                app,
+                &hub.outside_calls,
+                job,
+                id.clone(),
+                applet,
+                move |_| connections::send(&Https, &connection, &key, &request),
+            );
+        }
+        Call::ConnectionsCancel { stream } => Ok(Value::Bool(
+            lock(&hub.streams).cancel(stream, &tab, generation, &name),
+        )),
     };
     answer(result);
+}
+
+/// The connection a page's outside request names, and its key.
+fn outside_target(
+    hub: &Hub,
+    applet: &Applet,
+    name: &str,
+    request: &OutsideRequest,
+) -> Reply<(Connection, Key)> {
+    let list = lock(&applet.connections).load()?;
+    let connection = list
+        .into_iter()
+        .find(|c| c.name == request.connection)
+        .ok_or_else(|| {
+            format!(
+                "connections.request: no connection is named {}",
+                request.connection
+            )
+        })?;
+    let key = hub.keys.get(name, &connection.name)?.ok_or_else(|| {
+        format!(
+            "connections.request: the key of {} is missing; set it again in Settings",
+            connection.name
+        )
+    })?;
+    Ok((connection, key))
+}
+
+/// Opens a streamed outside request on its own thread: the call settles
+/// with `{status, headers, streamId}` once the head is read, then each part
+/// goes to the same document as an `applet-stream` event.
+fn start_stream(
+    app: &AppHandle,
+    hub: &Arc<Hub>,
+    job: DoorJob,
+    id: CallId,
+    connection: Connection,
+    key: Key,
+    request: OutsideRequest,
+) {
+    let started = lock(&hub.streams).start(&job.tab, job.generation, &job.name);
+    let (stream, cancelled) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            let script = calls::settle_script(&id, &Err(error));
+            applet_door::reply(app, job.tab, job.generation, job.name, script);
+            return;
+        }
+    };
+    let (thread_app, thread_hub) = (app.clone(), hub.clone());
+    let (tab, generation, name) = (job.tab.clone(), job.generation, job.name.clone());
+    let thread_id = id.clone();
+    let spawned = std::thread::Builder::new()
+        .name("zephium-applet-stream".into())
+        .spawn(move || {
+            let send = |script: String| {
+                applet_door::reply(&thread_app, tab.clone(), generation, name.clone(), script);
+            };
+            // The closer is kept once the socket is connected, so a cancel
+            // also ends the TLS handshake, the upload and the wait for the
+            // answer's head.
+            let opened = connections::open(&Https, &connection, &key, &request, &mut |closer| {
+                lock(&thread_hub.streams).connected(stream, closer);
+            });
+            match opened {
+                Err(error) => {
+                    lock(&thread_hub.streams).end(stream);
+                    // A stream ended before its head says so, not "broke".
+                    let error = if cancelled.load(Ordering::Acquire) {
+                        connections::CANCELLED.to_owned()
+                    } else {
+                        error
+                    };
+                    send(calls::settle_script(&thread_id, &Err(error)));
+                }
+                Ok(mut open) => {
+                    let head = connections::stream_head_json(&open, stream);
+                    send(calls::settle_script(&thread_id, &Ok(head)));
+                    connections::pump(
+                        open.parts.as_mut(),
+                        stream,
+                        request.binary,
+                        &cancelled,
+                        connections::EVENT_GAP,
+                        &mut |detail| send(calls::stream_event_script(&detail)),
+                    );
+                    lock(&thread_hub.streams).end(stream);
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("zephium-mobile: applet stream thread not started: {error}");
+        lock(&hub.streams).end(stream);
+        let script = calls::settle_script(&id, &Err("the stream could not start".into()));
+        applet_door::reply(app, job.tab, job.generation, job.name, script);
+    }
+}
+
+/// Tab `tab` shows document `generation` now, or closed (`None`): streams
+/// of its older documents end.
+pub(crate) fn streams_document(app: &AppHandle, tab: &str, generation: Option<u64>) {
+    if let Some(hub) = hub(app) {
+        lock(&hub.streams).document(tab, generation);
+    }
 }
 
 /// Runs a slow call on its own thread, a few at a time.
 fn side_call(
     app: &AppHandle,
-    hub: &Arc<Hub>,
+    slots: &Arc<Slots>,
     job: DoorJob,
     id: CallId,
     applet: Arc<Applet>,
     work: impl FnOnce(&Applet) -> Result<Value, String> + Send + 'static,
 ) {
-    let Some(slot) = hub.side_slot() else {
+    let Some(slot) = slots.take() else {
         let script = calls::settle_script(
             &id,
             &Err("too many requests are running; try again shortly".into()),
@@ -771,6 +936,17 @@ impl Drop for Asking {
 /// takes over its unsent notes; nothing local is dropped.
 fn pair(app: &AppHandle, link: &AppletLink) -> Reply<()> {
     let hub = hub(app).ok_or("the applet host is not ready")?;
+    let kept = hub.registry.get(&link.name).map(|paired| paired.link);
+    if link::moves_server(link, kept.as_ref()) {
+        // The new server's page must not use keys given to the old one's:
+        // they go before the link changes, and if they cannot all go the
+        // pairing stops here, the old server kept.
+        let applet = hub.applet(&link.name)?;
+        lock(&applet.connections)
+            .clear(&link.name, hub.keys.as_ref())
+            .map_err(|error| format!("{}: {error}", link::KEYS_NOT_REMOVED))?;
+        lock(&hub.streams).cancel_applet(&link.name);
+    }
     let before = hub
         .applets
         .pair(link, SystemClock.now_ms())
@@ -848,11 +1024,65 @@ pub(crate) fn applet_open(app: AppHandle, name: String) -> Reply<String> {
     Ok(id)
 }
 
-/// Removes applet `name` and every file it kept here. The chrome asks first.
+/// Removes applet `name` and every file it kept here, and the keys of its
+/// outside connections. The chrome asks first.
 #[tauri::command(async)]
 pub(crate) fn applet_remove(app: AppHandle, name: String) -> Reply<()> {
     let hub = hub(&app).ok_or("the applet host is not ready")?;
+    lock(&hub.streams).cancel_applet(&name);
     let removed = hub.applets.remove(&name).map_err(|e| e.to_string());
+    if removed.is_ok() {
+        // By account, not by the kept list, so a damaged list leaves no key;
+        // one left anyway goes at the next launch.
+        if let Err(error) = connections::delete_applet_keys(&name, hub.keys.as_ref()) {
+            eprintln!("zephium-mobile: a connection key of {name} was not removed: {error}");
+        }
+    }
     emit_list(&app);
     removed
+}
+
+/// Applet `name`'s outside AI connections, for Settings: names and bases,
+/// never a key.
+#[tauri::command(async)]
+pub(crate) fn applet_connections_list(app: AppHandle, name: String) -> Reply<Vec<ConnectionInfo>> {
+    let hub = hub(&app).ok_or("the applet host is not ready")?;
+    let applet = hub.applet(&name)?;
+    let list = lock(&applet.connections).load()?;
+    Ok(list.iter().map(ConnectionInfo::from).collect())
+}
+
+/// Adds or changes connection `name` of `applet`. `key` may be left out
+/// to keep the present one, unless the server changes.
+#[tauri::command(async)]
+pub(crate) fn applet_connection_save(
+    app: AppHandle,
+    applet: String,
+    name: String,
+    base: String,
+    key: Option<String>,
+) -> Reply<Vec<ConnectionInfo>> {
+    let hub = hub(&app).ok_or("the applet host is not ready")?;
+    let opened = hub.applet(&applet)?;
+    let list = lock(&opened.connections).save_one(
+        &applet,
+        hub.keys.as_ref(),
+        &name,
+        &base,
+        key.as_deref(),
+    )?;
+    Ok(list.iter().map(ConnectionInfo::from).collect())
+}
+
+/// Removes connection `name` of `applet` and its key.
+#[tauri::command(async)]
+pub(crate) fn applet_connection_remove(
+    app: AppHandle,
+    applet: String,
+    name: String,
+) -> Reply<Vec<ConnectionInfo>> {
+    let hub = hub(&app).ok_or("the applet host is not ready")?;
+    let opened = hub.applet(&applet)?;
+    let list = lock(&opened.connections).remove_one(&applet, hub.keys.as_ref(), &name)?;
+    Ok(list.iter().map(ConnectionInfo::from).collect())
 }

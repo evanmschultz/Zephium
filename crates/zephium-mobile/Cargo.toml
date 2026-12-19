@@ -39,6 +39,9 @@ wry.workspace = true
 raw-window-handle.workspace = true
 objc2 = "=0.6.5"
 block2 = "=0.6.2"
+# Outside AI connection keys in the Keychain; already in the lock file
+# through rustls-platform-verifier and zephium-credentials.
+security-framework = { version = "=3.7.0", default-features = false }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
   "std",

@@ -4,6 +4,7 @@
   import Button from "$shared/ui/Button";
   import Icon from "$shared/ui/Icon";
   import SettingsGroup from "$shared/ui/SettingsGroup";
+  import AppletConnections from "./AppletConnections.svelte";
   import type { MobileController } from "../controller.svelte";
   import { copy } from "../copy";
   import type { AppletInfo, Transport } from "../ipc";
@@ -148,6 +149,7 @@
           >
         {/if}
       </div>
+      <AppletConnections {app} {transport} applet={applet.name} />
     </div>
   {:else}
     <div class="row"><span class="empty">{copy.appletsEmpty}</span></div>

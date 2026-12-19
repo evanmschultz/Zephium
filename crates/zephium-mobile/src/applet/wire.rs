@@ -215,6 +215,26 @@ pub fn read_blob_reply(body: &[u8], hash: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The four signature headers of a request to `target` with `body`, for
+/// `link`'s device at `now_s`: device, time, nonce, and the HMAC over
+/// `METHOD \n target \n ts \n nonce \n hex(sha256(body))`.
+pub fn sign_headers(
+    link: &AppletLink,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    now_s: i64,
+    nonce: &str,
+) -> Vec<(String, String)> {
+    let sig = auth::sign(link.secret.bytes(), method, target, now_s, nonce, body);
+    vec![
+        (auth::HEADER_DEVICE.to_owned(), link.device.clone()),
+        (auth::HEADER_TS.to_owned(), now_s.to_string()),
+        (auth::HEADER_NONCE.to_owned(), nonce.to_owned()),
+        (auth::HEADER_SIG.to_owned(), sig),
+    ]
+}
+
 /// A request to `target`, signed for `link`'s device at `now_s`.
 pub fn signed_request(
     link: &AppletLink,
@@ -224,13 +244,7 @@ pub fn signed_request(
     now_s: i64,
     nonce: &str,
 ) -> Request {
-    let sig = auth::sign(link.secret.bytes(), method, &target, now_s, nonce, &body);
-    let mut headers = vec![
-        (auth::HEADER_DEVICE.to_owned(), link.device.clone()),
-        (auth::HEADER_TS.to_owned(), now_s.to_string()),
-        (auth::HEADER_NONCE.to_owned(), nonce.to_owned()),
-        (auth::HEADER_SIG.to_owned(), sig),
-    ];
+    let mut headers = sign_headers(link, method, &target, &body, now_s, nonce);
     if !body.is_empty() {
         let kind = if target.starts_with("/sync/blob/") {
             "application/octet-stream"

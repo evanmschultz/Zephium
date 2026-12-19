@@ -40,13 +40,7 @@ pub struct Response {
 impl Response {
     /// The single value of a header; a header sent twice reads as absent.
     pub fn header(&self, name: &str) -> Option<&str> {
-        let mut values = self
-            .headers
-            .iter()
-            .filter(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str());
-        let first = values.next()?;
-        values.next().is_none().then_some(first)
+        single_header(&self.headers, name)
     }
 }
 
@@ -83,9 +77,31 @@ impl From<io::Error> for NetError {
     }
 }
 
-/// Sends one request to `base` and reads its whole answer.
+/// Sends one request to `base` and reads its whole answer, or opens it and
+/// reads its body in parts.
 pub trait Transport: Send + Sync {
     fn send(&self, base: &Base, request: &Request, limits: Limits) -> Result<Response, NetError>;
+
+    /// The same request, its body read as it arrives. `connected` gets a
+    /// [`Closer`] as soon as the socket is connected, before TLS, the upload
+    /// and the answer's head, so the request can be ended from another
+    /// thread at every later stage. By default the whole answer is read
+    /// first and `connected` is not called.
+    fn open(
+        &self,
+        base: &Base,
+        request: &Request,
+        limits: Limits,
+        connected: &mut dyn FnMut(Closer),
+    ) -> Result<Streaming, NetError> {
+        let _ = connected;
+        let response = self.send(base, request, limits)?;
+        Ok(Streaming {
+            status: response.status,
+            headers: response.headers,
+            parts: Box::new(Whole(response.body)),
+        })
+    }
 }
 
 /// Writes one request: `Host`, `Content-Length`, `Connection: close`,
@@ -142,36 +158,13 @@ fn read_line<R: BufRead>(
     String::from_utf8(text.to_vec()).map_err(|_| NetError::Malformed)
 }
 
-fn read_exact_bounded<R: Read>(
+/// Reads a status line and headers, at most [`MAX_HEAD_BYTES`] in all.
+fn read_head<R: BufRead>(
     reader: &mut R,
-    body: &mut Vec<u8>,
-    length: usize,
     deadline: Instant,
-) -> Result<(), NetError> {
-    let end = body.len() + length;
-    let mut chunk = [0u8; 64 * 1024];
-    while body.len() < end {
-        check(deadline)?;
-        let want = (end - body.len()).min(chunk.len());
-        let read = reader.read(&mut chunk[..want])?;
-        if read == 0 {
-            return Err(NetError::Broken);
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
-    Ok(())
-}
-
-/// Reads one answer: by `Content-Length`, by chunks, or to the close.
-/// A body over `max` is refused, never cut.
-pub fn read_response<R: Read>(
-    stream: R,
-    max: usize,
-    deadline: Instant,
-) -> Result<Response, NetError> {
-    let mut reader = BufReader::new(stream);
+) -> Result<(u16, Vec<(String, String)>), NetError> {
     let mut used = 0;
-    let status_line = read_line(&mut reader, &mut used, deadline)?;
+    let status_line = read_line(reader, &mut used, deadline)?;
     let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().unwrap_or_default();
     let code = parts.next().unwrap_or_default();
@@ -181,7 +174,7 @@ pub fn read_response<R: Read>(
     let status: u16 = code.parse().map_err(|_| NetError::Malformed)?;
     let mut headers = Vec::new();
     loop {
-        let line = read_line(&mut reader, &mut used, deadline)?;
+        let line = read_line(reader, &mut used, deadline)?;
         if line.is_empty() {
             break;
         }
@@ -194,73 +187,286 @@ pub fn read_response<R: Read>(
         }
         headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
     }
-    let mut response = Response {
-        status,
-        headers,
-        body: Vec::new(),
-    };
-    let no_body = (100..200).contains(&status) || status == 204 || status == 304;
-    if no_body {
-        return Ok(response);
-    }
-    let lengths: Vec<&str> = response
-        .headers
+    Ok((status, headers))
+}
+
+/// The single value of header `name` (lower case) among `headers`; a header
+/// sent twice reads as absent.
+pub fn single_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let mut values = headers
         .iter()
-        .filter(|(k, _)| k == "content-length")
-        .map(|(_, v)| v.as_str())
-        .collect();
-    let chunked = response
-        .headers
-        .iter()
-        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
-    let mut body = Vec::new();
-    if chunked {
-        loop {
-            let line = read_line(&mut reader, &mut used, deadline)?;
-            used = 0;
-            let size_text = line.split(';').next().unwrap_or_default().trim();
-            let size = usize::from_str_radix(size_text, 16).map_err(|_| NetError::Malformed)?;
-            if size == 0 {
-                // Trailers, up to the blank line.
-                while !read_line(&mut reader, &mut used, deadline)?.is_empty() {}
-                break;
-            }
-            if body.len().saturating_add(size) > max {
-                return Err(NetError::TooLarge);
-            }
-            read_exact_bounded(&mut reader, &mut body, size, deadline)?;
-            if !read_line(&mut reader, &mut used, deadline)?.is_empty() {
+        .filter(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str());
+    let first = values.next()?;
+    values.next().is_none().then_some(first)
+}
+
+/// How an answer's body ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// This many bytes are left.
+    Length(usize),
+    /// Chunks; this many bytes are left of the present one (0: a size line
+    /// comes next).
+    Chunked(usize),
+    /// Up to the close.
+    ToClose,
+}
+
+/// An answer's body, read in parts as it arrives. Every byte counts toward
+/// `max`; a body over it is refused, never cut.
+pub struct BodyReader<S: Read> {
+    reader: BufReader<S>,
+    framing: Framing,
+    total: usize,
+    max: usize,
+    deadline: Instant,
+    done: bool,
+}
+
+impl<S: Read> BodyReader<S> {
+    /// The body after `headers` of an answer with `status` to a request
+    /// with `method`.
+    fn new(
+        reader: BufReader<S>,
+        method: &str,
+        status: u16,
+        headers: &[(String, String)],
+        max: usize,
+        deadline: Instant,
+    ) -> Result<Self, NetError> {
+        let mut body = Self {
+            reader,
+            framing: Framing::ToClose,
+            total: 0,
+            max,
+            deadline,
+            done: false,
+        };
+        // The answer to HEAD has no body, whatever its length header says.
+        if method.eq_ignore_ascii_case("HEAD")
+            || (100..200).contains(&status)
+            || status == 204
+            || status == 304
+        {
+            body.done = true;
+            return Ok(body);
+        }
+        let lengths: Vec<&str> = headers
+            .iter()
+            .filter(|(k, _)| k == "content-length")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let chunked = headers
+            .iter()
+            .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+        if chunked {
+            body.framing = Framing::Chunked(0);
+        } else if let Some(first) = lengths.first() {
+            if lengths.iter().any(|v| v != first)
+                || first.is_empty()
+                || !first.bytes().all(|b| b.is_ascii_digit())
+            {
                 return Err(NetError::Malformed);
             }
-        }
-    } else if let Some(first) = lengths.first() {
-        if lengths.iter().any(|v| v != first)
-            || first.is_empty()
-            || !first.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(NetError::Malformed);
-        }
-        let length: usize = first.parse().map_err(|_| NetError::TooLarge)?;
-        if length > max {
-            return Err(NetError::TooLarge);
-        }
-        read_exact_bounded(&mut reader, &mut body, length, deadline)?;
-    } else {
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            check(deadline)?;
-            let read = reader.read(&mut chunk)?;
-            if read == 0 {
-                break;
-            }
-            if body.len() + read > max {
+            let length: usize = first.parse().map_err(|_| NetError::TooLarge)?;
+            if length > max {
                 return Err(NetError::TooLarge);
             }
-            body.extend_from_slice(&chunk[..read]);
+            body.framing = Framing::Length(length);
+        }
+        Ok(body)
+    }
+
+    /// Reads into `out` at most `want` bytes, waiting for at least one.
+    fn read_some(&mut self, out: &mut Vec<u8>, want: usize) -> Result<usize, NetError> {
+        check(self.deadline)?;
+        let mut chunk = [0u8; 64 * 1024];
+        let want = want.min(chunk.len());
+        let read = self.reader.read(&mut chunk[..want])?;
+        out.extend_from_slice(&chunk[..read]);
+        Ok(read)
+    }
+
+    /// One step: some bytes of the body into `out` (at most `want`), or
+    /// the end.
+    fn step(&mut self, out: &mut Vec<u8>, want: usize) -> Result<(), NetError> {
+        match self.framing {
+            Framing::Length(0) => self.done = true,
+            Framing::Length(left) => {
+                let read = self.read_some(out, left.min(want))?;
+                if read == 0 {
+                    return Err(NetError::Broken);
+                }
+                self.total += read;
+                self.framing = Framing::Length(left - read);
+                if left == read {
+                    self.done = true;
+                }
+            }
+            Framing::ToClose => {
+                let read = self.read_some(out, want)?;
+                if read == 0 {
+                    self.done = true;
+                } else if self.total + read > self.max {
+                    return Err(NetError::TooLarge);
+                }
+                self.total += read;
+            }
+            Framing::Chunked(0) => {
+                let mut used = 0;
+                let line = read_line(&mut self.reader, &mut used, self.deadline)?;
+                let size_text = line.split(';').next().unwrap_or_default().trim();
+                let size = usize::from_str_radix(size_text, 16).map_err(|_| NetError::Malformed)?;
+                if size == 0 {
+                    // Trailers, up to the blank line.
+                    while !read_line(&mut self.reader, &mut used, self.deadline)?.is_empty() {}
+                    self.done = true;
+                    return Ok(());
+                }
+                if self.total.saturating_add(size) > self.max {
+                    return Err(NetError::TooLarge);
+                }
+                self.framing = Framing::Chunked(size);
+            }
+            Framing::Chunked(left) => {
+                let read = self.read_some(out, left.min(want))?;
+                if read == 0 {
+                    return Err(NetError::Broken);
+                }
+                self.total += read;
+                self.framing = Framing::Chunked(left - read);
+                if left == read {
+                    let mut used = 0;
+                    if !read_line(&mut self.reader, &mut used, self.deadline)?.is_empty() {
+                        return Err(NetError::Malformed);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the next step can go on without waiting for the network.
+    fn ready(&mut self) -> bool {
+        let buffered = self.reader.buffer();
+        match self.framing {
+            Framing::Chunked(0) => buffered.contains(&b'\n'),
+            _ => !buffered.is_empty(),
         }
     }
-    response.body = body;
-    Ok(response)
+
+    /// The next part of the body: what has arrived, at least one byte and
+    /// at most `max_part`, waiting for the first; `None` at the end.
+    pub fn next_part(&mut self, max_part: usize) -> Result<Option<Vec<u8>>, NetError> {
+        let mut out = Vec::new();
+        let max_part = max_part.max(1);
+        while out.is_empty() && !self.done {
+            self.step(&mut out, max_part)?;
+        }
+        while !self.done && out.len() < max_part && self.ready() {
+            let want = max_part - out.len();
+            self.step(&mut out, want)?;
+        }
+        Ok((!out.is_empty()).then_some(out))
+    }
+}
+
+/// Reads one answer: by `Content-Length`, by chunks, or to the close.
+/// A body over `max` is refused, never cut.
+pub fn read_response<R: Read>(
+    stream: R,
+    method: &str,
+    max: usize,
+    deadline: Instant,
+) -> Result<Response, NetError> {
+    let mut reader = BufReader::new(stream);
+    let (status, headers) = read_head(&mut reader, deadline)?;
+    let mut parts = BodyReader::new(reader, method, status, &headers, max, deadline)?;
+    let mut body = Vec::new();
+    while let Some(part) = parts.next_part(64 * 1024)? {
+        body.extend_from_slice(&part);
+    }
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
+}
+
+/// An answer whose body is still arriving.
+pub struct Streaming {
+    pub status: u16,
+    /// Lower-case names.
+    pub headers: Vec<(String, String)>,
+    pub parts: Box<dyn Parts>,
+}
+
+impl Streaming {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        single_header(&self.headers, name)
+    }
+}
+
+/// A body read in parts.
+pub trait Parts: Send {
+    /// See [`BodyReader::next_part`].
+    fn next_part(&mut self, max_part: usize) -> Result<Option<Vec<u8>>, NetError>;
+}
+
+impl<S: Read + Send> Parts for BodyReader<S> {
+    fn next_part(&mut self, max_part: usize) -> Result<Option<Vec<u8>>, NetError> {
+        BodyReader::next_part(self, max_part)
+    }
+}
+
+/// A body already read whole, given in parts.
+struct Whole(Vec<u8>);
+
+impl Parts for Whole {
+    fn next_part(&mut self, max_part: usize) -> Result<Option<Vec<u8>>, NetError> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let rest = self.0.split_off(self.0.len().min(max_part.max(1)));
+        Ok(Some(std::mem::replace(&mut self.0, rest)))
+    }
+}
+
+/// Shuts a connection's socket down from another thread, so a read or
+/// write waiting on it ends at once.
+pub struct Closer(TcpStream);
+
+impl Closer {
+    pub fn close(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Opens a request on `socket` (plain or under TLS) and reads its head.
+fn open_on<S: Read + Write + Send + 'static>(
+    mut stream: S,
+    authority: &str,
+    request: &Request,
+    limits: Limits,
+    deadline: Instant,
+) -> Result<Streaming, NetError> {
+    write_request(&mut stream, authority, request)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, stream);
+    let (status, headers) = read_head(&mut reader, deadline)?;
+    let parts = BodyReader::new(
+        reader,
+        &request.method,
+        status,
+        &headers,
+        limits.max_response_bytes,
+        deadline,
+    )?;
+    Ok(Streaming {
+        status,
+        headers,
+        parts: Box::new(parts),
+    })
 }
 
 /// A socket whose every read and write waits no longer than the request
@@ -344,21 +550,47 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, NetError> {
         .ok_or(NetError::Tls)
 }
 
-impl Transport for Https {
-    fn send(&self, base: &Base, request: &Request, limits: Limits) -> Result<Response, NetError> {
-        let deadline = Instant::now() + limits.deadline;
+impl Https {
+    /// Connects and starts TLS; `connected` gets the closer before TLS.
+    fn tls(
+        base: &Base,
+        deadline: Instant,
+        connected: &mut dyn FnMut(Closer),
+    ) -> Result<rustls::StreamOwned<rustls::ClientConnection, DeadlineSocket>, NetError> {
         let addrs: Vec<SocketAddr> = (base.host(), base.port())
             .to_socket_addrs()
             .map_err(|_| NetError::Unreachable)?
             .collect();
         let socket = connect(&addrs, deadline)?;
+        if let Ok(stream) = socket.stream.try_clone() {
+            connected(Closer(stream));
+        }
         let name = rustls::pki_types::ServerName::try_from(base.host().to_owned())
             .map_err(|_| NetError::Tls)?;
         let connection =
             rustls::ClientConnection::new(tls_config()?, name).map_err(|_| NetError::Tls)?;
-        let mut tls = rustls::StreamOwned::new(connection, socket);
+        Ok(rustls::StreamOwned::new(connection, socket))
+    }
+}
+
+impl Transport for Https {
+    fn send(&self, base: &Base, request: &Request, limits: Limits) -> Result<Response, NetError> {
+        let deadline = Instant::now() + limits.deadline;
+        let mut tls = Self::tls(base, deadline, &mut |_| {})?;
         write_request(&mut tls, &base.authority(), request)?;
-        read_response(tls, limits.max_response_bytes, deadline)
+        read_response(tls, &request.method, limits.max_response_bytes, deadline)
+    }
+
+    fn open(
+        &self,
+        base: &Base,
+        request: &Request,
+        limits: Limits,
+        connected: &mut dyn FnMut(Closer),
+    ) -> Result<Streaming, NetError> {
+        let deadline = Instant::now() + limits.deadline;
+        let tls = Self::tls(base, deadline, connected)?;
+        open_on(tls, &base.authority(), request, limits, deadline)
     }
 }
 
@@ -374,7 +606,22 @@ impl Transport for Loopback {
         let deadline = Instant::now() + limits.deadline;
         let mut socket = connect(&[self.0], deadline)?;
         write_request(&mut socket, &base.authority(), request)?;
-        read_response(socket, limits.max_response_bytes, deadline)
+        read_response(socket, &request.method, limits.max_response_bytes, deadline)
+    }
+
+    fn open(
+        &self,
+        base: &Base,
+        request: &Request,
+        limits: Limits,
+        connected: &mut dyn FnMut(Closer),
+    ) -> Result<Streaming, NetError> {
+        let deadline = Instant::now() + limits.deadline;
+        let socket = connect(&[self.0], deadline)?;
+        if let Ok(stream) = socket.stream.try_clone() {
+            connected(Closer(stream));
+        }
+        open_on(socket, &base.authority(), request, limits, deadline)
     }
 }
 
@@ -383,7 +630,27 @@ mod tests {
     use super::*;
 
     fn parse(bytes: &[u8], max: usize) -> Result<Response, NetError> {
-        read_response(bytes, max, Instant::now() + Duration::from_secs(5))
+        read_response(bytes, "GET", max, Instant::now() + Duration::from_secs(5))
+    }
+
+    #[test]
+    fn an_answer_to_head_has_no_body_whatever_its_length_says() {
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\n";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let head = read_response(&answer[..], "HEAD", 10, deadline).unwrap();
+        assert_eq!((head.status, head.body.len()), (200, 0));
+        assert_eq!(head.header("content-length"), Some("5"));
+        // Chunked or to the close: still nothing is read after the head.
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(read_response(&chunked[..], "HEAD", 10, deadline)
+            .unwrap()
+            .body
+            .is_empty());
+        // The same answer to GET promised five bytes that never came.
+        assert_eq!(
+            read_response(&answer[..], "GET", 10, deadline).err(),
+            Some(NetError::Broken)
+        );
     }
 
     #[test]
@@ -499,6 +766,121 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(2));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_body_comes_in_parts_as_it_arrives_and_a_closer_ends_the_wait() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = [0u8; 1024];
+            let _ = stream.read(&mut head);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ndata: \r\n")
+                .unwrap();
+            // The rest waits for the reader to have seen the first part.
+            go_rx.recv().unwrap();
+            stream.write_all(b"3\r\nhi\n\r\n0\r\n\r\n").unwrap();
+            // A second connection: one part, then silence until closed.
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut head);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nab")
+                .unwrap();
+            let _ = stream.read(&mut head);
+        });
+        let base = Base::parse("https://mac.tail1.ts.net").unwrap();
+        let request = Request {
+            method: "POST".into(),
+            target: "/v1/chat/completions".into(),
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+        };
+        let limits = Limits {
+            max_response_bytes: 1024,
+            deadline: Duration::from_secs(10),
+        };
+        let mut open = Loopback(addr)
+            .open(&base, &request, limits, &mut |_| {})
+            .unwrap();
+        assert_eq!(open.status, 200);
+        assert_eq!(open.header("content-type"), Some("text/event-stream"));
+        assert_eq!(
+            open.parts.next_part(1024).unwrap(),
+            Some(b"data: ".to_vec())
+        );
+        go_tx.send(()).unwrap();
+        let mut rest = Vec::new();
+        while let Some(part) = open.parts.next_part(1024).unwrap() {
+            rest.extend(part);
+        }
+        assert_eq!(rest, b"hi\n");
+        let mut closer = None;
+        let mut open = Loopback(addr)
+            .open(&base, &request, limits, &mut |c| closer = Some(c))
+            .unwrap();
+        assert_eq!(open.parts.next_part(1024).unwrap(), Some(b"ab".to_vec()));
+        let closer = closer.unwrap();
+        let started = Instant::now();
+        let waiting = std::thread::spawn(move || open.parts.next_part(1024));
+        std::thread::sleep(Duration::from_millis(100));
+        closer.close();
+        assert!(waiting.join().unwrap().is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_can_be_closed_before_its_answer_s_head_arrives() {
+        // The server takes the request and never answers: without a closer
+        // until the head, a cancel would wait out the whole deadline.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        let base = Base::parse("https://mac.tail1.ts.net").unwrap();
+        let request = Request {
+            method: "POST".into(),
+            target: "/v1/chat/completions".into(),
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+        };
+        let limits = Limits {
+            max_response_bytes: 1024,
+            deadline: Duration::from_secs(30),
+        };
+        let (closer_tx, closer_rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let opening = std::thread::spawn(move || {
+            Loopback(addr)
+                .open(&base, &request, limits, &mut |c| {
+                    let _ = closer_tx.send(c);
+                })
+                .err()
+        });
+        let closer = closer_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the closer comes once the socket is connected");
+        closer.close();
+        assert!(opening.join().unwrap().is_some());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parts_are_capped_and_the_total_is_bounded() {
+        let mut reader = BufReader::new(&b"HTTP/1.1 200 OK\r\n\r\n0123456789"[..]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (status, headers) = read_head(&mut reader, deadline).unwrap();
+        let mut body = BodyReader::new(reader, "GET", status, &headers, 8, deadline).unwrap();
+        assert_eq!(body.next_part(4).unwrap(), Some(b"0123".to_vec()));
+        assert_eq!(body.next_part(4).unwrap(), Some(b"4567".to_vec()));
+        assert_eq!(body.next_part(4).err(), Some(NetError::TooLarge));
     }
 
     #[test]

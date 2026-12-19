@@ -269,9 +269,11 @@ pub(crate) fn document_changed(app: &AppHandle, tab: &str, url: &str) {
         door.generation += 1;
         door.applets.committed(url);
         door.bucket = Bucket::default();
-        Some(())
+        Some(door.generation)
     });
-    if known.is_some() {
+    if let Some(generation) = known {
+        // The old document's streamed answers end with it.
+        applet_host::streams_document(app, tab, Some(generation));
         applet_host::tab_shows(app, tab, applet);
     }
 }
@@ -285,6 +287,7 @@ pub(crate) fn detach(app: &AppHandle, tab: &str) {
         // for the name `attach` added, on the main thread.
         unsafe { door.controller.removeScriptMessageHandlerForName(&name) };
     }
+    applet_host::streams_document(app, tab, None);
     applet_host::tab_shows(app, tab, None);
 }
 

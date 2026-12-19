@@ -2,6 +2,7 @@
 
 mod applet_door;
 mod applet_host;
+mod applet_keys;
 mod approval;
 mod blocking;
 mod commands;
@@ -161,6 +162,9 @@ pub fn run() {
             applet_host::applet_sync_now,
             applet_host::applet_open,
             applet_host::applet_remove,
+            applet_host::applet_connections_list,
+            applet_host::applet_connection_save,
+            applet_host::applet_connection_remove,
         ])
         .setup(|app| setup(app.handle()).map_err(|error| error.into()))
         .build(tauri::generate_context!());

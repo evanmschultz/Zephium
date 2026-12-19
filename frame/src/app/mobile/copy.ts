@@ -88,6 +88,31 @@ export const copy = {
   appletSyncing: "Syncing…",
   appletUnsent: (n: number) => (n === 1 ? "1 change waits to sync" : `${n} changes wait to sync`),
   appletNotReady: "Not on this device yet: opens once fetched",
+  connections: "AI connections",
+  connectionsSummary: (applet: string, n: number) => `AI connections (${n}) of ${applet}`,
+  connectionsOf: (applet: string, n: number) =>
+    `AI connections of ${applet}: ${n === 0 ? "none" : n}`,
+  connectionsHelp: (applet: string) =>
+    `Lets ${applet} reach an OpenAI-compatible service when its own server is off. The key stays in this device's Keychain; ${applet} never sees it.`,
+  connectionsEmpty: "No AI connections yet.",
+  edit: "Edit",
+  addConnection: "Add an AI connection",
+  connectionName: "Name",
+  connectionNameHelp:
+    "Short and lower-case, such as openai. The applet asks for the connection by this name.",
+  connectionBase: "Address",
+  connectionBasePlaceholder: "https://api.openai.com/v1",
+  connectionBaseHelp: "The service's https address, with its path such as /v1.",
+  connectionKey: "API key",
+  connectionKeyHelp: "Kept in the Keychain on this device only.",
+  connectionKeyKeep: "Leave empty to keep the present key. A new address needs the key again.",
+  connectionPasteKey: "Paste the API key",
+  connectionAdd: "Add connection",
+  connectionSave: "Save",
+  connectionEdit: (name: string) => `Edit ${name}`,
+  connectionRemove: (name: string) => `Remove ${name}`,
+  connectionRemoveConfirm: (name: string, applet: string) =>
+    `Remove ${name}? ${applet} can no longer use it, and its key is deleted from this device.`,
   sync: "Sync with your Mac",
   syncHelp:
     "History, spaces and open tabs sync with Zephium on your Mac over Tailscale. Nothing goes through a cloud.",

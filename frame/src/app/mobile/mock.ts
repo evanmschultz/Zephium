@@ -1,6 +1,7 @@
 import type {
   AppletInfo,
   Args,
+  ConnectionInfo,
   ChromeCommand,
   Command,
   DeleteWarning,
@@ -17,6 +18,7 @@ import type {
   Transport,
   TrashView,
 } from "./ipc";
+import { isConnectionBase, isConnectionName } from "./model/applets";
 import { hostOf, looksLikeAddress } from "./model/format";
 
 /*
@@ -206,6 +208,10 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
   const calls: MockTransport["calls"] = [];
   const failing = new Set<Command>();
   const applets: AppletInfo[] = options.paired ? [{ ...APPLET }] : [];
+  /** Each applet's connections; the preview keeps only whether a key was given. */
+  const connections = new Map<string, Array<ConnectionInfo & { keyed: boolean }>>();
+  const connectionList = (applet: string): ConnectionInfo[] =>
+    (connections.get(applet) ?? []).map(({ name, base }) => ({ name, base }));
   let nextTab = 1;
   let nextVisit = 1;
   const tab = (url: string, title: string, extra: Partial<Tab> = {}): Tab => ({
@@ -692,6 +698,38 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     applet_remove: ({ name }) => {
       const at = applets.findIndex((applet) => applet.name === name);
       if (at >= 0) applets.splice(at, 1);
+      connections.delete(name);
+    },
+    applet_connections_list: ({ name }) => connectionList(name),
+    applet_connection_save: ({ applet, name, base, key }) => {
+      if (!applets.some((item) => item.name === applet))
+        throw new Error("this applet is not added");
+      if (!isConnectionName(name)) throw new Error("the name must be a short lower-case name");
+      if (!isConnectionBase(base)) throw new Error("the address must start with https://");
+      const list = connections.get(applet) ?? [];
+      const at = list.findIndex((item) => item.name === name);
+      const host = (text: string) => new URL(text.trim()).host;
+      const clean = base.trim().replace(/\/+$/u, "");
+      if (at < 0) {
+        if (!key) throw new Error("a new connection needs its key");
+        if (list.length >= 8) throw new Error("an applet can have at most 8 connections");
+        list.push({ name, base: clean, keyed: true });
+      } else {
+        const existing = list[at]!;
+        if (!key && host(existing.base) !== host(clean))
+          throw new Error("enter the key again when the server changes");
+        list[at] = { name, base: clean, keyed: existing.keyed || !!key };
+      }
+      list.sort((a, b) => a.name.localeCompare(b.name));
+      connections.set(applet, list);
+      return connectionList(applet);
+    },
+    applet_connection_remove: ({ applet, name }) => {
+      connections.set(
+        applet,
+        (connections.get(applet) ?? []).filter((item) => item.name !== name),
+      );
+      return connectionList(applet);
     },
     pencil_test_open: () => {
       const opened = tab("https://pencil-test.zephium.invalid/", "Pencil test");

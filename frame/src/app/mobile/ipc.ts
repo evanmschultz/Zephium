@@ -254,6 +254,14 @@ export type AppletInfo = {
   ready: boolean;
 };
 
+/** An applet's outside AI connection as Settings shows it: never its key. */
+export type ConnectionInfo = {
+  /** Short and lower-case; the applet's page asks for it by this name. */
+  name: string;
+  /** The https address and path prefix, such as https://api.openai.com/v1. */
+  base: string;
+};
+
 /** A rect in CSS px from the window's top left. */
 export type Cover = { x: number; y: number; width: number; height: number };
 
@@ -324,6 +332,15 @@ type Commands = {
   applet_open: [{ name: string }, string];
   /** Removes the applet and every note it kept on this device. */
   applet_remove: [{ name: string }, void];
+  /** The applet's outside AI connections; never a key. */
+  applet_connections_list: [{ name: string }, ConnectionInfo[]];
+  /** Adds or changes a connection; a null key keeps the present one. */
+  applet_connection_save: [
+    { applet: string; name: string; base: string; key: string | null },
+    ConnectionInfo[],
+  ];
+  /** Removes a connection and its key. */
+  applet_connection_remove: [{ applet: string; name: string }, ConnectionInfo[]];
 };
 
 export type Command = keyof Commands;

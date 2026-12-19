@@ -13,12 +13,17 @@
 //! - [`wire`] and [`net`]: the signed sync messages and the HTTPS they ride on.
 //! - [`sync`]: one sync round.
 //! - [`calls`]: what the applet's page may ask through `window.appletHost`.
+//! - [`connections`]: the outside AI connections an applet may use when its
+//!   own server is off.
+//!
+//! `BRIDGE.md` here is the page-facing contract of `window.appletHost`.
 //!
 //! Data safety is the point: a note the page wrote is durable before the page
 //! hears so, is never deleted until the person removes the applet, and no
 //! server answer, cut connection or broken sync state can take it away.
 
 pub mod calls;
+pub mod connections;
 pub mod copy;
 pub mod link;
 pub mod manifest;

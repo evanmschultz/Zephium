@@ -484,7 +484,7 @@ impl LibraryModel {
     /// [`Self::sync_tabs`].
     pub fn restore_tabs(&mut self, tabs: &[TabRef<'_>], active: Option<&str>) -> TabsChange {
         let mut places = std::mem::take(&mut self.restoring);
-        for tab in tabs.iter().filter(|tab| !tab.private) {
+        for tab in tabs.iter().filter(|tab| !tab.private && !is_applet(tab)) {
             if self.pending.contains_key(tab.id) || self.tabs.iter().any(|t| t.id == tab.id) {
                 continue;
             }
@@ -503,7 +503,7 @@ impl LibraryModel {
 
     /// Takes the app's tab list after any change to it: new tabs go to the
     /// current space (or the place [`Self::place_tab`] named), closed ones
-    /// leave.
+    /// leave. An applet's tab is in no space: applets sit beside the spaces.
     pub fn sync_tabs(&mut self, tabs: &[TabRef<'_>], active: Option<&str>) -> TabsChange {
         let view = self.view();
         let before_places = self.saved_places();
@@ -516,6 +516,7 @@ impl LibraryModel {
         let mut pending = std::mem::take(&mut self.pending);
         self.tabs = tabs
             .iter()
+            .filter(|tab| !is_applet(tab))
             .map(|tab| {
                 let (space, item) = match known.remove(tab.id) {
                     Some(placed) => (placed.space, placed.item),
@@ -1293,6 +1294,11 @@ impl LibraryModel {
             },
         }
     }
+}
+
+/// Whether `tab` shows an applet, which belongs to no space.
+fn is_applet(tab: &TabRef<'_>) -> bool {
+    crate::applet::is_applet_url(tab.url)
 }
 
 #[cfg(test)]

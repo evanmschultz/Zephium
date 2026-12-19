@@ -14,6 +14,11 @@
 //! Pencil stroke that starts or passes on it reaches the page under it. A
 //! keyboard (focus, Space, Return) and VoiceOver work the button directly.
 //! It fades while Apple Pencil draws or hovers near it.
+//!
+//! While an applet fills the screen the button is the Back button: it shows
+//! a back chevron, says "Back to Zephium", and a press goes back to what was
+//! in front before the applet. A long press, VoiceOver's action and
+//! Option-Command-T open the switcher with the spaces and the applets.
 
 use std::cell::{Cell, RefCell};
 use std::ptr::null_mut;
@@ -161,7 +166,7 @@ define_class!(
 
         #[unsafe(method(accessibilityActivate))]
         fn accessibility_activate(&self) -> Bool {
-            toggle(&self.ivars().app);
+            press(&self.ivars().app);
             Bool::YES
         }
 
@@ -179,7 +184,7 @@ define_class!(
         #[unsafe(method(pressesEnded:withEvent:))]
         fn presses_ended(&self, presses: &AnyObject, event: Option<&AnyObject>) {
             if activates(presses) {
-                toggle(&self.ivars().app);
+                press(&self.ivars().app);
             } else {
                 // SAFETY: as above.
                 unsafe {
@@ -208,8 +213,22 @@ define_class!(
         #[unsafe(method(buttonTap:))]
         fn button_tap(&self, recognizer: &UIGestureRecognizer) {
             if state(recognizer) == STATE_ENDED {
-                toggle(&self.ivars().app);
+                press(&self.ivars().app);
             }
+        }
+
+        #[unsafe(method(buttonHold:))]
+        fn button_hold(&self, recognizer: &UIGestureRecognizer) {
+            if state(recognizer) == STATE_BEGAN {
+                hold(&self.ivars().app);
+            }
+        }
+
+        /// VoiceOver's action on the Back button: the switcher.
+        #[unsafe(method(switcherAction:))]
+        fn switcher_action(&self, _action: &AnyObject) -> Bool {
+            hold(&self.ivars().app);
+            Bool::YES
         }
 
         #[unsafe(method(buttonDrag:))]
@@ -370,6 +389,14 @@ struct Host {
     _control: Retained<NavControl>,
     button_tap: Retained<UIGestureRecognizer>,
     button_drag: Retained<UIGestureRecognizer>,
+    /// A long press on the Back button; on only while it is one.
+    button_hold: Retained<UIGestureRecognizer>,
+    /// The button's symbol, swapped when an applet comes or goes.
+    glyph: Option<Retained<UIView>>,
+    /// VoiceOver's switcher action, set on the button while it is Back.
+    switcher_action: Option<Retained<AnyObject>>,
+    /// An applet fills the screen: the button is the Back button.
+    applet: bool,
     page_tap: Retained<UIGestureRecognizer>,
     page_drag: Retained<UIGestureRecognizer>,
     hover_watch: Retained<UIGestureRecognizer>,
@@ -583,7 +610,10 @@ fn controller(root: &UIView) -> Option<Retained<AnyObject>> {
     unsafe { msg_send![root, nextResponder] }
 }
 
-fn make_button(mtm: MainThreadMarker, app: &AppHandle) -> Retained<NavButton> {
+fn make_button(
+    mtm: MainThreadMarker,
+    app: &AppHandle,
+) -> (Retained<NavButton>, Option<Retained<UIView>>) {
     let frame = CGRect {
         origin: CGPoint::new(0.0, 0.0),
         size: CGSize::new(TARGET, TARGET),
@@ -596,6 +626,7 @@ fn make_button(mtm: MainThreadMarker, app: &AppHandle) -> Retained<NavButton> {
         origin: CGPoint::new(inset, inset),
         size: CGSize::new(VISIBLE, VISIBLE),
     };
+    let mut shown_glyph = None;
     // SAFETY: documented UIKit calls with their documented argument types,
     // on the main thread; every class is guarded.
     unsafe {
@@ -632,6 +663,7 @@ fn make_button(mtm: MainThreadMarker, app: &AppHandle) -> Retained<NavButton> {
                     size: disc.size,
                 });
                 content.addSubview(&glyph);
+                shown_glyph = Some(glyph);
             }
         }
         let () = msg_send![&*button, setIsAccessibilityElement: true];
@@ -658,29 +690,36 @@ fn make_button(mtm: MainThreadMarker, app: &AppHandle) -> Retained<NavButton> {
         }
     }
     button.setHidden(true);
-    button.set_label(false);
-    button
+    button.set_label(false, false);
+    (button, shown_glyph)
 }
 
-/// The hamburger symbol, in the label colour so it reads on the material
-/// in light and dark.
-fn glyph(frame: CGRect) -> Option<Retained<UIView>> {
-    let (Some(image_class), Some(config_class), Some(image_view)) = (
-        class_named(c"UIImage"),
-        class_named(c"UIImageSymbolConfiguration"),
-        class_named(c"UIImageView"),
-    ) else {
-        return None;
-    };
-    let name = NSString::from_str("line.3.horizontal");
-    // SAFETY: UIImageSymbolConfiguration, UIImage (`systemImageNamed:`
-    // returns nil for an unknown name) and UIImageView calls with their
-    // documented argument types, on the main thread.
+/// The symbol named `name` at the button's size, or `None` when the system
+/// has no such symbol.
+fn symbol(name: &str) -> Option<Retained<AnyObject>> {
+    let (image_class, config_class) = (
+        class_named(c"UIImage")?,
+        class_named(c"UIImageSymbolConfiguration")?,
+    );
+    let name = NSString::from_str(name);
+    // SAFETY: UIImageSymbolConfiguration and UIImage (`systemImageNamed:`
+    // returns nil for an unknown name) with their documented argument
+    // types, on the main thread.
     unsafe {
         let config: Retained<AnyObject> =
             msg_send![config_class, configurationWithPointSize: 17.0_f64, weight: WEIGHT_SEMIBOLD];
-        let image: Option<Retained<AnyObject>> =
-            msg_send![image_class, systemImageNamed: &*name, withConfiguration: &*config];
+        msg_send![image_class, systemImageNamed: &*name, withConfiguration: &*config]
+    }
+}
+
+/// The browsing symbol ([`nav_button::BROWSING_GLYPH`]), in the label
+/// colour so it reads on the material in light and dark.
+fn glyph(frame: CGRect) -> Option<Retained<UIView>> {
+    let image_view = class_named(c"UIImageView")?;
+    let image = symbol(nav_button::glyph(false));
+    // SAFETY: UIImageView calls with their documented argument types, on
+    // the main thread.
+    unsafe {
         let made: Allocated<UIView> = msg_send![image_view, alloc];
         let view: Retained<UIView> = msg_send![made, initWithImage: image.as_deref()];
         view.setFrame(frame);
@@ -692,9 +731,19 @@ fn glyph(frame: CGRect) -> Option<Retained<UIView>> {
     }
 }
 
+/// Shows the browsing symbol, or the Back button's while an applet fills
+/// the screen.
+fn set_glyph(view: &UIView, back: bool) {
+    let image = symbol(nav_button::glyph(back));
+    // SAFETY: UIImageView `setImage:` (nullable), on the main thread.
+    unsafe {
+        let () = msg_send![view, setImage: image.as_deref()];
+    }
+}
+
 impl NavButton {
-    fn set_label(&self, navigation_shown: bool) {
-        let label = NSString::from_str(nav_button::label(navigation_shown));
+    fn set_label(&self, navigation_shown: bool, back: bool) {
+        let label = NSString::from_str(nav_button::label(navigation_shown, back));
         // SAFETY: UIAccessibility `setAccessibilityLabel:`, on the main
         // thread.
         unsafe {
@@ -710,7 +759,32 @@ fn same(a: &AnyObject, b: &AnyObject) -> bool {
 
 impl Host {
     fn is_button_recognizer(&self, recognizer: &AnyObject) -> bool {
-        same(&self.button_tap, recognizer) || same(&self.button_drag, recognizer)
+        same(&self.button_tap, recognizer)
+            || same(&self.button_drag, recognizer)
+            || same(&self.button_hold, recognizer)
+    }
+
+    /// Makes the button the Back button while an applet fills the screen,
+    /// or the browsing button again.
+    fn set_back(&mut self, applet: bool) {
+        if self.applet == applet {
+            return;
+        }
+        self.applet = applet;
+        if let Some(glyph) = &self.glyph {
+            set_glyph(glyph, applet);
+        }
+        let actions = if applet {
+            self.switcher_action.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let list = NSArray::from_retained_slice(&actions);
+        // SAFETY: UIAccessibility `setAccessibilityCustomActions:` with an
+        // array of UIAccessibilityCustomAction, on the main thread.
+        unsafe {
+            let () = msg_send![&*self.button, setAccessibilityCustomActions: &*list];
+        }
     }
 
     fn is_ours(&self, recognizer: &AnyObject) -> bool {
@@ -949,11 +1023,36 @@ fn receives(recognizer: &AnyObject, touch: &AnyObject) -> bool {
     .unwrap_or(false)
 }
 
-/// The button was pressed, or its shortcut: the navigation shows if
-/// hidden, hides if shown.
+/// The navigation shortcut, Option-Command-T: the navigation shows if
+/// hidden, hides if shown. While an applet fills the screen the bars never
+/// show; the switcher opens instead.
 pub(crate) fn toggle(app: &AppHandle) {
-    let shown = with_host(|host| host.navigation_shown()).unwrap_or(true);
-    ops::set_navigation(app, !shown);
+    let (applet, shown) =
+        with_host(|host| (host.applet, host.navigation_shown())).unwrap_or((false, true));
+    if applet {
+        ops::open_switcher(app);
+    } else {
+        ops::set_navigation(app, !shown);
+    }
+}
+
+/// The button was pressed (a tap, Space or Return, VoiceOver): the Back
+/// button leaves the applet; the browsing button shows or hides the bars.
+fn press(app: &AppHandle) {
+    if with_host(|host| host.applet).unwrap_or(false) {
+        if let Err(error) = ops::leave_applet(app) {
+            eprintln!("zephium-mobile: the applet was not left: {error}");
+        }
+    } else {
+        toggle(app);
+    }
+}
+
+/// A long press on the Back button, or VoiceOver's action: the switcher.
+fn hold(app: &AppHandle) {
+    if with_host(|host| host.applet).unwrap_or(false) {
+        ops::open_switcher(app);
+    }
 }
 
 /// A drag of the button: it follows the finger, and settles at the
@@ -1067,7 +1166,7 @@ fn ensure(mtm: MainThreadMarker, app: &AppHandle, root: &UIView) {
     set_background(&dim, dim_color().as_deref());
     container.addSubview(&dim);
 
-    let button = make_button(mtm, app);
+    let (button, glyph) = make_button(mtm, app);
     window.addSubview(&button);
 
     let control = NavControl::alloc(mtm).set_ivars(ControlIvars { app: app.clone() });
@@ -1079,13 +1178,20 @@ fn ensure(mtm: MainThreadMarker, app: &AppHandle, root: &UIView) {
         recognizer(c"UITapGestureRecognizer", &control, sel!(pageTouch:)),
         recognizer(c"UIPanGestureRecognizer", &control, sel!(pageTouch:)),
         recognizer(c"UIHoverGestureRecognizer", &control, sel!(hover:)),
+        recognizer(c"UILongPressGestureRecognizer", &control, sel!(buttonHold:)),
     );
-    let (Some(button_tap), Some(button_drag), Some(page_tap), Some(page_drag), Some(hover_watch)) =
-        made
+    let (
+        Some(button_tap),
+        Some(button_drag),
+        Some(page_tap),
+        Some(page_drag),
+        Some(hover_watch),
+        Some(button_hold),
+    ) = made
     else {
         return;
     };
-    for ours in [&button_tap, &button_drag] {
+    for ours in [&button_tap, &button_drag, &button_hold] {
         touch_types(ours, &[TOUCH_DIRECT, TOUCH_POINTER]);
         // SAFETY: UIGestureRecognizer `setDelaysTouchesBegan:`: a touch on
         // the button never reaches the page or the chrome under it.
@@ -1117,6 +1223,7 @@ fn ensure(mtm: MainThreadMarker, app: &AppHandle, root: &UIView) {
     root.addGestureRecognizer(&pencil_watch);
 
     observe_keyboard(&control);
+    let switcher_action = switcher_action(&control);
 
     let class = device_class();
     let anchor = app.state::<Shared>().model().button.get(class);
@@ -1129,6 +1236,10 @@ fn ensure(mtm: MainThreadMarker, app: &AppHandle, root: &UIView) {
             _control: control,
             button_tap,
             button_drag,
+            button_hold,
+            glyph,
+            switcher_action,
+            applet: false,
             page_tap,
             page_drag,
             hover_watch,
@@ -1146,6 +1257,20 @@ fn ensure(mtm: MainThreadMarker, app: &AppHandle, root: &UIView) {
             dim_parts: None,
         });
     });
+}
+
+/// VoiceOver's "Show spaces and applets" action for the Back button, as a
+/// long press does.
+fn switcher_action(control: &NavControl) -> Option<Retained<AnyObject>> {
+    let class = class_named(c"UIAccessibilityCustomAction")?;
+    let name = NSString::from_str(nav_button::SWITCHER_ACTION);
+    // SAFETY: UIAccessibilityCustomAction `initWithName:target:selector:`
+    // with a method of the target that takes the action and returns BOOL;
+    // the action holds its target weakly and `Host` keeps the target.
+    unsafe {
+        let made: Allocated<AnyObject> = msg_send![class, alloc];
+        msg_send![made, initWithName: &*name, target: control, selector: sel!(switcherAction:)]
+    }
 }
 
 fn observe_keyboard(control: &NavControl) {
@@ -1207,23 +1332,26 @@ pub(crate) fn sheet_open() -> bool {
     .unwrap_or(false)
 }
 
-/// The page shown now and how; the button, the dimming, the status bar and
-/// the recognizers follow. On the main thread.
-pub(crate) fn update(layout: Option<Layout>, placement: Option<Placement>) {
+/// The page shown now and how, and whether it is an applet that fills the
+/// screen; the button, the dimming, the status bar and the recognizers
+/// follow. On the main thread.
+pub(crate) fn update(layout: Option<Layout>, placement: Option<Placement>, applet: bool) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     with_host(|host| {
         host.layout = layout;
         host.placement = placement;
+        host.set_back(applet);
         let shown = host.button_shown();
         let navigation = host.navigation_shown();
         let dismissable = shown && navigation;
         host.button_tap.setEnabled(shown);
         host.button_drag.setEnabled(shown);
+        host.button_hold.setEnabled(shown && applet);
         host.page_tap.setEnabled(dismissable);
         host.page_drag.setEnabled(dismissable);
-        host.button.set_label(navigation);
+        host.button.set_label(navigation, applet);
         host.dim(mtm);
         host.status_bar(layout.is_some_and(|layout| layout.whole));
         if !shown {
@@ -1310,6 +1438,8 @@ pub(crate) fn describe() -> serde_json::Value {
                 "tapTouchTypes": types(&host.button_tap),
                 "dragTouchTypes": types(&host.button_drag),
                 "tapEnabled": host.button_tap.isEnabled(),
+                "holdEnabled": host.button_hold.isEnabled(),
+                "back": host.applet,
             },
             "pencilWatchTouchTypes": types(&host.pencil_watch),
             "pageDismissEnabled": host.page_tap.isEnabled(),

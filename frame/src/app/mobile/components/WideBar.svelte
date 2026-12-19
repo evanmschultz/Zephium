@@ -63,7 +63,7 @@
   </button>
   <IconButton
     icon={LayoutGridIcon}
-    label={copy.showTabs(app.state.tabs.length)}
+    label={copy.showTabs(app.browsingTabs.length)}
     size={20}
     buttonSize={44}
     onclick={() => app.open("tabs")}

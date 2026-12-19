@@ -379,8 +379,27 @@ fn place(app: &AppHandle, pages: &mut Pages) {
             create(app, pages, id, url, *private, *restored);
         }
     }
+    // An applet in front takes the bare whole screen, whatever the page
+    // layout says (`Layout::for_applet`).
+    let applet = shown
+        .as_ref()
+        .is_some_and(|(_, url, _, _)| crate::applet::is_applet_url(url));
+    let layout = if applet {
+        pages.layout.map(Layout::for_applet)
+    } else {
+        pages.layout
+    };
     let shown_id = shown.map(|(id, _, _, _)| id);
-    let placed = page_host::prepare(app).and_then(|root| placement(&root, pages.layout));
+    let placed = page_host::prepare(app).and_then(|root| {
+        if applet {
+            let bounds = root.bounds();
+            pages
+                .layout?
+                .applet_placement(bounds.size.width, bounds.size.height)
+        } else {
+            placement(&root, pages.layout)
+        }
+    });
     let mut showing = None;
     for (id, page) in &mut pages.views {
         match &placed {
@@ -388,10 +407,12 @@ fn place(app: &AppHandle, pages: &mut Pages) {
                 show(page, placed);
                 showing = Some(placed.clone());
             }
+            // Hidden, never dropped: a page, an applet above all, keeps its
+            // state while another is in front. Only closing its tab drops it.
             _ => page.view.webview().setHidden(true),
         }
     }
-    page_host::update(pages.layout, showing);
+    page_host::update(layout, showing, applet);
 }
 
 /// Removes the page view of tab `id` and shows the active tab.

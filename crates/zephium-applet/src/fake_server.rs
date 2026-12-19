@@ -61,7 +61,7 @@ impl FakeServer {
             state: Mutex::new(State::default()),
             now_s: 1_700_000_000,
         };
-        server.add_device(&crate::applet::link::tests::sample());
+        server.add_device(&crate::link::tests::sample());
         server
     }
 

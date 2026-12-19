@@ -485,6 +485,28 @@ fn the_space_shown_follows_the_tab_in_front() {
 }
 
 #[test]
+fn applet_tabs_are_in_no_space() {
+    let mut mac = FakeMac::sample();
+    let mut model = synced(&mut mac);
+    let tabs = [
+        ("t1", "https://a.test/", false),
+        ("t2", "applet://lara/", false),
+    ];
+    model.restore_tabs(&refs(&tabs), Some("t2"));
+    model.sync_tabs(&refs(&tabs), Some("t2"));
+    assert_eq!(model.tabs_in_space(&work()), ["t1"]);
+    assert_eq!(model.space_of("t2"), None);
+    // The applet in front moves no space.
+    model.select_space(&home()).unwrap();
+    assert!(!model.follow_active());
+    assert_eq!(model.current_space(), Some(home()));
+    let state = model.state();
+    assert!(!state.tab_spaces.contains_key("t2"));
+    let counts: usize = state.spaces.iter().map(|space| space.tab_count).sum();
+    assert_eq!(counts, 1, "the tab grid's count leaves the applet out");
+}
+
+#[test]
 fn delete_warnings_say_what_spreads_and_what_is_refused() {
     let mut mac = FakeMac::sample();
     let mut model = synced(&mut mac);

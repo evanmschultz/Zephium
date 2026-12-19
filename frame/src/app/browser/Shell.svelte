@@ -29,6 +29,7 @@
   import { sidebarTree } from "$features/tabs";
   import { SidebarBody } from "$features/tabs";
   import { DeviceTabs, SyncUndo } from "$features/devices";
+  import { AppletsRow } from "$features/applets";
   import { TabList } from "$features/tabs";
   import { TabRail } from "$features/tabs";
   import { loadNavigationError, loadTabCapacityState } from "$features/tabs";
@@ -553,6 +554,7 @@
             >
               {#snippet extras()}<PinnedExtensions />{/snippet}
               {#snippet trailing()}<DeviceTabs />{/snippet}
+              {#snippet underSpaces()}<AppletsRow />{/snippet}
             </SidebarBody>
             <!-- Brief notices and downloads sit at the foot of the column, by the dock. -->
             <SidebarNotice />

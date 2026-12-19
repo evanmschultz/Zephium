@@ -1,5 +1,6 @@
 import { copy } from "./copy";
 import type {
+  AppletInfo,
   Args,
   ChromeCommand,
   Command,
@@ -17,7 +18,14 @@ import type {
   Transport,
 } from "./ipc";
 import { isBlank } from "./model/format";
-import { asksToConfirm, openTabsInSpace, sameLook, tabsInSpace } from "./model/spaces";
+import { appletNameOf } from "./model/applets";
+import {
+  asksToConfirm,
+  browsingTabs,
+  openTabsInSpace,
+  sameLook,
+  tabsInSpace,
+} from "./model/spaces";
 import {
   LayoutReporter,
   shortcutOf,
@@ -100,6 +108,8 @@ export class MobileController {
   wide = $state(false);
   /** The iPad sidebar is open while the bars show. */
   sidebar = $state(true);
+  /** The paired applets, which the switcher lists after the spaces. */
+  applets = $state<AppletInfo[]>([]);
 
   activeTab = $derived(this.state.tabs.find((tab) => tab.id === this.state.activeId) ?? null);
   currentSpace = $derived(
@@ -109,6 +119,8 @@ export class MobileController {
   spaceTabs = $derived(tabsInSpace(this.state.tabs, this.library, this.library.currentSpaceId));
   /** The space shown's open tabs, drawn as tabs: not those its kept pages show. */
   openTabs = $derived(openTabsInSpace(this.state.tabs, this.library, this.library.currentSpaceId));
+  /** This device's tabs but the applets': what "all tabs" counts. */
+  browsingTabs = $derived(browsingTabs(this.state.tabs));
   paired = $derived(this.state.sync.paired);
   /** Edits made here wait for the Mac. */
   waitingToSync = $derived(this.state.sync.paired && this.library.sync.pendingEdits > 0);
@@ -118,14 +130,24 @@ export class MobileController {
   /** Why the current page did not load, shown in its place. */
   failure = $derived(this.blank ? null : (this.activeTab?.error ?? null));
   whole = $derived(this.state.settings.pageLayout === "whole");
-  /** Whether the bars show; see {@link showsNavigation}. */
+  /**
+   * The applet in front, which takes the whole screen: native places it over
+   * the window whatever the page layout says, and its floating button is
+   * the Back button. Null while a web page or the start page is in front,
+   * or the applet did not load (its failure shows with the bars).
+   */
+  frontApplet = $derived(
+    this.ready && this.activeTab && !this.failure ? appletNameOf(this.activeTab.url) : null,
+  );
+  /** Whether the bars show; see {@link showsNavigation}. Never over an applet. */
   navigationShown = $derived(
-    showsNavigation(this.state.settings.pageLayout, this.state.navigation, {
-      blank: !this.ready || this.blank,
-      failed: this.failure !== null,
-      sheet: this.sheet !== null,
-      notice: this.notice !== null,
-    }),
+    this.frontApplet === null &&
+      showsNavigation(this.state.settings.pageLayout, this.state.navigation, {
+        blank: !this.ready || this.blank,
+        failed: this.failure !== null,
+        sheet: this.sheet !== null,
+        notice: this.notice !== null,
+      }),
   );
 
   readonly #transport: Transport;
@@ -160,6 +182,7 @@ export class MobileController {
       }),
       this.#transport.onNotice((message) => this.#say(message)),
       this.#transport.onCommand((command) => this.#command(command)),
+      this.#transport.onApplets((applets) => (this.applets = applets)),
     ]);
     if (this.#disposed) {
       for (const stop of unlisten) stop();
@@ -180,7 +203,29 @@ export class MobileController {
     } catch {
       // Spaces open with the app; the event brings them.
     }
+    await this.refreshApplets();
     if (!this.#disposed) this.ready = true;
+  }
+
+  /** Reads the paired applets again; on a failure the list stays as it was. */
+  async refreshApplets(): Promise<void> {
+    try {
+      const applets = await this.#transport.invoke("applets_list", {});
+      if (!this.#disposed) this.applets = applets;
+    } catch {
+      // The applets event brings the list after the next pairing.
+    }
+  }
+
+  /**
+   * Brings applet `name` over the whole screen, as it was left: native
+   * reuses its one tab and remembers what was in front, which its Back
+   * button goes back to.
+   */
+  async openApplet(name: string): Promise<void> {
+    this.#closeAll();
+    if (this.frontApplet === name) return;
+    await this.#attempt(() => this.#call("applet_open", { name }));
   }
 
   dispose(): void {
@@ -210,8 +255,10 @@ export class MobileController {
     await this.#attempt(() => this.#call("chrome_navigation", { shown }));
   }
 
+  /** Option-Command-T: the bars, or over an applet (which never shows them) the switcher. */
   async toggleNavigation(): Promise<void> {
-    if (this.whole) await this.setNavigation(!this.navigationShown);
+    if (this.frontApplet !== null) this.open("tabs");
+    else if (this.whole) await this.setNavigation(!this.navigationShown);
   }
 
   /** Shows the navigation with the address field open, as Command-L does. */

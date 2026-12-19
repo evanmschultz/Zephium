@@ -7646,6 +7646,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "zephium-applet"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "url",
+ "zephium-sync",
+]
+
+[[package]]
 name = "zephium-blocker"
 version = "0.1.0"
 dependencies = [
@@ -7768,6 +7785,7 @@ dependencies = [
  "raw-window-handle",
  "reqwest",
  "rfd 0.18.0",
+ "security-framework",
  "serde",
  "serde_json",
  "specta",
@@ -7788,6 +7806,7 @@ dependencies = [
  "window-vibrancy 0.8.1",
  "windows",
  "windows-version",
+ "wry",
  "x11rb",
  "xkeysym",
  "zbus",
@@ -7798,6 +7817,7 @@ dependencies = [
  "zephium-agent-runtime",
  "zephium-agentic",
  "zephium-app",
+ "zephium-applet",
  "zephium-blocker",
  "zephium-blocker-service",
  "zephium-core",
@@ -7938,7 +7958,6 @@ dependencies = [
 name = "zephium-mobile"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "block2",
  "objc2",
  "objc2-core-foundation",
@@ -7946,10 +7965,6 @@ dependencies = [
  "objc2-ui-kit",
  "objc2-web-kit",
  "raw-window-handle",
- "ring",
- "rusqlite",
- "rustls",
- "rustls-platform-verifier",
  "security-framework",
  "serde",
  "serde_json",
@@ -7959,6 +7974,7 @@ dependencies = [
  "thiserror 2.0.18",
  "url",
  "wry",
+ "zephium-applet",
  "zephium-core",
  "zephium-store",
  "zephium-sync",

@@ -7,12 +7,10 @@
 //! Desktop hosts compile only the pure modules below, so the workspace's
 //! clippy and tests stay green on macOS and Windows.
 
-pub mod applet;
 pub mod approval;
 pub mod backend;
 pub mod camera;
 pub mod contract;
-pub mod files;
 pub mod input;
 pub mod layout;
 pub mod library_contract;
@@ -28,6 +26,11 @@ pub mod pencil_host;
 pub mod schedule;
 pub mod shortcuts;
 pub mod test_pages;
+
+/// The applet bridge lives in the fork crate `zephium-applet`; these keep the
+/// `crate::applet` and `crate::files` paths, with one copy of each.
+pub use zephium_applet as applet;
+pub use zephium_applet::files;
 
 #[cfg(target_os = "ios")]
 mod app;

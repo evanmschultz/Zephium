@@ -11,6 +11,7 @@ on:
     paths:
       - .github/workflows/mobile.yml
       - crates/zephium-mobile/**
+      - crates/zephium-applet/**
       - crates/zephium-sync/**
       - crates/zephium-store/**
       - crates/zephium-core/**
@@ -26,6 +27,7 @@ on:
     paths:
       - .github/workflows/mobile.yml
       - crates/zephium-mobile/**
+      - crates/zephium-applet/**
       - crates/zephium-sync/**
       - crates/zephium-store/**
       - crates/zephium-core/**

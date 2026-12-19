@@ -45,6 +45,8 @@ pub enum Shortcut {
     Settings,
     /// Escape while a chrome sheet is open, wherever the focus is.
     CloseSheet,
+    /// Leaves the applet that fills the screen, as its Back button does.
+    LeaveApplet,
 }
 
 /// The menu of the iPadOS menu bar a shortcut sits in.
@@ -376,6 +378,16 @@ pub const BINDINGS: &[Binding] = &[
         CONTROL,
         Menu::Window,
     ),
+    // Only while an applet fills the screen; a page keeps the keys
+    // otherwise. The Mac's "Back to Browser" takes the same keys
+    // (Shift-Command-B is the Mac's bookmarks).
+    shown(
+        Shortcut::LeaveApplet,
+        "Back to Zephium",
+        "b",
+        OPTION | COMMAND,
+        Menu::View,
+    ),
     shown(Shortcut::Settings, "Settings…", ",", COMMAND, Menu::App),
     // Escape is the page's own key; it is taken only while a sheet of the
     // chrome is open (see `available`), and is in no menu.
@@ -419,6 +431,7 @@ impl Shortcut {
             Self::PreviousSpace => "previous-space".into(),
             Self::Settings => "settings".into(),
             Self::CloseSheet => "close-sheet".into(),
+            Self::LeaveApplet => "leave-applet".into(),
         }
     }
 
@@ -464,6 +477,8 @@ pub struct Context {
     pub sheet: bool,
     /// Spaces there are to switch between.
     pub spaces: usize,
+    /// An applet fills the screen.
+    pub applet: bool,
 }
 
 /// Whether `shortcut` can act now. One that cannot is greyed in the menu
@@ -496,6 +511,7 @@ pub fn available(shortcut: Shortcut, now: Context) -> bool {
         | Shortcut::ShowHistory
         | Shortcut::Settings => true,
         Shortcut::CloseSheet => now.sheet,
+        Shortcut::LeaveApplet => now.applet,
     }
 }
 
@@ -691,7 +707,7 @@ mod tests {
                 .map(|b| (b.input, b.modifiers))
                 .collect::<Vec<_>>()
         };
-        let cases: [(Shortcut, &[(&str, isize)]); 12] = [
+        let cases: [(Shortcut, &[(&str, isize)]); 13] = [
             (Shortcut::NewTab, &[("t", COMMAND)]),
             (Shortcut::CloseTab, &[("w", COMMAND)]),
             (Shortcut::ReopenClosedTab, &[("t", SHIFT | COMMAND)]),
@@ -711,6 +727,7 @@ mod tests {
                 ],
             ),
             (Shortcut::ZoomIn, &[("+", COMMAND), ("=", COMMAND)]),
+            (Shortcut::LeaveApplet, &[("b", OPTION | COMMAND)]),
         ];
         for (shortcut, expected) in cases {
             assert_eq!(keys(shortcut), expected, "{shortcut:?}");
@@ -750,6 +767,7 @@ mod tests {
             closed: false,
             sheet: false,
             spaces: 3,
+            applet: false,
         };
         let start = Context {
             tabs: 1,
@@ -813,6 +831,21 @@ mod tests {
                 Shortcut::CloseSheet,
                 Context {
                     sheet: true,
+                    ..page
+                },
+                true,
+            ),
+            (
+                "a web page keeps Option-Command-B",
+                Shortcut::LeaveApplet,
+                page,
+                false,
+            ),
+            (
+                "leave the applet in front",
+                Shortcut::LeaveApplet,
+                Context {
+                    applet: true,
                     ..page
                 },
                 true,

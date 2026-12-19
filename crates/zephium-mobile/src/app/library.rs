@@ -153,6 +153,16 @@ fn show_front(app: &AppHandle, service: &LibraryService) {
     pages::refresh(app);
 }
 
+/// Brings the space shown's own tab forward (the one last in front there,
+/// else its last), or its start page: an applet was left with nothing known
+/// to go back to.
+pub(crate) fn bring_front(app: &AppHandle) {
+    let shared = app.state::<Shared>();
+    if let Some(service) = shared.library() {
+        show_front(app, service);
+    }
+}
+
 /// Hands the tab list to the library after any change to it: new tabs go
 /// to the space shown, the space shown follows the tab in front, and the
 /// chrome hears of what changed. Called by [`emit_state`].

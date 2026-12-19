@@ -22,7 +22,52 @@ describe("MobileController", () => {
     expect(app.ready).toBe(true);
     expect(app.state.tabs).toHaveLength(4);
     expect(app.activeTab?.id).toBe(app.state.activeId);
-    expect(commands(transport)).toEqual(["mobile_bootstrap", "library"]);
+    expect(commands(transport)).toEqual(["mobile_bootstrap", "library", "applets_list"]);
+  });
+
+  it("reads the applets at start and takes the list native sends after a pairing", async () => {
+    const { app, transport } = await started({ paired: true });
+    expect(app.applets.map((applet) => applet.name)).toEqual(["lara"]);
+    await transport.invoke("applet_pair", {
+      link: "zephium-applet://pair?name=notes&base=https%3A%2F%2Fm.ts.net&secret=s",
+    });
+    expect(app.applets.map((applet) => applet.name)).toEqual(["lara", "notes"]);
+    await transport.invoke("applet_remove", { name: "lara" });
+    expect(app.applets.map((applet) => applet.name)).toEqual(["notes"]);
+  });
+
+  it("an applet takes the whole screen: no bars, in no space, its one tab reused", async () => {
+    const { app, transport } = await started({ paired: true });
+    await app.setPageLayout("standard");
+    const before = app.state.activeId;
+    const tabs = app.spaceTabs.length;
+    const all = app.browsingTabs.length;
+    expect(app.navigationShown).toBe(true);
+    app.open("tabs");
+    await app.openApplet("lara");
+    expect(app.sheet).toBeNull();
+    expect(app.frontApplet).toBe("lara");
+    expect(app.navigationShown).toBe(false);
+    // Left out of the space's tabs and every count.
+    expect(app.spaceTabs).toHaveLength(tabs);
+    expect(app.browsingTabs).toHaveLength(all);
+    expect(app.state.tabs).toHaveLength(all + 1);
+    // A sheet over the applet still shows no bars.
+    app.open("tabs");
+    expect(app.navigationShown).toBe(false);
+    // Option-Command-T over an applet opens the switcher.
+    app.close();
+    await app.toggleNavigation();
+    expect(app.sheet).toBe("tabs");
+    // Opening it again reuses its tab; the one in front asks nothing.
+    const id = app.state.activeId;
+    await app.activate(before!);
+    await app.openApplet("lara");
+    expect(app.state.activeId).toBe(id);
+    expect(app.state.tabs).toHaveLength(all + 1);
+    const opens = commands(transport).filter((command) => command === "applet_open").length;
+    await app.openApplet("lara");
+    expect(commands(transport).filter((command) => command === "applet_open")).toHaveLength(opens);
   });
 
   it("lets a state event outrank a slower startup read", async () => {
@@ -62,7 +107,7 @@ describe("MobileController", () => {
     app.startNewTab(true);
     expect(app.sheet).toBe("search");
     app.close();
-    expect(commands(transport)).toEqual(["mobile_bootstrap", "library"]);
+    expect(commands(transport)).toEqual(["mobile_bootstrap", "library", "applets_list"]);
     app.startNewTab(true);
     await app.submit("example.com");
     expect(transport.calls.at(-1)).toEqual({
@@ -78,7 +123,7 @@ describe("MobileController", () => {
     app.open("search");
     await app.submit("   ");
     expect(app.sheet).toBe("search");
-    expect(commands(transport)).toEqual(["mobile_bootstrap", "library"]);
+    expect(commands(transport)).toEqual(["mobile_bootstrap", "library", "applets_list"]);
   });
 
   it("opens a known page in a new tab from a private one", async () => {
@@ -157,7 +202,7 @@ describe("MobileController", () => {
   it("refuses a pasted text that is not a pairing link without sending it", async () => {
     const { app, transport } = await started();
     expect(await app.pair("https://example.com")).toBe(false);
-    expect(commands(transport)).toEqual(["mobile_bootstrap", "library"]);
+    expect(commands(transport)).toEqual(["mobile_bootstrap", "library", "applets_list"]);
     expect(app.notice).toBe("That is not a Zephium pairing link.");
     app.dispose();
   });
@@ -349,7 +394,7 @@ describe("MobileController", () => {
       expect(app.sheet, command).toBe(null);
     }
     // Native ran the shortcut; the chrome sent nothing for it.
-    expect(commands(transport)).toEqual(["mobile_bootstrap", "library"]);
+    expect(commands(transport)).toEqual(["mobile_bootstrap", "library", "applets_list"]);
   });
 
   it("toggles the sidebar on an iPad and shows the tabs on a phone", async () => {

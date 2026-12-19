@@ -11,7 +11,7 @@ use super::{approval, emit_state, library, sync, Shared};
 use crate::backend;
 use crate::contract::{ChromeCommand, HistoryEntry, Settings, SyncStatus, COMMAND_EVENT};
 use crate::input;
-use crate::model::NEW_TAB_URL;
+use crate::model::{Leave, NEW_TAB_URL};
 use crate::nav_button::{Anchor, DeviceClass};
 use crate::pencil_event::PENCIL_TEST_URL;
 use crate::schedule::{Scope, Trigger};
@@ -317,6 +317,30 @@ pub(crate) fn set_navigation(app: &AppHandle, shown: bool) {
     if changed {
         emit_state(app);
     }
+}
+
+/// Leaves the applet that fills the screen for what was in front before
+/// it, as its Back button and Option-Command-B do. Its tab stays open, so the
+/// applet keeps its state. With nothing to go back to (after a relaunch, or
+/// that tab closed) the space shown brings its own tab forward.
+pub(crate) fn leave_applet(app: &AppHandle) -> Reply<()> {
+    let left = app.state::<Shared>().model().leave_applet();
+    match left {
+        Leave::NotInApplet => return Err("no applet is in front".into()),
+        Leave::Unknown => library::bring_front(app),
+        Leave::Tab(_) | Leave::Start => {}
+    }
+    pages::refresh(app);
+    emit_state(app);
+    pages::focus_active(app);
+    Ok(())
+}
+
+/// Opens the sheet with the spaces and the applets, as a long press on the
+/// Back button and Option-Command-T do while an applet fills the screen.
+pub(crate) fn open_switcher(app: &AppHandle) {
+    super::keys::focus_chrome();
+    chrome_command(app, ChromeCommand::Tabs);
 }
 
 /// Shows the navigation and asks the chrome to open its address field, as

@@ -8,6 +8,7 @@
   import { updateNotices } from "$features/updates";
   import * as sidebar from "$session/sidebar-mode.svelte";
   import { Dividers } from "$features/split";
+  import { AppletBand, appletHoldsWindow } from "$features/applets";
   import { commands } from "$shared/ipc/bindings";
   import { IS_MAC } from "$shared/platform";
   import { blocker } from "$domain/blocker";
@@ -246,12 +247,13 @@
   });
 </script>
 
-<div class="contents" inert={consentActive}>
+<div class="contents" inert={consentActive || appletHoldsWindow()}>
   <Shell />
   {#if !IS_MAC}
     <Dividers />
   {/if}
 </div>
+{#if IS_MAC}<AppletBand />{/if}
 {#if webext.review() !== null}
   <WebExtensionReview review={webext.review()!} />
 {:else if webext.accessRequest() !== null}

@@ -145,6 +145,14 @@ impl Registry {
         list
     }
 
+    /// The name of every kept pairing, even one whose entry does not read,
+    /// or an error when the list itself does not read. What removes things
+    /// that are not here must use this, never [`Self::list`], which reads a
+    /// damaged list as empty.
+    pub fn names(&self) -> Result<Vec<String>, RegistryError> {
+        Ok(self.read()?.applets.into_iter().map(|k| k.name).collect())
+    }
+
     pub fn get(&self, name: &str) -> Option<Paired> {
         self.list().into_iter().find(|p| p.link.name == name)
     }
@@ -271,7 +279,7 @@ fn paired_of(kept: &Kept) -> Option<Paired> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::applet::link::tests::{link_text, sample};
+    use crate::link::tests::{link_text, sample};
 
     #[test]
     fn a_pairing_is_kept_private_and_replaced_by_name() {
@@ -361,6 +369,18 @@ mod tests {
             Err(RegistryError::Unreadable)
         ));
         assert_eq!(fs::read(registry.file()).unwrap(), b"{ not json");
+    }
+
+    #[test]
+    fn names_refuse_a_list_that_does_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path());
+        assert_eq!(registry.names().unwrap(), Vec::<String>::new());
+        registry.pair(&sample(), 1).unwrap();
+        assert_eq!(registry.names().unwrap(), vec![sample().name]);
+        fs::write(registry.file(), b"{ not json").unwrap();
+        assert!(registry.list().is_empty());
+        assert!(matches!(registry.names(), Err(RegistryError::Unreadable)));
     }
 
     #[test]

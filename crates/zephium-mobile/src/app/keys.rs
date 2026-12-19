@@ -336,6 +336,7 @@ fn context(app: &AppHandle) -> Context {
         can_go_forward: tab.is_some_and(|tab| tab.can_go_forward),
         closed: model.can_reopen(),
         sheet: super::page_host::sheet_open(),
+        applet: model.applet_in_front(),
     }
 }
 
@@ -384,6 +385,7 @@ pub(crate) fn perform(app: &AppHandle, shortcut: Shortcut, keys: Option<(String,
         Shortcut::ShowSpace(number) => super::library::show_space(app, number),
         Shortcut::NextSpace => super::library::step_space(app, true),
         Shortcut::PreviousSpace => super::library::step_space(app, false),
+        Shortcut::LeaveApplet => ops::leave_applet(app),
         Shortcut::CloseSheet => {
             ops::chrome_command(app, ChromeCommand::CloseSheet);
             // The page under the sheet gets the keys back, as in Safari.

@@ -65,7 +65,7 @@ it("groups sections as Browser, Work and App with stable ids", async () => {
     "performance",
   ]);
   expect(listed("work")).toEqual(["work", "ai", "skills", "memory", "sites", "mcp"]);
-  expect(listed("app")).toEqual(["features", "shortcuts", "sync", "about"]);
+  expect(listed("app")).toEqual(["features", "shortcuts", "sync", "applets", "about"]);
 });
 
 it("finds every real tab option", async () => {

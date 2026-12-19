@@ -56,8 +56,9 @@ impl Shell {
         }
         let win = self.windows.focused()?;
         let tree = self.pane_tree()?;
-        let region =
-            layout::compute(win.size, win.mode, win.metrics, self.present(&tree)).content?;
+        let region = self.applet_pages_region(
+            layout::compute(win.size, win.mode, win.metrics, self.present(&tree)).content,
+        )?;
         let local = Rect::new(0.0, 0.0, region.width, region.height);
         split::drop_target(&tree, local, win.metrics.gap, x - region.x, y - region.y)
     }
@@ -83,7 +84,10 @@ impl Shell {
         let browser_page_active = self.active_browser_page().is_some();
         // A window-filling fullscreen page stands alone; the split it belongs
         // to is untouched and returns with the next layout after it.
-        let tree = if let Some(id) = filling {
+        let tree = if self.applet_stage.hides_pages() {
+            // Fork: an applet holds the whole window; every page leaves the stage.
+            None
+        } else if let Some(id) = filling {
             Some(Pane::Leaf(id))
         } else if browser_page_active {
             self.work_pane_tree()
@@ -94,6 +98,7 @@ impl Shell {
         };
         let present = tree.as_ref().is_some_and(|t| self.present(t));
         let mut l = layout::compute(win.size, win.mode, win.metrics, present);
+        l.content = self.applet_pages_region(l.content);
         // A browser-owned consent sheet is window-modal. Native page views
         // are sibling views above chrome on every platform, so CSS alone
         // cannot prevent a page from obscuring the sheet or receiving input
@@ -103,7 +108,8 @@ impl Shell {
         let privileged_overlay_active = self.page_permission_modal()
             || self.chrome_modal
             || self.active_browser_page().is_some()
-            || self.focus_covers();
+            || self.focus_covers()
+            || self.applet_stage.hides_pages();
         // `Items` marks a prospective view resident before its CreateView
         // effect is dispatched. While the profile's first explicit native
         // policy is still compiling/installing, that effect is intentionally
@@ -206,8 +212,9 @@ impl Shell {
         }
         let win = self.windows.focused()?;
         let tree = self.pane_tree()?;
-        let region =
-            layout::compute(win.size, win.mode, win.metrics, self.present(&tree)).content?;
+        let region = self.applet_pages_region(
+            layout::compute(win.size, win.mode, win.metrics, self.present(&tree)).content,
+        )?;
         let local = Rect::new(0.0, 0.0, region.width, region.height);
         let divider = split::divider_at(&tree, local, win.metrics.gap, x - region.x, y - region.y)?;
         let anchor = (
@@ -275,7 +282,9 @@ impl Shell {
             self.drop_divider();
             return;
         }
-        let Some(region) = layout::compute(win.size, win.mode, win.metrics, true).content else {
+        let Some(region) = self
+            .applet_pages_region(layout::compute(win.size, win.mode, win.metrics, true).content)
+        else {
             return;
         };
         let gap = win.metrics.gap;
@@ -362,8 +371,7 @@ impl Shell {
         let Some(win) = self.windows.focused() else {
             return Rect::default();
         };
-        layout::compute(win.size, win.mode, win.metrics, true)
-            .content
+        self.applet_pages_region(layout::compute(win.size, win.mode, win.metrics, true).content)
             .unwrap_or_default()
     }
 }

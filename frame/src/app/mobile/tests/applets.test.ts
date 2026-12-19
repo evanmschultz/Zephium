@@ -1,7 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { copy } from "../copy";
 import { createMockTransport } from "../mock";
-import { isAppletLink, isConnectionBase, isConnectionName, unsent } from "../model/applets";
+import {
+  appletNameOf,
+  capReached,
+  formatCount,
+  isAppletLink,
+  isAppletUrl,
+  isConnectionBase,
+  isConnectionName,
+  MAX_REQUEST_CAP,
+  MAX_TOKEN_CAP,
+  parseCap,
+  unsent,
+} from "../model/applets";
 
 const LINK =
   "zephium-applet://pair?v=1&name=lara&base=https%3A%2F%2Fmac.tail1.ts.net&device=AAECAwQFBgcICQoLDA0ODw&secret=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
@@ -19,6 +31,27 @@ describe("applets", () => {
       [LINK + "x".repeat(2048), false],
     ];
     for (const [text, want] of cases) expect(isAppletLink(text), text.slice(0, 60)).toBe(want);
+  });
+
+  it("tells an applet's tab by its address, as native does", () => {
+    const cases: Array<[string, string | null]> = [
+      ["applet://lara/", "lara"],
+      ["applet://lara", "lara"],
+      ["applet://lara/notes?id=1#top", "lara"],
+      ["APPLET://lara/", "lara"],
+      ["applet://notes-2/", "notes-2"],
+      ["applet://Lara/", null],
+      ["applet://2lara/", null],
+      ["applet://lara.evil/", null],
+      [`applet://${"a".repeat(33)}/`, null],
+      ["https://lara/", null],
+      ["about:blank", null],
+      ["", null],
+    ];
+    for (const [url, name] of cases) {
+      expect(appletNameOf(url), url).toBe(name);
+      expect(isAppletUrl(url), url).toBe(name !== null);
+    }
   });
 
   it("counts what is on this device only", () => {
@@ -85,7 +118,14 @@ describe("applets", () => {
       base: "https://api.openai.com/v1/",
       key: "sk-test-not-a-real-key",
     });
-    expect(added).toEqual([{ name: "openai", base: "https://api.openai.com/v1" }]);
+    expect(added).toEqual([
+      expect.objectContaining({
+        name: "openai",
+        base: "https://api.openai.com/v1",
+        tokenCap: 2_000_000,
+        requestCap: 2_000,
+      }),
+    ]);
     expect(JSON.stringify(added)).not.toContain("sk-test");
     // Same server, no key: kept. Another server: the key again.
     await save({ name: "openai", base: "https://api.openai.com/v2", key: null });
@@ -100,6 +140,60 @@ describe("applets", () => {
     expect(await transport.invoke("applet_connections_list", { name: "lara" })).toEqual([]);
   });
 
+  it("reads a daily cap as a whole number, 0 for none", () => {
+    const cases: Array<[string, number, number | null]> = [
+      ["2000000", MAX_TOKEN_CAP, 2_000_000],
+      [" 2,000,000 ", MAX_TOKEN_CAP, 2_000_000],
+      ["2 000_000", MAX_TOKEN_CAP, 2_000_000],
+      ["0", MAX_TOKEN_CAP, 0],
+      ["", MAX_TOKEN_CAP, null],
+      ["-1", MAX_TOKEN_CAP, null],
+      ["1.5", MAX_TOKEN_CAP, null],
+      ["1e6", MAX_TOKEN_CAP, null],
+      ["lots", MAX_TOKEN_CAP, null],
+      [String(MAX_REQUEST_CAP), MAX_REQUEST_CAP, MAX_REQUEST_CAP],
+      [String(MAX_REQUEST_CAP + 1), MAX_REQUEST_CAP, null],
+      ["99999999999999", MAX_TOKEN_CAP, null],
+    ];
+    for (const [text, max, want] of cases) expect(parseCap(text, max), text).toBe(want);
+    expect(formatCount(2_000_000)).toBe("2,000,000");
+  });
+
+  it("tells when a daily cap is reached, and 0 is never reached", () => {
+    const usage = { tokensToday: 10, requestsToday: 2, tokenCap: 10, requestCap: 5, resetsAt: 0 };
+    expect(capReached(usage)).toBe(true);
+    expect(capReached({ ...usage, tokenCap: 11 })).toBe(false);
+    expect(capReached({ ...usage, tokenCap: 0, requestCap: 2 })).toBe(true);
+    expect(capReached({ ...usage, tokenCap: 0, requestCap: 0 })).toBe(false);
+  });
+
+  it("the preview keeps each connection's caps and shows today's use", async () => {
+    const transport = createMockTransport({ paired: true });
+    const base = { applet: "lara", base: "https://api.openai.com/v1" };
+    await transport.invoke("applet_connection_save", {
+      ...base,
+      name: "openai",
+      key: "sk-test-x",
+      tokenCap: 0,
+    });
+    let [shown] = await transport.invoke("applet_connections_list", { name: "lara" });
+    expect(shown).toMatchObject({ tokenCap: 0, requestCap: 2_000 });
+    expect(shown?.usage).toMatchObject({ tokensToday: 0, requestsToday: 0, tokenCap: 0 });
+    expect(shown?.usage?.resetsAt).toBeGreaterThan(Date.now());
+    // Left out, a cap stays as it was.
+    await transport.invoke("applet_connection_save", { ...base, name: "openai", key: null });
+    [shown] = await transport.invoke("applet_connections_list", { name: "lara" });
+    expect(shown).toMatchObject({ tokenCap: 0, requestCap: 2_000 });
+    await expect(
+      transport.invoke("applet_connection_save", {
+        ...base,
+        name: "openai",
+        key: null,
+        requestCap: MAX_REQUEST_CAP + 1,
+      }),
+    ).rejects.toThrow("request cap");
+  });
+
   it("the preview adds, syncs, opens and removes an applet", async () => {
     const transport = createMockTransport();
     expect(await transport.invoke("applets_list", {})).toEqual([]);
@@ -108,8 +202,13 @@ describe("applets", () => {
     expect(added?.name).toBe("lara");
     const synced = await transport.invoke("applet_sync_now", { name: "lara" });
     expect(synced.pendingEntries).toBe(0);
-    await transport.invoke("applet_open", { name: "lara" });
+    const opened = await transport.invoke("applet_open", { name: "lara" });
     expect(transport.snapshot().tabs.at(-1)?.url).toBe("applet://lara/");
+    // Its one tab, reused.
+    const count = transport.snapshot().tabs.length;
+    expect(await transport.invoke("applet_open", { name: "lara" })).toBe(opened);
+    expect(transport.snapshot().tabs).toHaveLength(count);
+    await expect(transport.invoke("applet_open", { name: "other" })).rejects.toThrow();
     await transport.invoke("applet_remove", { name: "lara" });
     expect(await transport.invoke("applets_list", {})).toEqual([]);
   });

@@ -2,7 +2,7 @@
 
 `window.appletHost` in the main frame of an `applet://<name>/` document on Zephium for iPhone and
 iPad. The code is `calls.rs` (the calls and the door script), `connections.rs` (outside AI
-connections), `net.rs` (the HTTPS), `wire.rs` (signatures) and `../app/applet_host.rs` (the glue).
+connections), `connections/usage.rs` (their daily caps), `net.rs` (the HTTPS), `wire.rs` (signatures) and `../app/applet_host.rs` (the glue).
 This file is the contract; change it with the code.
 
 Every member returns a promise. A refused call rejects with an `Error` whose `message` is one of
@@ -103,7 +103,7 @@ to be signed and is not checked.
 
 So an applet can reach an OpenAI-compatible API when its own server (the Mac) is off. The owner
 adds, changes and removes connections in Settings › Applets, under the applet. Each is
-`{name, base, key}`:
+`{name, base, key}`, with two daily caps ([Daily caps](#daily-caps)):
 
 - `name`: a lower-case letter, then up to 31 lower-case letters, digits or `-`.
 - `base`: `https://<domain>[:port][/prefix]`, at most 512 characters; a domain name, not an IP
@@ -176,6 +176,12 @@ connection`; one this applet has, else `connections.request: no connection is na
   redirect followed (a 3xx comes back with `location`), no cookie kept.
 - Each applet may make 30 outside requests at once and one a second after that:
   `too many outside requests; try again shortly`.
+- Each connection has daily caps (see [Daily caps](#daily-caps)). Over one the call rejects with
+  `connections.request: this connection has used its tokens for today; the cap resets at midnight, this device's time`
+  or
+  `connections.request: this connection has made its requests for today; the cap resets at midnight, this device's time`.
+  `connections.request: today's use could not be saved` when the count cannot be written; the
+  request is then not sent.
 
 Answer without `stream`: the same shape as `request`'s (`body`, or `body: ""` and `bodyBase64`
 when not UTF-8 or `binary: true`), at most 16 MiB, in at most 300 seconds. `headers` holds only
@@ -231,6 +237,45 @@ window.addEventListener("applet-stream", (event) => {
   during the TLS handshake, the upload or the wait for the answer's head stops at once, and its
   call rejects with `the stream was cancelled` (a document that has gone gets no reply). Only the
   name lookup (DNS) cannot be interrupted.
+
+### Daily caps
+
+The owner sets two caps for each connection in Settings › Applets, beside it: tokens a day
+(default 2,000,000) and requests a day (default 2,000). `0` is no cap, and Settings says so in a
+plain warning. At most 1,000,000,000,000 tokens and 10,000,000 requests.
+
+- The day is this device's local day: both counts go back to 0 at local midnight, following the
+  device's time zone as it is at the time.
+- The counts are kept in the applet's folder on this device (`usage.json`, owner-only), survive a
+  relaunch, are never synced and go when the applet is removed. Each device counts its own.
+- A request is counted when it is admitted, just before it is sent (once it has a slot or a
+  stream), so one whose answer never comes still counts. A refused one is not counted.
+- Tokens are added when the answer has been read, whatever its status: for a whole answer, the
+  JSON body's `usage`: its `total_tokens`, or, with no total (Anthropic), its `input_tokens`,
+  cache input tokens and `output_tokens` added. The usage may sit at the top, in `response` or in
+  `message`. For a stream, Zephium reads the `data:` lines that carry one as the parts pass: the
+  last total, or the largest input and output counts seen. What the page receives is not changed.
+  An answer without a usage object adds no tokens; the request still counts. For OpenAI chat
+  streams, ask for usage with `stream_options: {include_usage: true}`. A stream cancelled before
+  its usage arrives counts as a request only.
+- A new request is refused once today's tokens are at or over the token cap, or today's requests
+  are at the request cap. Tokens are known only after an answer, so requests sent together just
+  under the cap may each end over it, and a stream already running is never cut.
+
+### connections.usage
+
+```ts
+appletHost.connections.usage(name: string): Promise<{
+  tokensToday: number,
+  requestsToday: number,
+  tokenCap: number,     // 0: no cap
+  requestCap: number,   // 0: no cap
+  resetsAt: number,     // epoch milliseconds of the next local midnight
+}>
+```
+
+Refusals: `connections.usage: connection must be the name of a connection`,
+`connections.usage: no connection is named <name>`, `the list of connections cannot be read`.
 
 Example, an OpenAI-compatible chat completion:
 

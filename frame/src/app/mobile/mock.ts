@@ -18,7 +18,15 @@ import type {
   Transport,
   TrashView,
 } from "./ipc";
-import { isConnectionBase, isConnectionName } from "./model/applets";
+import {
+  DEFAULT_REQUEST_CAP,
+  DEFAULT_TOKEN_CAP,
+  MAX_REQUEST_CAP,
+  MAX_TOKEN_CAP,
+  isAppletUrl,
+  isConnectionBase,
+  isConnectionName,
+} from "./model/applets";
 import { hostOf, looksLikeAddress } from "./model/format";
 
 /*
@@ -205,13 +213,36 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
   const libraryListeners = new Set<(library: LibraryState) => void>();
   const noticeListeners = new Set<(message: string) => void>();
   const commandListeners = new Set<(command: ChromeCommand) => void>();
+  const appletListeners = new Set<(applets: AppletInfo[]) => void>();
+  const emitApplets = () => {
+    const sent = applets.map((applet) => ({ ...applet }));
+    for (const listener of appletListeners) listener(sent);
+  };
   const calls: MockTransport["calls"] = [];
   const failing = new Set<Command>();
   const applets: AppletInfo[] = options.paired ? [{ ...APPLET }] : [];
   /** Each applet's connections; the preview keeps only whether a key was given. */
   const connections = new Map<string, Array<ConnectionInfo & { keyed: boolean }>>();
+  /** The preview's use today: none, so the caps show against 0. */
+  const nextMidnight = () => {
+    const at = new Date();
+    at.setHours(24, 0, 0, 0);
+    return at.getTime();
+  };
   const connectionList = (applet: string): ConnectionInfo[] =>
-    (connections.get(applet) ?? []).map(({ name, base }) => ({ name, base }));
+    (connections.get(applet) ?? []).map(({ name, base, tokenCap, requestCap }) => ({
+      name,
+      base,
+      tokenCap,
+      requestCap,
+      usage: {
+        tokensToday: 0,
+        requestsToday: 0,
+        tokenCap,
+        requestCap,
+        resetsAt: nextMidnight(),
+      },
+    }));
   let nextTab = 1;
   let nextVisit = 1;
   const tab = (url: string, title: string, extra: Partial<Tab> = {}): Tab => ({
@@ -267,19 +298,21 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
   };
   /** As native: new tabs go to the space shown, closed ones leave, the space shown follows the tab in front. */
   const settleLibrary = () => {
-    const ids = new Set(state.tabs.map((tab) => tab.id));
+    // As native: an applet's tab is in no space.
+    const browsing = state.tabs.filter((tab) => !isAppletUrl(tab.url));
+    const ids = new Set(browsing.map((tab) => tab.id));
     for (const id of Object.keys(library.tabSpaces)) if (!ids.has(id)) delete library.tabSpaces[id];
     for (const id of Object.keys(library.tabItems))
       if (!ids.has(id) || !findItem(library.tabItems[id]!)) delete library.tabItems[id];
     const known = new Set(library.spaces.map((space) => space.id));
     if (!library.currentSpaceId || !known.has(library.currentSpaceId))
       library.currentSpaceId = library.spaces[0]?.id ?? null;
-    for (const tab of state.tabs)
+    for (const tab of browsing)
       if (!library.tabSpaces[tab.id] || !known.has(library.tabSpaces[tab.id]!))
         library.tabSpaces[tab.id] = library.currentSpaceId ?? "";
-    if (state.activeId) library.currentSpaceId = spaceOf(state.activeId);
+    if (state.activeId && ids.has(state.activeId)) library.currentSpaceId = spaceOf(state.activeId);
     for (const space of library.spaces)
-      space.tabCount = state.tabs.filter((tab) => spaceOf(tab.id) === space.id).length;
+      space.tabCount = browsing.filter((tab) => spaceOf(tab.id) === space.id).length;
   };
   const emitLibrary = () => {
     settleLibrary();
@@ -679,8 +712,10 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     applet_pair: ({ link }) => {
       const name = new URLSearchParams(link.slice(link.indexOf("?") + 1)).get("name");
       if (!name) throw new Error("not an applet pairing link");
-      if (!applets.some((applet) => applet.name === name))
+      if (!applets.some((applet) => applet.name === name)) {
         applets.push({ ...APPLET, name, ready: false });
+        emitApplets();
+      }
     },
     applet_sync_now: ({ name }) => {
       const applet = applets.find((item) => item.name === name);
@@ -689,8 +724,14 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       return { ...applet };
     },
     applet_open: ({ name }) => {
-      const opened = tab(`applet://${name}/`, name);
-      state.tabs.push(opened);
+      if (!applets.some((applet) => applet.name === name))
+        throw new Error("this applet is not added");
+      // As native: one tab per applet, reused, kept after every other tab.
+      let opened = state.tabs.find((each) => each.url === `applet://${name}/`);
+      if (!opened) {
+        opened = tab(`applet://${name}/`, name);
+        state.tabs.push(opened);
+      }
       state.activeId = opened.id;
       emit();
       return opened.id;
@@ -699,13 +740,18 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       const at = applets.findIndex((applet) => applet.name === name);
       if (at >= 0) applets.splice(at, 1);
       connections.delete(name);
+      emitApplets();
     },
     applet_connections_list: ({ name }) => connectionList(name),
-    applet_connection_save: ({ applet, name, base, key }) => {
+    applet_connection_save: ({ applet, name, base, key, tokenCap, requestCap }) => {
       if (!applets.some((item) => item.name === applet))
         throw new Error("this applet is not added");
       if (!isConnectionName(name)) throw new Error("the name must be a short lower-case name");
       if (!isConnectionBase(base)) throw new Error("the address must start with https://");
+      if (tokenCap !== undefined && (tokenCap < 0 || tokenCap > MAX_TOKEN_CAP))
+        throw new Error("the token cap must be at most 1,000,000,000,000 a day");
+      if (requestCap !== undefined && (requestCap < 0 || requestCap > MAX_REQUEST_CAP))
+        throw new Error("the request cap must be at most 10,000,000 a day");
       const list = connections.get(applet) ?? [];
       const at = list.findIndex((item) => item.name === name);
       const host = (text: string) => new URL(text.trim()).host;
@@ -713,12 +759,24 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       if (at < 0) {
         if (!key) throw new Error("a new connection needs its key");
         if (list.length >= 8) throw new Error("an applet can have at most 8 connections");
-        list.push({ name, base: clean, keyed: true });
+        list.push({
+          name,
+          base: clean,
+          keyed: true,
+          tokenCap: tokenCap ?? DEFAULT_TOKEN_CAP,
+          requestCap: requestCap ?? DEFAULT_REQUEST_CAP,
+        });
       } else {
         const existing = list[at]!;
         if (!key && host(existing.base) !== host(clean))
           throw new Error("enter the key again when the server changes");
-        list[at] = { name, base: clean, keyed: existing.keyed || !!key };
+        list[at] = {
+          name,
+          base: clean,
+          keyed: existing.keyed || !!key,
+          tokenCap: tokenCap ?? existing.tokenCap,
+          requestCap: requestCap ?? existing.requestCap,
+        };
       }
       list.sort((a, b) => a.name.localeCompare(b.name));
       connections.set(applet, list);
@@ -798,6 +856,10 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     async onCommand(handler) {
       commandListeners.add(handler);
       return () => void commandListeners.delete(handler);
+    },
+    async onApplets(handler) {
+      appletListeners.add(handler);
+      return () => void appletListeners.delete(handler);
     },
   };
 }

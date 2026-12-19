@@ -38,7 +38,10 @@ impl Shell {
 
     /// Leaves the engine may show now: the split tree in Browse, the pane in Work.
     pub(super) fn visible_tree(&self) -> Option<Pane> {
-        if self.active_browser_page().is_some() {
+        if self.applet_stage.hides_pages() {
+            // Fork: an applet holds the whole window.
+            None
+        } else if self.active_browser_page().is_some() {
             self.work_pane_tree()
         } else {
             self.pane_tree()

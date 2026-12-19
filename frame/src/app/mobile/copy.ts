@@ -63,7 +63,7 @@ export const copy = {
   engines: { duckduckgo: "DuckDuckGo", google: "Google" },
   pageLayout: "Page layout",
   pageLayoutHelp:
-    "Whole screen gives the page all of it. Tap the ≡ button, drag it anywhere, or press Option-Command-T to show the bars. Command-L opens the address.",
+    "Whole screen gives the page all of it. Tap the round floating button, drag it anywhere, or press Option-Command-T to show the bars. Command-L opens the address. An applet always takes the whole screen.",
   pageLayouts: { whole: "Whole screen", standard: "Standard" },
   privacy: "Privacy",
   contentBlocking: "Block ads and trackers",
@@ -111,6 +111,17 @@ export const copy = {
   connectionSave: "Save",
   connectionEdit: (name: string) => `Edit ${name}`,
   connectionRemove: (name: string) => `Remove ${name}`,
+  connectionTokenCap: "Tokens a day",
+  connectionRequestCap: "Requests a day",
+  connectionCapsHelp:
+    "Once either cap is reached, the connection refuses new requests until midnight on this device. Counted on this device only. 0 means no cap.",
+  connectionCapInvalid: "Enter a whole number, or 0 for no cap.",
+  connectionNoTokenCap: "No token cap: this connection may use any number of tokens a day.",
+  connectionNoRequestCap: "No request cap: this connection may make any number of requests a day.",
+  connectionToday: (tokens: string, tokenCap: string, requests: string, requestCap: string) =>
+    `Today: ${tokens} of ${tokenCap} tokens, ${requests} of ${requestCap} requests.`,
+  connectionNoCap: "no cap",
+  connectionCapReached: "A daily cap is reached. Requests start again at midnight.",
   connectionRemoveConfirm: (name: string, applet: string) =>
     `Remove ${name}? ${applet} can no longer use it, and its key is deleted from this device.`,
   sync: "Sync with your Mac",
@@ -249,7 +260,7 @@ export const copy = {
   pencilTest: "Open Pencil test",
   keyboard: "Keyboard and trackpad",
   keyboardHelp:
-    "Hold Command to see every shortcut. Command-T opens a tab, Command-W closes it, Command-L the address, Control-Tab the next tab, Shift-Command-L the sidebar. Tab moves between controls and Escape closes a panel. Secondary-click a tab for more.",
+    "Hold Command to see every shortcut. Command-T opens a tab, Command-W closes it, Command-L the address, Control-Tab the next tab, Shift-Command-L the sidebar. In an applet, Option-Command-B goes back to Zephium and Option-Command-T shows the spaces and applets. Tab moves between controls and Escape closes a panel. Secondary-click a tab for more.",
   keyboardTest: "Open keyboard and trackpad test",
   tabActions: (title: string) => `Actions for ${title}`,
   duplicateTab: "Duplicate tab",

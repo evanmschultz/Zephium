@@ -12,6 +12,9 @@
 //! credential header from the page, speaks https only, follows no redirect,
 //! and bounds every size and time. With `stream: true` the answer's body
 //! comes to the page in parts, as [`super::calls::STREAM_EVENT`] events.
+//!
+//! Each connection has a daily cap of tokens and of requests, set by the
+//! owner beside it in Settings and counted on this device ([`usage`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -30,6 +33,9 @@ use super::calls::{self, MAX_API_ANSWER};
 use super::link::{is_applet_name, Base};
 use super::net::{Closer, Limits, NetError, Parts, Request, Streaming, Transport};
 use crate::files;
+
+pub mod usage;
+pub use usage::{Caps, CapsChange, LocalClock, Meter, Usage};
 
 /// Most connections one applet has.
 pub const MAX_CONNECTIONS: usize = 8;
@@ -154,6 +160,8 @@ impl fmt::Debug for OutsideBase {
 pub struct Connection {
     pub name: String,
     pub base: OutsideBase,
+    /// Its daily caps.
+    pub caps: Caps,
 }
 
 /// A connection as Settings shows it: never the key.
@@ -162,6 +170,13 @@ pub struct Connection {
 pub struct ConnectionInfo {
     pub name: String,
     pub base: String,
+    /// Tokens a day; 0: no cap.
+    pub token_cap: u64,
+    /// Requests a day; 0: no cap.
+    pub request_cap: u64,
+    /// Today's use on this device, when the host read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 impl From<&Connection> for ConnectionInfo {
@@ -169,6 +184,19 @@ impl From<&Connection> for ConnectionInfo {
         Self {
             name: c.name.clone(),
             base: c.base.text(),
+            token_cap: c.caps.tokens,
+            request_cap: c.caps.requests,
+            usage: None,
+        }
+    }
+}
+
+impl ConnectionInfo {
+    /// The connection with today's use from `meter`.
+    pub fn with_usage(c: &Connection, meter: &Meter, clock: &dyn LocalClock) -> Self {
+        Self {
+            usage: Some(meter.usage(&c.name, c.caps, clock)),
+            ..Self::from(c)
         }
     }
 }
@@ -217,11 +245,26 @@ pub fn key_account(applet: &str, connection: &str) -> String {
     format!("{applet}/{connection}")
 }
 
+/// Fields a later build adds are skipped, so a file it wrote still reads
+/// here after a downgrade.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct KeptConnection {
     name: String,
     base: String,
+    /// Absent in a file written before caps: the defaults.
+    #[serde(default = "default_token_cap")]
+    token_cap: u64,
+    #[serde(default = "default_request_cap")]
+    request_cap: u64,
+}
+
+fn default_token_cap() -> u64 {
+    usage::DEFAULT_TOKEN_CAP
+}
+
+fn default_request_cap() -> u64 {
+    usage::DEFAULT_REQUEST_CAP
 }
 
 #[derive(Serialize, Deserialize)]
@@ -268,7 +311,12 @@ impl ConnectionFile {
                 if !is_connection_name(&k.name) {
                     return Err(unreadable());
                 }
-                Ok(Connection { name: k.name, base })
+                let caps = Caps::checked(k.token_cap, k.request_cap).map_err(|_| unreadable())?;
+                Ok(Connection {
+                    name: k.name,
+                    base,
+                    caps,
+                })
             })
             .collect()
     }
@@ -286,6 +334,8 @@ impl ConnectionFile {
                 .map(|c| KeptConnection {
                     name: c.name.clone(),
                     base: c.base.text(),
+                    token_cap: c.caps.tokens,
+                    request_cap: c.caps.requests,
                 })
                 .collect(),
         };
@@ -317,7 +367,8 @@ impl ConnectionFile {
 
     /// Adds connection `name` or changes its base and key. A new one needs
     /// a key; an existing one keeps its key when none is given, unless its
-    /// server changes. The key is kept before the list names it.
+    /// server changes. The key is kept before the list names it. A new one
+    /// gets the default caps; an existing one keeps its own.
     pub fn save_one(
         &self,
         applet: &str,
@@ -325,6 +376,20 @@ impl ConnectionFile {
         name: &str,
         base: &str,
         key: Option<&str>,
+    ) -> Result<Vec<Connection>, String> {
+        self.save_one_with_caps(applet, keys, name, base, key, CapsChange::default())
+    }
+
+    /// [`Self::save_one`], also setting the caps `caps` gives (0: no cap);
+    /// one not given stays as it was, or the default.
+    pub fn save_one_with_caps(
+        &self,
+        applet: &str,
+        keys: &dyn KeyStore,
+        name: &str,
+        base: &str,
+        key: Option<&str>,
+        caps: CapsChange,
     ) -> Result<Vec<Connection>, String> {
         if !is_connection_name(name) {
             return Err(
@@ -345,6 +410,7 @@ impl ConnectionFile {
                     return Err("enter the key again when the server changes".into());
                 }
                 list[at].base = base;
+                list[at].caps = caps.applied_to(list[at].caps)?;
             }
             None => {
                 if key.is_none() {
@@ -358,6 +424,7 @@ impl ConnectionFile {
                 list.push(Connection {
                     name: name.to_owned(),
                     base,
+                    caps: caps.applied_to(Caps::default())?,
                 });
             }
         }
@@ -445,6 +512,19 @@ pub fn delete_orphan_keys(
         }
     }
     first.map(|()| removed)
+}
+
+/// The launch sweep: removes the keys of applets no longer in `registry`.
+/// When the list of applets does not read, nothing is removed, since a
+/// damaged list would make every key look left behind.
+pub fn sweep_orphan_keys(
+    keys: &dyn KeyStore,
+    registry: &crate::registry::Registry,
+) -> Result<usize, String> {
+    let names = registry
+        .names()
+        .map_err(|error| format!("no key was removed: {error}"))?;
+    delete_orphan_keys(keys, |applet| names.iter().any(|name| name == applet))
 }
 
 /// What `connections.list()` answers: `[{name, host}]`, no key, no path.
@@ -574,6 +654,17 @@ pub fn send(
     key: &Key,
     request: &OutsideRequest,
 ) -> Result<Value, String> {
+    send_counted(transport, connection, key, request).map(|(answer, _)| answer)
+}
+
+/// [`send`], with the tokens the answer's body says it used
+/// ([`usage::tokens_in_body`]), when it says.
+pub fn send_counted(
+    transport: &dyn Transport,
+    connection: &Connection,
+    key: &Key,
+    request: &OutsideRequest,
+) -> Result<(Value, Option<u64>), String> {
     let limits = Limits {
         max_response_bytes: MAX_API_ANSWER,
         deadline: ANSWER_TIME,
@@ -585,13 +676,15 @@ pub fn send(
             limits,
         )
         .map_err(|e| outside_error(&e))?;
-    Ok(calls::answer_json(
+    let tokens = usage::tokens_in_body(&response.body);
+    let answer = calls::answer_json(
         response.status,
         &response.headers,
         response.body,
         request.binary,
         &ANSWER_HEADERS,
-    ))
+    );
+    Ok((answer, tokens))
 }
 
 /// Opens a streamed request: its head is read, its body comes in parts.
@@ -850,7 +943,7 @@ impl Streams {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::applet::net::Response;
+    use crate::net::Response;
     use std::sync::Mutex;
 
     /// Keys in memory, by account.
@@ -953,6 +1046,7 @@ pub(crate) mod tests {
         Connection {
             name: "openai".into(),
             base: OutsideBase::parse("https://api.openai.com/v1").unwrap(),
+            caps: Caps::default(),
         }
     }
 
@@ -1190,6 +1284,112 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read(dir.path().join(CONNECTIONS_FILE)).unwrap(),
             b"{ no"
+        );
+    }
+
+    #[test]
+    fn caps_are_kept_beside_the_connection_with_defaults_and_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = ConnectionFile::new(dir.path());
+        let keys = MemoryKeys::default();
+        let base = "https://api.openai.com/v1";
+        // A new one gets the defaults.
+        let list = file
+            .save_one("lara", &keys, "openai", base, Some(KEY))
+            .unwrap();
+        assert_eq!(list[0].caps, Caps::default());
+        // The owner sets one; the other stays; 0 is no cap.
+        let tokens_only = CapsChange {
+            tokens: Some(0),
+            requests: None,
+        };
+        let list = file
+            .save_one_with_caps("lara", &keys, "openai", base, None, tokens_only)
+            .unwrap();
+        assert_eq!(
+            list[0].caps,
+            Caps {
+                tokens: 0,
+                requests: usage::DEFAULT_REQUEST_CAP
+            }
+        );
+        // A plain save keeps them, and they read back after a relaunch.
+        file.save_one("lara", &keys, "openai", base, None).unwrap();
+        assert_eq!(
+            ConnectionFile::new(dir.path()).load().unwrap()[0]
+                .caps
+                .tokens,
+            0
+        );
+        let text = std::fs::read_to_string(dir.path().join(CONNECTIONS_FILE)).unwrap();
+        assert!(text.contains("\"tokenCap\": 0") && text.contains("\"requestCap\": 2000"));
+        // Too high is refused and nothing changes.
+        let huge = CapsChange {
+            tokens: None,
+            requests: Some(usage::MAX_REQUEST_CAP + 1),
+        };
+        assert!(file
+            .save_one_with_caps("lara", &keys, "openai", base, None, huge)
+            .unwrap_err()
+            .contains("request cap"));
+        assert!(file
+            .save_one_with_caps("lara", &keys, "new", base, Some(KEY), huge)
+            .is_err());
+        assert!(!keys.has("lara/new"));
+        assert_eq!(
+            file.load().unwrap()[0].caps.requests,
+            usage::DEFAULT_REQUEST_CAP
+        );
+        // Settings sees the caps, never the key.
+        let info = ConnectionInfo::from(&file.load().unwrap()[0]);
+        assert_eq!(
+            serde_json::to_value(&info).unwrap(),
+            json!({"name": "openai", "base": base, "tokenCap": 0, "requestCap": 2000})
+        );
+    }
+
+    #[test]
+    fn a_file_kept_before_caps_reads_with_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(CONNECTIONS_FILE),
+            br#"{"v":1,"connections":[{"name":"openai","base":"https://api.openai.com/v1"}]}"#,
+        )
+        .unwrap();
+        let list = ConnectionFile::new(dir.path()).load().unwrap();
+        assert_eq!(list, vec![openai()]);
+    }
+
+    #[test]
+    fn a_file_a_later_build_wrote_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(CONNECTIONS_FILE),
+            br#"{"v":1,"connections":[{"name":"openai","base":"https://api.openai.com/v1","somethingNew":true}]}"#,
+        )
+        .unwrap();
+        let list = ConnectionFile::new(dir.path()).load().unwrap();
+        assert_eq!(list, vec![openai()]);
+    }
+
+    #[test]
+    fn a_whole_answer_s_tokens_come_from_its_usage_object() {
+        let key = Key::parse(KEY).unwrap();
+        let req = request(json!({
+            "connection": "openai", "method": "POST", "path": "chat/completions", "body": "{}",
+        }))
+        .unwrap();
+        let body = br#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12}}"#;
+        let recorder = Recorder::new(200, "application/json", body);
+        let (answer, tokens) = send_counted(&recorder, &openai(), &key, &req).unwrap();
+        assert_eq!(tokens, Some(12));
+        // The page gets the body as it came.
+        assert_eq!(answer["body"], String::from_utf8_lossy(body).as_ref());
+        // No usage object: no tokens.
+        let recorder = Recorder::new(200, "application/json", br#"{"choices":[]}"#);
+        assert_eq!(
+            send_counted(&recorder, &openai(), &key, &req).unwrap().1,
+            None
         );
     }
 
@@ -1573,6 +1773,32 @@ pub(crate) mod tests {
             left,
             vec!["lara/openai".to_owned(), "not an account".to_owned()]
         );
+    }
+
+    #[test]
+    fn the_launch_sweep_keeps_every_key_when_the_applet_list_does_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::registry::Registry::new(dir.path());
+        let link = crate::link::tests::sample();
+        registry.pair(&link, 1).unwrap();
+        let keys = MemoryKeys::default();
+        for applet in [link.name.as_str(), "gone"] {
+            keys.put(applet, "openai", &Key::parse(KEY).unwrap())
+                .unwrap();
+        }
+        assert_eq!(sweep_orphan_keys(&keys, &registry), Ok(1));
+        assert!(keys.has(&key_account(&link.name, "openai")));
+        assert!(!keys.has("gone/openai"));
+        // A damaged list removes nothing.
+        keys.put("gone", "openai", &Key::parse(KEY).unwrap())
+            .unwrap();
+        let list = dir
+            .path()
+            .join(crate::registry::APPLETS_DIR)
+            .join("applets.json");
+        std::fs::write(list, b"{ not json").unwrap();
+        assert!(sweep_orphan_keys(&keys, &registry).is_err());
+        assert_eq!(keys.accounts().unwrap().len(), 2);
     }
 
     #[test]

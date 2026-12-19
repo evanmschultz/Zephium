@@ -38,12 +38,38 @@ pub struct Model {
     closed: Vec<ClosedTab>,
     /// What this device is ("iPhone", "iPad"), read once at launch.
     pub device: Option<String>,
+    /// Where leaving the applet in front goes: what was in front before the
+    /// first applet opened. Never written to disk.
+    return_to: Option<ReturnTo>,
+}
+
+/// What was in front before an applet took the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReturnTo {
+    Tab(String),
+    /// The start page: no tab was in front.
+    Start,
+}
+
+/// Where leaving the applet in front went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Leave {
+    /// No applet is in front; nothing changed.
+    NotInApplet,
+    /// The tab that was in front before is in front again.
+    Tab(String),
+    /// The start page shows again, as before the applet opened.
+    Start,
+    /// What was before is not known (a relaunch) or is gone: no tab is in
+    /// front, and the caller picks one.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
     UnknownTab,
     TooManyTabs,
+    NotAnApplet,
 }
 
 impl std::fmt::Display for ModelError {
@@ -51,6 +77,7 @@ impl std::fmt::Display for ModelError {
         f.write_str(match self {
             Self::UnknownTab => "unknown tab",
             Self::TooManyTabs => "too many tabs",
+            Self::NotAnApplet => "not an applet",
         })
     }
 }
@@ -214,6 +241,7 @@ impl Model {
             .position(|t| t.id == id)
             .ok_or(ModelError::UnknownTab)?;
         let tab = self.tabs.remove(index);
+        let was_applet = crate::applet::is_applet_url(&tab.url);
         if tab.url != NEW_TAB_URL {
             if self.closed.len() >= MAX_CLOSED {
                 self.closed.remove(0);
@@ -226,13 +254,108 @@ impl Model {
             });
         }
         if self.active_id.as_deref() == Some(id) {
-            let next = self
-                .tabs
-                .get(index)
-                .or_else(|| index.checked_sub(1).and_then(|i| self.tabs.get(i)));
-            self.active_id = next.map(|t| t.id.clone());
+            // A closed applet goes back to what was before it; any other
+            // tab's neighbour comes forward, never an applet.
+            let back = if was_applet {
+                self.return_target()
+            } else {
+                None
+            };
+            self.active_id = match back {
+                Some(ReturnTo::Tab(id)) => Some(id),
+                Some(ReturnTo::Start) => None,
+                None => self.browsing_neighbour(index),
+            };
         }
         Ok(())
+    }
+
+    /// The tab nearest `index` that is not an applet: right, then left.
+    fn browsing_neighbour(&self, index: usize) -> Option<String> {
+        let browsing = |t: &&Tab| !crate::applet::is_applet_url(&t.url);
+        self.tabs
+            .iter()
+            .skip(index)
+            .find(browsing)
+            .or_else(|| self.tabs.iter().take(index).rev().find(browsing))
+            .map(|t| t.id.clone())
+    }
+
+    /// Whether tab `id` shows an applet.
+    pub fn is_applet_tab(&self, id: &str) -> bool {
+        self.tab(id)
+            .is_some_and(|t| crate::applet::is_applet_url(&t.url))
+    }
+
+    /// Whether the tab in front shows an applet.
+    pub fn applet_in_front(&self) -> bool {
+        self.active_id().is_some_and(|id| self.is_applet_tab(id))
+    }
+
+    /// The tab that shows applet `name`; one applet has one tab.
+    pub fn applet_tab(&self, name: &str) -> Option<&str> {
+        self.tabs
+            .iter()
+            .find(|t| crate::applet::applet_name_of(&t.url).as_deref() == Some(name))
+            .map(|t| t.id.as_str())
+    }
+
+    /// Brings applet `name` to the front: its tab when it has one, else a
+    /// new one, kept after every other tab. What was in front before is
+    /// remembered for [`Self::leave_applet`]; going from one applet to
+    /// another keeps what was before the first.
+    pub fn open_applet(&mut self, name: &str) -> Result<String, ModelError> {
+        let url = format!("{}://{name}/", crate::applet::APPLET_SCHEME);
+        if crate::applet::applet_name_of(&url).as_deref() != Some(name) {
+            return Err(ModelError::NotAnApplet);
+        }
+        let id = match self.applet_tab(name) {
+            Some(id) => id.to_owned(),
+            None => self.insert(self.tabs.len(), &url, String::new(), false)?,
+        };
+        if !self.applet_in_front() {
+            self.return_to = Some(match self.active_id.take() {
+                Some(before) => ReturnTo::Tab(before),
+                None => ReturnTo::Start,
+            });
+        }
+        self.active_id = Some(id.clone());
+        Ok(id)
+    }
+
+    /// What leaving an applet goes back to, when it is still there.
+    fn return_target(&self) -> Option<ReturnTo> {
+        match self.return_to.as_ref()? {
+            ReturnTo::Tab(id) if self.tab(id).is_some() && !self.is_applet_tab(id) => {
+                Some(ReturnTo::Tab(id.clone()))
+            }
+            ReturnTo::Tab(_) => None,
+            ReturnTo::Start => Some(ReturnTo::Start),
+        }
+    }
+
+    /// Leaves the applet in front for what was in front before it. The
+    /// applet's tab stays open, so its page keeps its state.
+    pub fn leave_applet(&mut self) -> Leave {
+        if !self.applet_in_front() {
+            return Leave::NotInApplet;
+        }
+        let target = self.return_target();
+        self.return_to = None;
+        match target {
+            Some(ReturnTo::Tab(id)) => {
+                self.active_id = Some(id.clone());
+                Leave::Tab(id)
+            }
+            Some(ReturnTo::Start) => {
+                self.active_id = None;
+                Leave::Start
+            }
+            None => {
+                self.active_id = None;
+                Leave::Unknown
+            }
+        }
     }
 
     /// Leaves no tab in front, so the start page shows: a space with no
@@ -318,6 +441,12 @@ impl Model {
             if tab.url.len() > MAX_SAVED_TEXT
                 || tab.title.len() > MAX_SAVED_TEXT
                 || !restorable(&tab.url)
+            {
+                continue;
+            }
+            // One applet has one tab.
+            if crate::applet::applet_name_of(&tab.url)
+                .is_some_and(|name| self.applet_tab(&name).is_some())
             {
                 continue;
             }
@@ -643,6 +772,135 @@ mod tests {
         assert_eq!(model.id_at(0), Some(a.as_str()));
         assert_eq!(model.id_at(1), Some(b.as_str()));
         assert_eq!(model.id_at(2), None);
+    }
+
+    const LARA: &str = "applet://lara/";
+
+    #[test]
+    fn an_applet_has_one_tab_reused_on_open() {
+        let mut model = Model::default();
+        let a = model.open("https://a.test/", false).unwrap();
+        let b = model.open("https://b.test/", false).unwrap();
+        model.activate(&a).unwrap();
+        let lara = model.open_applet("lara").unwrap();
+        // Kept after every other tab, not beside the one in front.
+        assert_eq!(ids(&model), [a.as_str(), b.as_str(), lara.as_str()]);
+        assert_eq!(model.tab(&lara).unwrap().url, LARA);
+        assert!(model.applet_in_front());
+        assert_eq!(model.leave_applet(), Leave::Tab(a.clone()));
+        model.activate(&b).unwrap();
+        assert_eq!(model.open_applet("lara").unwrap(), lara, "the same tab");
+        assert_eq!(model.tab_count(), 3);
+        assert_eq!(model.applet_tab("lara"), Some(lara.as_str()));
+        assert_eq!(model.applet_tab("other"), None);
+        assert_eq!(
+            model.open_applet("Not An Applet"),
+            Err(ModelError::NotAnApplet)
+        );
+        assert_eq!(model.open_applet("lara/x"), Err(ModelError::NotAnApplet));
+    }
+
+    #[test]
+    fn leave_applet_cases() {
+        // (name, what is in front before: None the start page, open a second
+        // applet first, close the tab before leaving, expected)
+        enum Before {
+            Tab,
+            Start,
+        }
+        let cases = [
+            ("back to the tab", Before::Tab, false, false, "tab"),
+            (
+                "back to the start page",
+                Before::Start,
+                false,
+                false,
+                "start",
+            ),
+            (
+                "applet to applet keeps the first place",
+                Before::Tab,
+                true,
+                false,
+                "tab",
+            ),
+            (
+                "the tab before was closed",
+                Before::Tab,
+                false,
+                true,
+                "unknown",
+            ),
+        ];
+        for (name, before, second, close, expected) in cases {
+            let mut model = Model::default();
+            let a = model.open("https://a.test/", false).unwrap();
+            if matches!(before, Before::Start) {
+                model.deactivate();
+            }
+            model.open_applet("lara").unwrap();
+            if second {
+                model.open_applet("notes").unwrap();
+            }
+            if close {
+                model.close(&a).unwrap();
+            }
+            let got = model.leave_applet();
+            let want = match expected {
+                "tab" => Leave::Tab(a.clone()),
+                "start" => Leave::Start,
+                _ => Leave::Unknown,
+            };
+            assert_eq!(got, want, "{name}");
+            assert!(!model.applet_in_front(), "{name}");
+            // The applet tabs stay open.
+            assert!(model.applet_tab("lara").is_some(), "{name}");
+            assert_eq!(model.leave_applet(), Leave::NotInApplet, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_applet_restored_at_launch_has_no_place_to_return_to() {
+        let mut model = Model::default();
+        model.restore(SavedTabs {
+            tabs: ["https://a.test/", LARA, LARA, "applet://notes/"]
+                .into_iter()
+                .map(|url| SavedTab {
+                    url: url.into(),
+                    title: String::new(),
+                })
+                .collect(),
+            active: Some(1),
+        });
+        let urls: Vec<&str> = model.tabs.iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            ["https://a.test/", LARA, "applet://notes/"],
+            "one tab each"
+        );
+        assert!(model.applet_in_front());
+        assert_eq!(model.leave_applet(), Leave::Unknown);
+        assert_eq!(model.active_id(), None);
+    }
+
+    #[test]
+    fn closing_tabs_never_brings_an_applet_forward() {
+        let mut model = Model::default();
+        let a = model.open("https://a.test/", false).unwrap();
+        let b = model.open("https://b.test/", false).unwrap();
+        let lara = model.open_applet("lara").unwrap();
+        // Closing the applet goes back to what was before it.
+        model.close(&lara).unwrap();
+        assert_eq!(model.active_id(), Some(b.as_str()));
+        model.open_applet("lara").unwrap();
+        model.activate(&b).unwrap();
+        // The last web tab closes: its left neighbour comes forward, not
+        // the applet on its right.
+        model.close(&b).unwrap();
+        assert_eq!(model.active_id(), Some(a.as_str()));
+        model.close(&a).unwrap();
+        assert_eq!(model.active_id(), None, "only the applet is left");
+        assert_eq!(model.tab_count(), 1);
     }
 
     #[test]

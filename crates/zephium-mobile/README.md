@@ -78,8 +78,8 @@ Settings › Page layout: **Whole screen** (the default) or **Standard**.
 - Standard: the bars stay and the page view is resized to the room they
   leave, the iPad sidebar too (`src/layout.rs`).
 - Whole screen: the page view fills the window, the status bar hides and the
-  home indicator fades. A small round button with the hamburger symbol
-  floats over the page, at first in the middle of the right edge
+  home indicator fades. A small round button with the browsing symbol
+  (`nav_button::BROWSING_GLYPH`) floats over the page, at first in the middle of the right edge
   (`src/app/page_host.rs`, its places and fade in `src/nav_button.rs`). Tap it to show the bars over the page, tap it again
   or tap or scroll the page to put them away; the page is never resized, so
   a drawing canvas keeps its size. Drag it: it settles at the nearest corner
@@ -94,6 +94,16 @@ Settings › Page layout: **Whole screen** (the default) or **Standard**.
   them and opens the address field. Both work while a page or the chrome
   has focus. VoiceOver names the button "Show navigation" or "Hide
   navigation"; Space or Return presses it when it has the keyboard focus.
+- Applets: an applet has one tab, reused each time it opens, in no space:
+  it is left out of the spaces' tab lists, the tab grid and its count, and
+  the switcher lists it under Applets, after the spaces. While an applet is
+  in front it fills the window whatever the page layout is, the bars never
+  show, and the button is the Back button (`chevron.backward`, "Back to
+  Zephium"): a press goes back to what was in front before the applet. A
+  long press, VoiceOver's "Show spaces and applets" action and
+  Option-Command-T open the tab grid with the switcher; Option-Command-B
+  leaves the applet (the Mac's Back to Browser takes the same keys). A hidden applet's view is never dropped, so it is as
+  it was left.
 - A sheet that leaves part of the page free (the phone's menu, every iPad
   panel) keeps the page visible around it, dimmed; a tap there closes the
   sheet.
@@ -126,7 +136,8 @@ reach the page or the field.
 | Control-Tab, Control-Shift-Tab, Shift-Command-] and [ | Next and previous tab |
 | Command-1 to 8, Command-9 | That tab, the last tab |
 | Shift-Command-L | Show or hide the sidebar (the tabs on a phone) |
-| Option-Command-T | Show or hide the navigation |
+| Option-Command-T | Show or hide the navigation (in an applet: the switcher) |
+| Option-Command-B | Back to Zephium, out of the applet in front (only then) |
 | Shift-Command-\\ | Show all tabs |
 | Command-Y | History |
 | Command-comma | Settings |

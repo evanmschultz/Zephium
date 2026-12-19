@@ -123,6 +123,9 @@ pub struct Placement {
     pub button: bool,
     /// The bars show (in the whole-screen layout, over the page).
     pub navigation: bool,
+    /// An applet fills the window and the floating button takes the person
+    /// back to Zephium.
+    pub back: bool,
 }
 
 /// Largest inset accepted, in points; bigger than any iPad screen.
@@ -226,7 +229,35 @@ impl Layout {
             dimmed: cover.is_some(),
             button: whole && cover.is_none(),
             navigation: !bare,
+            back: false,
         })
+    }
+
+    /// The layout an applet in front gets: the bare whole screen whatever
+    /// the page-layout setting says, with no bars. An open sheet still
+    /// hides the applet, or cuts its panel out of it.
+    pub fn for_applet(self) -> Self {
+        Self {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+            whole: true,
+            navigation: false,
+            ..self
+        }
+    }
+
+    /// Where an applet in front goes: see [`Self::for_applet`]. Its button
+    /// is the Back button.
+    pub fn applet_placement(self, window_width: f64, window_height: f64) -> Option<Placement> {
+        self.for_applet()
+            .placement(window_width, window_height)
+            .map(|placed| Placement {
+                back: placed.button,
+                navigation: false,
+                ..placed
+            })
     }
 }
 
@@ -521,6 +552,76 @@ mod tests {
         }
         .placement(PHONE.0, PHONE.1);
         assert_eq!(placed, None);
+    }
+
+    #[test]
+    fn an_applet_takes_the_bare_whole_screen_in_either_layout() {
+        // (name, layout the chrome reported, expected frame, visible, button)
+        let standard = Layout {
+            top: 62.0,
+            bottom: 90.0,
+            navigation: true,
+            ..Layout::default()
+        };
+        let whole_with_bars = Layout {
+            whole: true,
+            ..standard
+        };
+        let pad_sidebar = Layout {
+            top: 24.0,
+            left: 320.0,
+            navigation: true,
+            ..Layout::default()
+        };
+        let cases = [
+            ("standard", standard, PHONE),
+            ("whole with bars shown", whole_with_bars, PHONE),
+            ("ipad sidebar", pad_sidebar, PAD),
+            ("ipad split view, narrow", pad_sidebar, (375.0, 834.0)),
+        ];
+        for (name, reported, (w, h)) in cases {
+            let placed = reported.applet_placement(w, h).unwrap();
+            assert_eq!(placed.frame, rect(0.0, 0.0, w, h), "{name}");
+            assert_eq!(placed.visible, None, "{name}");
+            assert!(
+                placed.touches && !placed.dimmed && !placed.navigation,
+                "{name}"
+            );
+            assert!(placed.button && placed.back, "{name}: the Back button");
+            assert!(placed.takes_touch(1.0, 1.0), "{name}");
+            assert!(placed.takes_touch(w - 1.0, h - 1.0), "{name}");
+        }
+        // A web page never gets the Back button.
+        assert!(!whole_with_bars.placement(PHONE.0, PHONE.1).unwrap().back);
+    }
+
+    #[test]
+    fn a_sheet_still_hides_or_cuts_an_applet() {
+        let full = Layout {
+            overlay: true,
+            navigation: true,
+            ..Layout::default()
+        };
+        assert_eq!(full.applet_placement(PHONE.0, PHONE.1), None);
+        let panel = Layout {
+            top: 24.0,
+            left: 320.0,
+            navigation: true,
+            cover: Some(Cover {
+                x: 400.0,
+                y: 48.0,
+                width: 560.0,
+                height: 500.0,
+            }),
+            ..Layout::default()
+        };
+        let placed = panel.applet_placement(PAD.0, PAD.1).unwrap();
+        assert_eq!(placed.frame, rect(0.0, 0.0, PAD.0, PAD.1));
+        assert!(placed.dimmed && !placed.touches && !placed.button && !placed.back);
+        // The bars never show: the page shows all around the panel.
+        assert!(!placed.navigation);
+        assert_eq!(placed.visible.as_ref().map(Vec::len), Some(4));
+        assert!(!placed.takes_touch(100.0, 400.0), "a tap closes the panel");
     }
 
     #[test]

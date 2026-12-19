@@ -1,5 +1,7 @@
 //! The floating navigation button of the whole-screen page layout: where it
-//! may sit, which of its places a drag ends nearest, and when it fades.
+//! may sit, which of its places a drag ends nearest, when it fades, and what
+//! it shows and says. While an applet fills the screen it is the Back
+//! button, which goes back to Zephium.
 //!
 //! The button rests at one of eight places: the corners and the middles of
 //! the edges of the area it floats over. The place, not a point, is kept,
@@ -237,9 +239,32 @@ pub fn faded(pencil_down: bool, hover: Option<(f64, f64)>, center: (f64, f64)) -
         })
 }
 
+/// The SF Symbol the button shows while a web page is in front: it shows
+/// or hides the bars. The one place its name is kept.
+pub const BROWSING_GLYPH: &str = "line.3.horizontal";
+/// The SF Symbol of the Back button, while an applet fills the screen.
+pub const BACK_GLYPH: &str = "chevron.backward";
+/// What VoiceOver says the Back button is.
+pub const BACK_LABEL: &str = "Back to Zephium";
+/// The VoiceOver action that opens the switcher from the Back button, as a
+/// long press does.
+pub const SWITCHER_ACTION: &str = "Show spaces and applets";
+
+/// The SF Symbol the button shows: the Back button's when an applet is in
+/// front.
+pub fn glyph(back: bool) -> &'static str {
+    if back {
+        BACK_GLYPH
+    } else {
+        BROWSING_GLYPH
+    }
+}
+
 /// What VoiceOver says the button is.
-pub fn label(navigation_shown: bool) -> &'static str {
-    if navigation_shown {
+pub fn label(navigation_shown: bool, back: bool) -> &'static str {
+    if back {
+        BACK_LABEL
+    } else if navigation_shown {
         "Hide navigation"
     } else {
         "Show navigation"
@@ -450,7 +475,17 @@ mod tests {
 
     #[test]
     fn labels() {
-        assert_eq!(label(false), "Show navigation");
-        assert_eq!(label(true), "Hide navigation");
+        // (navigation shown, an applet in front, spoken label, SF Symbol)
+        let cases = [
+            (false, false, "Show navigation", "line.3.horizontal"),
+            (true, false, "Hide navigation", "line.3.horizontal"),
+            (false, true, "Back to Zephium", "chevron.backward"),
+            (true, true, "Back to Zephium", "chevron.backward"),
+        ];
+        for (shown, back, spoken, symbol) in cases {
+            assert_eq!(label(shown, back), spoken, "{shown} {back}");
+            assert_eq!(glyph(back), symbol, "{shown} {back}");
+        }
+        assert_eq!(BROWSING_GLYPH, "line.3.horizontal");
     }
 }

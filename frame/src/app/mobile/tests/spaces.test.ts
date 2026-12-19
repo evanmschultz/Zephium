@@ -3,7 +3,15 @@ import { MobileController } from "../controller.svelte";
 import { copy } from "../copy";
 import type { DeleteWarning, DeviceTabs, LibraryState } from "../ipc";
 import { createMockTransport } from "../mock";
-import { asksToConfirm, deleteWording, remoteTabsIn, sameLook } from "../model/spaces";
+import {
+  asksToConfirm,
+  browsingTabs,
+  deleteWording,
+  openTabsInSpace,
+  remoteTabsIn,
+  sameLook,
+  tabsInSpace,
+} from "../model/spaces";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -33,6 +41,31 @@ const library = (spaces: string[]): LibraryState => ({
 });
 
 describe("spaces in the controller", () => {
+  it("leaves an applet's tab out of every space and count", () => {
+    const tab = (id: string, url: string) => ({
+      id,
+      url,
+      title: id,
+      loading: false,
+      progress: 1,
+      canGoBack: false,
+      canGoForward: false,
+      private: false,
+    });
+    const tabs = [
+      tab("t1", "https://a.test/"),
+      tab("t2", "applet://lara/"),
+      tab("t3", "https://b.test/"),
+    ];
+    const spaces = library(["work", "home"]);
+    // Native puts an applet in no space; a tab with no space shows in the space shown.
+    spaces.tabSpaces = { t1: "work", t3: "home" };
+    expect(tabsInSpace(tabs, spaces, "work").map((each) => each.id)).toEqual(["t1"]);
+    expect(tabsInSpace(tabs, spaces, null).map((each) => each.id)).toEqual(["t1", "t3"]);
+    expect(openTabsInSpace(tabs, spaces, "home").map((each) => each.id)).toEqual(["t3"]);
+    expect(browsingTabs(tabs)).toHaveLength(2);
+  });
+
   it("reads the spaces at start and draws the space shown's tabs", async () => {
     const { app } = await started({ paired: true });
     expect(app.currentSpace?.name).toBe("Work");

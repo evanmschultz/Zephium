@@ -13,10 +13,11 @@
 //! - `request({method, path, headers?, body? | bodyBase64?, binary?})` →
 //!   `{status, headers, body, bodyBase64?}`, only to the applet's own server,
 //!   only under `/api/`, signed with the device key as sync requests are;
-//! - `connections.list()`, `connections.request({...})` and
-//!   `connections.cancel(streamId)`: the outside AI connections the owner set
-//!   up for this applet (see [`super::connections`]), with streamed answers
-//!   as the DOM event `applet-stream`.
+//! - `connections.list()`, `connections.request({...})`,
+//!   `connections.cancel(streamId)` and `connections.usage(name)`: the
+//!   outside AI connections the owner set up for this applet (see
+//!   [`super::connections`]), with streamed answers as the DOM event
+//!   `applet-stream`, and each one's daily caps.
 //!
 //! `BRIDGE.md` beside this file is the page-facing contract.
 //!
@@ -110,6 +111,10 @@ pub enum Call {
     ConnectionsCancel {
         stream: u64,
     },
+    /// `connections.usage(name)`: today's use and the caps.
+    ConnectionsUsage {
+        connection: String,
+    },
 }
 
 /// A request to the applet's own server.
@@ -167,6 +172,12 @@ struct HashArgs {
 #[serde(deny_unknown_fields)]
 struct KeyArgs {
     key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageArgs {
+    connection: String,
 }
 
 #[derive(Deserialize)]
@@ -403,6 +414,15 @@ pub fn parse(text: &str) -> Result<(CallId, Result<Call, String>), Dropped> {
             "connections.cancel" => Call::ConnectionsCancel {
                 stream: args::<CancelArgs>(envelope.args)?.stream_id,
             },
+            "connections.usage" => {
+                let connection = args::<UsageArgs>(envelope.args)?.connection;
+                if !connections::is_connection_name(&connection) {
+                    return Err(
+                        "connections.usage: connection must be the name of a connection".into(),
+                    );
+                }
+                Call::ConnectionsUsage { connection }
+            }
             _ => {
                 return Err(format!(
                     "{} is not a host call",
@@ -657,7 +677,7 @@ delete: (key) => call('kv.delete', {{ key }}) }}), \
 sync: Object.freeze({{ status: () => call('sync.status'), now: () => call('sync.now') }}), \
 request: async (r) => call('request', await wireRequest(r)), \
 connections: Object.freeze({{ list: () => call('connections.list'), request: async (r) => call('connections.request', await wireRequest(r)), \
-cancel: (streamId) => call('connections.cancel', {{ streamId }}) }}) }}; \
+cancel: (streamId) => call('connections.cancel', {{ streamId }}), usage: (connection) => call('connections.usage', {{ connection }}) }}) }}; \
 Object.defineProperty(window, '{DOOR_SLOT}', {{ value: Object.freeze(door), writable: false, enumerable: false, configurable: true }}); \
 }} catch (_) {{}} }})();"
     )
@@ -772,6 +792,12 @@ mod tests {
                 r#"{"doc":"0123456789abcdef0123456789abcdef","id":13,"op":"connections.cancel","args":{"streamId":4}}"#,
                 Call::ConnectionsCancel { stream: 4 },
             ),
+            (
+                r#"{"doc":"0123456789abcdef0123456789abcdef","id":14,"op":"connections.usage","args":{"connection":"openai"}}"#,
+                Call::ConnectionsUsage {
+                    connection: "openai".into(),
+                },
+            ),
         ];
         for (text, want) in cases {
             assert_eq!(call(text), Ok(want), "{text}");
@@ -816,6 +842,9 @@ mod tests {
             r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"request","args":{"method":"POST","path":"/api/x","bodyBase64":"*"}}"#,
             r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"connections.list","args":{"x":1}}"#,
             r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"connections.cancel","args":{"streamId":-1}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"connections.usage"}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"connections.usage","args":{"connection":"OpenAI"}}"#,
+            r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"connections.usage","args":{"connection":"openai","x":1}}"#,
             r#"{"doc":"0123456789abcdef0123456789abcdef","id":1,"op":"connections.request","args":{"connection":"openai","method":"GET","path":"models","headers":{"authorization":"Bearer x"}}}"#,
         ];
         for text in refused {
@@ -951,8 +980,8 @@ mod tests {
 
     #[test]
     fn a_request_reaches_only_the_applet_server_and_follows_no_redirect() {
-        let server = crate::applet::fake_server::FakeServer::new();
-        let link = crate::applet::link::tests::sample();
+        let server = crate::fake_server::FakeServer::new();
+        let link = crate::link::tests::sample();
         let request = ApiRequest {
             method: "POST".into(),
             path: "/api/pages".into(),
@@ -978,8 +1007,8 @@ mod tests {
 
     #[test]
     fn a_text_answer_stays_text_and_any_other_comes_as_base64() {
-        use crate::applet::connections::tests::Recorder;
-        let link = crate::applet::link::tests::sample();
+        use crate::connections::tests::Recorder;
+        let link = crate::link::tests::sample();
         let clock = Fixed(1_700_000_000_000);
         let text = Recorder::new(200, "application/json", br#"{"pages":[]}"#);
         let answer = send_api(&link, &text, &clock, &api("GET", "/api/pages", b"", false)).unwrap();
@@ -1006,9 +1035,9 @@ mod tests {
 
     #[test]
     fn a_request_is_signed_as_sync_requests_are() {
-        use crate::applet::connections::tests::Recorder;
+        use crate::connections::tests::Recorder;
         use zephium_sync::auth;
-        let link = crate::applet::link::tests::sample();
+        let link = crate::link::tests::sample();
         let recorder = Recorder::new(200, "application/json", b"{}");
         let body = [0u8, 1, 2, 255];
         send_api(
@@ -1114,5 +1143,6 @@ mod tests {
         assert!(script.contains("o.bodyBase64 = b64(await bytesOf(r.body)); delete o.body;"));
         assert!(script.contains("call('connections.request', await wireRequest(r))"));
         assert!(script.contains("call('connections.cancel', { streamId })"));
+        assert!(script.contains("usage: (connection) => call('connections.usage', { connection })"));
     }
 }

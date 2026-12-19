@@ -301,8 +301,8 @@ pub fn offline_page(name: &str, why: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::applet::fake_server::FakeServer;
-    use crate::applet::link::tests::sample;
+    use crate::fake_server::FakeServer;
+    use crate::link::tests::sample;
 
     #[test]
     fn the_first_fetch_puts_a_whole_verified_version_in_place() {
@@ -408,10 +408,10 @@ pub(crate) mod tests {
     #[test]
     fn a_manifest_naming_a_folder_above_the_copy_never_touches_the_notes() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = crate::applet::registry::Registry::new(dir.path())
+        let paths = crate::registry::Registry::new(dir.path())
             .paths("lara")
             .unwrap();
-        let mut store = crate::applet::store::Store::open(&paths).unwrap();
+        let mut store = crate::store::Store::open(&paths).unwrap();
         store
             .append(
                 "dev",
@@ -438,7 +438,7 @@ pub(crate) mod tests {
         assert!(paths.database().is_file());
         assert!(paths.blobs().is_dir());
         drop(store);
-        let store = crate::applet::store::Store::open(&paths).unwrap();
+        let store = crate::store::Store::open(&paths).unwrap();
         assert_eq!(store.since(0, 10, usize::MAX).unwrap().entries.len(), 1);
         assert_eq!(store.status().unwrap().pending_blobs, 1);
     }

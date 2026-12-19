@@ -10,10 +10,11 @@
 
   const spaces = $derived(app.library.spaces);
   const current = $derived(app.currentSpace);
-  let strip: HTMLElement | undefined = $state();
+  const applets = $derived(app.applets);
 
-  /** Left and Right, Home and End move between the spaces. */
+  /** Left and Right, Home and End move between the buttons of one strip: the spaces, or the applets. */
   function keydown(event: KeyboardEvent) {
+    const strip = (event.currentTarget as HTMLElement).closest("ul");
     const buttons = [...(strip?.querySelectorAll<HTMLElement>("button") ?? [])];
     const index = buttons.indexOf(event.target as HTMLElement);
     if (index < 0) return;
@@ -44,7 +45,7 @@
     </div>
   {/if}
   <nav aria-label={copy.spaces}>
-    <ul class="strip" bind:this={strip}>
+    <ul class="strip">
       {#each spaces as space (space.id)}
         <li>
           <button
@@ -75,6 +76,29 @@
       </li>
     </ul>
   </nav>
+  <!-- The applets sit beside the spaces: each takes the whole screen. -->
+  {#if applets.length > 0}
+    <nav aria-label={copy.applets}>
+      <ul class="strip">
+        {#each applets as applet (applet.name)}
+          <li>
+            <button
+              type="button"
+              class="space"
+              data-current={applet.name === app.frontApplet}
+              aria-label={applet.name}
+              aria-current={applet.name === app.frontApplet ? "true" : undefined}
+              title={applet.name}
+              onclick={() => void app.openApplet(applet.name)}
+              onkeydown={keydown}
+            >
+              <SpaceMark space={{ name: applet.name, look: {} }} size={18} />
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </nav>
+  {/if}
 </div>
 
 <style>

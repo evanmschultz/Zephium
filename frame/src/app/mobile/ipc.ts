@@ -260,6 +260,24 @@ export type ConnectionInfo = {
   name: string;
   /** The https address and path prefix, such as https://api.openai.com/v1. */
   base: string;
+  /** Tokens a day; 0: no cap. */
+  tokenCap: number;
+  /** Requests a day; 0: no cap. */
+  requestCap: number;
+  /** Today's use on this device. */
+  usage?: ConnectionUsage;
+};
+
+/** One connection's use today on this device, against its caps. */
+export type ConnectionUsage = {
+  tokensToday: number;
+  requestsToday: number;
+  /** 0: no cap. */
+  tokenCap: number;
+  /** 0: no cap. */
+  requestCap: number;
+  /** Epoch ms of the next local midnight, when both counts go back to 0. */
+  resetsAt: number;
 };
 
 /** A rect in CSS px from the window's top left. */
@@ -328,15 +346,23 @@ type Commands = {
   /** Checks a pasted applet pairing link; native then asks the person to confirm. */
   applet_pair: [{ link: string }, void];
   applet_sync_now: [{ name: string }, AppletInfo];
-  /** Opens the applet in a new tab; returns its id. */
+  /** Brings the applet to the front over the whole screen: its tab, else a new one; returns its id. */
   applet_open: [{ name: string }, string];
   /** Removes the applet and every note it kept on this device. */
   applet_remove: [{ name: string }, void];
   /** The applet's outside AI connections; never a key. */
   applet_connections_list: [{ name: string }, ConnectionInfo[]];
-  /** Adds or changes a connection; a null key keeps the present one. */
+  /** Adds or changes a connection; a null key keeps the present one, and a
+   *  cap left out (a day; 0: no cap) keeps the present one or the default. */
   applet_connection_save: [
-    { applet: string; name: string; base: string; key: string | null },
+    {
+      applet: string;
+      name: string;
+      base: string;
+      key: string | null;
+      tokenCap?: number;
+      requestCap?: number;
+    },
     ConnectionInfo[],
   ];
   /** Removes a connection and its key. */
@@ -374,6 +400,9 @@ export type ChromeCommand =
 /** The native event that carries a {@link ChromeCommand}. */
 const COMMAND_EVENT = "mobile://command";
 
+/** The native event that carries the whole applet list after a pairing or a removal. */
+const APPLETS_EVENT = "mobile://applets";
+
 /** How the chrome reaches native; a test or the browser preview supplies its own. */
 export type Transport = {
   invoke<C extends Command>(command: C, args: Args<C>): Promise<Reply<C>>;
@@ -385,6 +414,8 @@ export type Transport = {
   onNotice(handler: (message: string) => void): Promise<() => void>;
   /** Native's requests, such as Command-L or Command-T pressed. */
   onCommand(handler: (command: ChromeCommand) => void): Promise<() => void>;
+  /** The paired applets, after a pairing or a removal. */
+  onApplets(handler: (applets: AppletInfo[]) => void): Promise<() => void>;
 };
 
 export function tauriTransport(): Transport {
@@ -394,5 +425,6 @@ export function tauriTransport(): Transport {
     onLibrary: (handler) => listen<LibraryState>(LIBRARY_EVENT, (event) => handler(event.payload)),
     onNotice: (handler) => listen<string>(NOTICE_EVENT, (event) => handler(event.payload)),
     onCommand: (handler) => listen<ChromeCommand>(COMMAND_EVENT, (event) => handler(event.payload)),
+    onApplets: (handler) => listen<AppletInfo[]>(APPLETS_EVENT, (event) => handler(event.payload)),
   };
 }

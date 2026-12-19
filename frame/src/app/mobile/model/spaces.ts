@@ -22,6 +22,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { IconSvgElement } from "@hugeicons/svelte";
 import { copy } from "../copy";
+import { isAppletUrl } from "./applets";
 import type {
   DeleteWarning,
   DeviceTabs,
@@ -96,14 +97,20 @@ export function spaceOfTab(library: LibraryState, id: string): string | null {
   return library.tabSpaces[id] ?? library.currentSpaceId;
 }
 
-/** This device's tabs in a space, in order; every tab while there is no space. */
+/** This device's tabs that browse: every tab but the applets', which sit beside the spaces. */
+export function browsingTabs(tabs: readonly Tab[]): Tab[] {
+  return tabs.filter((tab) => !isAppletUrl(tab.url));
+}
+
+/** This device's tabs in a space, in order; every tab while there is no space. Never an applet's. */
 export function tabsInSpace(
   tabs: readonly Tab[],
   library: LibraryState,
   space: string | null,
 ): Tab[] {
-  if (space === null) return [...tabs];
-  return tabs.filter((tab) => spaceOfTab(library, tab.id) === space);
+  const browsing = browsingTabs(tabs);
+  if (space === null) return browsing;
+  return browsing.filter((tab) => spaceOfTab(library, tab.id) === space);
 }
 
 /** A space's tabs that show as tabs: not those its Essentials and kept pages show. */

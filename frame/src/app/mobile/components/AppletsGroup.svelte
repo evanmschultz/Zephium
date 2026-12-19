@@ -86,12 +86,7 @@
   }
 
   async function open(name: string): Promise<void> {
-    app.close();
-    try {
-      await transport.invoke("applet_open", { name });
-    } catch {
-      app.say(copy.failed);
-    }
+    await app.openApplet(name);
   }
 
   async function remove(name: string): Promise<void> {

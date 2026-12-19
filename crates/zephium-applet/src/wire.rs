@@ -320,7 +320,7 @@ pub fn read_answer(link: &AppletLink, target: &str, response: &Response, now_s: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::applet::link::tests::sample;
+    use crate::link::tests::sample;
     use serde_json::json;
 
     pub(crate) fn entry(seq: u64) -> Entry {
@@ -406,7 +406,7 @@ mod tests {
                 "{value}"
             );
         }
-        let hash = crate::applet::sha256_hex(b"x");
+        let hash = crate::sha256_hex(b"x");
         assert_eq!(
             read_missing_reply(format!(r#"{{"v":1,"missing":["{hash}"]}}"#).as_bytes()).unwrap(),
             std::slice::from_ref(&hash)

@@ -67,6 +67,7 @@ pub use work::{
 
 mod about;
 mod account;
+mod applet;
 #[cfg(feature = "adblock-qa")]
 mod blocker_bench;
 mod blocker_service;
@@ -2238,6 +2239,16 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             sync_library::sync_undo,
             sync_library::sync_removed,
             sync_library::sync_restore,
+            applet::applets_list,
+            applet::applet_pair,
+            applet::applet_sync_now,
+            applet::applet_open,
+            applet::applet_set_rect,
+            applet::applet_leave,
+            applet::applet_remove,
+            applet::applet_connections_list,
+            applet::applet_connection_save,
+            applet::applet_connection_remove,
             haptics::haptic,
             bookmark_call,
             time_call,
@@ -8845,6 +8856,8 @@ pub fn run() {
                 })?;
                 #[cfg(target_os = "macos")]
                 sync_settings::start(app.handle().clone(), store.clone(), &data_dir);
+                #[cfg(target_os = "macos")]
+                applet::start(app.handle(), &data_dir);
                 let startup = startup_recovery::begin(&data_dir);
                 let recovery_needed = match &startup {
                     Ok(attempt) => attempt.requires_recovery(),

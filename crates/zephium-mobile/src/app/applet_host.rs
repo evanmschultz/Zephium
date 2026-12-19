@@ -34,15 +34,17 @@ use super::pencil::uptime;
 use super::ui::{self, Button};
 use super::{applet_door, emit_notice, emit_state, scene, Shared};
 use crate::applet::calls::{self, Bucket, Call, CallId, Slots, SINCE_BYTES};
+use crate::applet::connections::usage::{Metered, UsageScan};
 use crate::applet::connections::{
-    self, Connection, ConnectionFile, ConnectionInfo, Key, KeyStore, OutsideRequest, Streams,
+    self, CapsChange, Connection, ConnectionFile, ConnectionInfo, Key, KeyStore, Meter,
+    OutsideRequest, Streams,
 };
 use crate::applet::copy::{offline_page, Copy, Updated};
 use crate::applet::link::{self, AppletLink, LinkError};
 use crate::applet::net::Https;
 use crate::applet::registry::{Opened, Registry};
 use crate::applet::store::{Status, Store};
-use crate::applet::{self as bridge, sync, AppletInfo, Clock, SystemClock, APPLET_SCHEME};
+use crate::applet::{self as bridge, sync, AppletInfo, Clock, DeviceClock, SystemClock};
 
 /// The event that carries the Applets list to the chrome after a change.
 pub(crate) const APPLETS_EVENT: &str = "mobile://applets";
@@ -79,6 +81,8 @@ struct Applet {
     copy: Copy,
     /// Its outside AI connections; the lock keeps one change at a time.
     connections: Mutex<ConnectionFile>,
+    /// Today's use of each connection, against its caps.
+    meter: Meter,
 }
 
 #[derive(Default)]
@@ -126,6 +130,7 @@ impl Hub {
                 store: Mutex::new(store),
                 copy: Copy::new(&paths.copy(), name),
                 connections: Mutex::new(ConnectionFile::new(paths.root())),
+                meter: Meter::new(paths.root()),
             })
         })
     }
@@ -218,8 +223,11 @@ pub(crate) fn start(app: &AppHandle, data_dir: &Path) {
     let spawned = std::thread::Builder::new()
         .name("zephium-applet-keys".into())
         .spawn(move || {
-            let here = |name: &str| sweep_hub.registry.get(name).is_some();
-            if let Err(error) = connections::delete_orphan_keys(sweep_hub.keys.as_ref(), here) {
+            // Not when the list of applets does not read: every key would
+            // look left behind.
+            if let Err(error) =
+                connections::sweep_orphan_keys(sweep_hub.keys.as_ref(), &sweep_hub.registry)
+            {
                 eprintln!("zephium-mobile: a left-behind connection key was not removed: {error}");
             }
         });
@@ -447,7 +455,13 @@ fn run_call(app: &AppHandle, job: DoorJob) {
                 Err(error) => return answer(Err(error)),
             };
             if request.stream {
-                return start_stream(app, &hub, job, id.clone(), connection, key, request);
+                let outside = Outside {
+                    applet,
+                    connection,
+                    key,
+                    request,
+                };
+                return start_stream(app, &hub, job, id.clone(), outside);
             }
             return side_call(
                 app,
@@ -455,14 +469,47 @@ fn run_call(app: &AppHandle, job: DoorJob) {
                 job,
                 id.clone(),
                 applet,
-                move |_| connections::send(&Https, &connection, &key, &request),
+                move |applet| {
+                    // Counted once it has a slot, as it is sent.
+                    applet
+                        .meter
+                        .admit(&connection.name, connection.caps, &DeviceClock)?;
+                    let (answer, tokens) =
+                        connections::send_counted(&Https, &connection, &key, &request)?;
+                    count_tokens(applet, &connection.name, tokens);
+                    Ok(answer)
+                },
             );
         }
         Call::ConnectionsCancel { stream } => Ok(Value::Bool(
             lock(&hub.streams).cancel(stream, &tab, generation, &name),
         )),
+        Call::ConnectionsUsage { connection } => lock(&applet.connections)
+            .load()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|c| c.name == connection)
+                    .ok_or_else(|| {
+                        format!("connections.usage: no connection is named {connection}")
+                    })
+            })
+            .and_then(|c| {
+                serde_json::to_value(applet.meter.usage(&c.name, c.caps, &DeviceClock))
+                    .map_err(|e| e.to_string())
+            }),
     };
     answer(result);
+}
+
+/// Adds an answer's tokens to today's count; a count that cannot be kept
+/// is said in the log, and the answer still goes to the page.
+fn count_tokens(applet: &Applet, connection: &str, tokens: Option<u64>) {
+    let Some(tokens) = tokens else {
+        return;
+    };
+    if let Err(error) = applet.meter.add_tokens(connection, tokens, &DeviceClock) {
+        eprintln!("zephium-mobile: an outside answer's tokens were not counted: {error}");
+    }
 }
 
 /// The connection a page's outside request names, and its key.
@@ -494,15 +541,22 @@ fn outside_target(
 /// Opens a streamed outside request on its own thread: the call settles
 /// with `{status, headers, streamId}` once the head is read, then each part
 /// goes to the same document as an `applet-stream` event.
-fn start_stream(
-    app: &AppHandle,
-    hub: &Arc<Hub>,
-    job: DoorJob,
-    id: CallId,
+/// A streamed outside request: the applet that asks, the connection it
+/// goes under, its key and the request.
+struct Outside {
+    applet: Arc<Applet>,
     connection: Connection,
     key: Key,
     request: OutsideRequest,
-) {
+}
+
+fn start_stream(app: &AppHandle, hub: &Arc<Hub>, job: DoorJob, id: CallId, outside: Outside) {
+    let Outside {
+        applet,
+        connection,
+        key,
+        request,
+    } = outside;
     let started = lock(&hub.streams).start(&job.tab, job.generation, &job.name);
     let (stream, cancelled) = match started {
         Ok(started) => started,
@@ -521,6 +575,15 @@ fn start_stream(
             let send = |script: String| {
                 applet_door::reply(&thread_app, tab.clone(), generation, name.clone(), script);
             };
+            // Counted once it has a stream, as it is sent.
+            if let Err(error) = applet
+                .meter
+                .admit(&connection.name, connection.caps, &DeviceClock)
+            {
+                lock(&thread_hub.streams).end(stream);
+                send(calls::settle_script(&thread_id, &Err(error)));
+                return;
+            }
             // The closer is kept once the socket is connected, so a cancel
             // also ends the TLS handshake, the upload and the wait for the
             // answer's head.
@@ -541,8 +604,13 @@ fn start_stream(
                 Ok(mut open) => {
                     let head = connections::stream_head_json(&open, stream);
                     send(calls::settle_script(&thread_id, &Ok(head)));
+                    // The parts pass on unchanged; their usage is read.
+                    let mut metered = Metered {
+                        parts: open.parts.as_mut(),
+                        scan: UsageScan::default(),
+                    };
                     connections::pump(
-                        open.parts.as_mut(),
+                        &mut metered,
                         stream,
                         request.binary,
                         &cancelled,
@@ -550,6 +618,7 @@ fn start_stream(
                         &mut |detail| send(calls::stream_event_script(&detail)),
                     );
                     lock(&thread_hub.streams).end(stream);
+                    count_tokens(&applet, &connection.name, metered.scan.finish());
                 }
             }
         });
@@ -1008,19 +1077,20 @@ pub(crate) async fn applet_sync_now(app: AppHandle, name: String) -> Reply<Apple
     .map_err(|error| error.to_string())?
 }
 
-/// Opens applet `name` in a new tab.
+/// Brings applet `name` to the front over the whole screen: its tab when
+/// it has one, so it is as it was left, else a new one. Returns the tab's id.
 #[tauri::command]
 pub(crate) fn applet_open(app: AppHandle, name: String) -> Reply<String> {
     let hub = hub(&app).ok_or("the applet host is not ready")?;
     hub.registry.get(&name).ok_or("this applet is not added")?;
-    let url = format!("{APPLET_SCHEME}://{name}/");
     let id = app
         .state::<Shared>()
         .model()
-        .open(&url, false)
+        .open_applet(&name)
         .map_err(|e| e.to_string())?;
     pages::refresh(&app);
     emit_state(&app);
+    pages::focus_active(&app);
     Ok(id)
 }
 
@@ -1037,23 +1107,44 @@ pub(crate) fn applet_remove(app: AppHandle, name: String) -> Reply<()> {
         if let Err(error) = connections::delete_applet_keys(&name, hub.keys.as_ref()) {
             eprintln!("zephium-mobile: a connection key of {name} was not removed: {error}");
         }
+        // Its tab goes too: no list shows it, and a new pairing of the
+        // same name must not find the old page in it.
+        let tab = app
+            .state::<Shared>()
+            .model()
+            .applet_tab(&name)
+            .map(str::to_owned);
+        if let Some(tab) = tab {
+            if let Err(error) = super::ops::close_tab(&app, tab) {
+                eprintln!("zephium-mobile: the removed applet's tab was not closed: {error}");
+            }
+        }
     }
     emit_list(&app);
     removed
 }
 
-/// Applet `name`'s outside AI connections, for Settings: names and bases,
-/// never a key.
+/// Applet `name`'s outside AI connections, for Settings: names, bases,
+/// caps and today's use, never a key.
 #[tauri::command(async)]
 pub(crate) fn applet_connections_list(app: AppHandle, name: String) -> Reply<Vec<ConnectionInfo>> {
     let hub = hub(&app).ok_or("the applet host is not ready")?;
     let applet = hub.applet(&name)?;
     let list = lock(&applet.connections).load()?;
-    Ok(list.iter().map(ConnectionInfo::from).collect())
+    Ok(shown(&applet, &list))
+}
+
+/// The connections as Settings shows them, with today's use.
+fn shown(applet: &Applet, list: &[Connection]) -> Vec<ConnectionInfo> {
+    list.iter()
+        .map(|c| ConnectionInfo::with_usage(c, &applet.meter, &DeviceClock))
+        .collect()
 }
 
 /// Adds or changes connection `name` of `applet`. `key` may be left out
-/// to keep the present one, unless the server changes.
+/// to keep the present one, unless the server changes. `token_cap` and
+/// `request_cap` (a day; 0: no cap) left out keep the present ones, or
+/// the defaults.
 #[tauri::command(async)]
 pub(crate) fn applet_connection_save(
     app: AppHandle,
@@ -1061,17 +1152,24 @@ pub(crate) fn applet_connection_save(
     name: String,
     base: String,
     key: Option<String>,
+    token_cap: Option<u64>,
+    request_cap: Option<u64>,
 ) -> Reply<Vec<ConnectionInfo>> {
     let hub = hub(&app).ok_or("the applet host is not ready")?;
     let opened = hub.applet(&applet)?;
-    let list = lock(&opened.connections).save_one(
+    let caps = CapsChange {
+        tokens: token_cap,
+        requests: request_cap,
+    };
+    let list = lock(&opened.connections).save_one_with_caps(
         &applet,
         hub.keys.as_ref(),
         &name,
         &base,
         key.as_deref(),
+        caps,
     )?;
-    Ok(list.iter().map(ConnectionInfo::from).collect())
+    Ok(shown(&opened, &list))
 }
 
 /// Removes connection `name` of `applet` and its key.
@@ -1084,5 +1182,5 @@ pub(crate) fn applet_connection_remove(
     let hub = hub(&app).ok_or("the applet host is not ready")?;
     let opened = hub.applet(&applet)?;
     let list = lock(&opened.connections).remove_one(&applet, hub.keys.as_ref(), &name)?;
-    Ok(list.iter().map(ConnectionInfo::from).collect())
+    Ok(shown(&opened, &list))
 }

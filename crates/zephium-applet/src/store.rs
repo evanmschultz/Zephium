@@ -628,7 +628,7 @@ fn write_synced(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::applet::registry::Registry;
+    use crate::registry::Registry;
     use serde_json::json;
 
     pub(crate) fn open(dir: &Path) -> (AppletPaths, Store) {

@@ -22,6 +22,7 @@
     onSelect,
     extras,
     trailing,
+    underSpaces,
   }: {
     pinned: SidebarEntry[];
     today: SidebarEntry[];
@@ -31,6 +32,8 @@
     extras?: Snippet;
     /** Drawn after the open tabs, inside the scroller. */
     trailing?: Snippet;
+    /** Drawn under the spaces, above the tabs: applets. */
+    underSpaces?: Snippet;
   } = $props();
 
   const selection = new TabSelection();
@@ -94,6 +97,7 @@
      sidebar the plus sits at the end of the rail (see SpaceBar); without
      spaces new tabs join the bottom of the list, so the plus follows them. -->
 {#if spaced}<SpaceBar {extras} onOpenChange={(open) => (spacePanelOpen = open)} />{/if}
+{@render underSpaces?.()}
 
 <div
   bind:this={stage}

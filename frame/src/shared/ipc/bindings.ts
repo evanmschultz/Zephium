@@ -708,6 +708,46 @@ export const commands = {
 	 *  False when the record is gone or the browser could not.
 	 */
 	syncRestore: (id: string) => __TAURI_INVOKE<boolean>("sync_restore", { id }),
+	/**  The paired applets. */
+	appletsList: () => __TAURI_INVOKE<AppletSummary[]>("applets_list"),
+	/**
+	 *  A link pasted in Settings: checked, then a native dialog asks the person
+	 *  to confirm before anything is kept.
+	 */
+	appletPair: (link: string) => __TAURI_INVOKE<AppletPairing>("applet_pair", { link }),
+	/**  One sync round now; entries the server refused go again. */
+	appletSyncNow: (name: string) => __TAURI_INVOKE<AppletSynced>("applet_sync_now", { name }),
+	/**
+	 *  Shows applet `name` over `rect` of the main window (CSS px from its top
+	 *  left), takes every page off the stage and gives the applet keyboard
+	 *  focus. Its view is made once and kept while hidden, so the page keeps its
+	 *  state. `from_page`: the keyboard was in a page, so it goes back there
+	 *  when the person leaves; otherwise it goes back to the chrome.
+	 */
+	appletOpen: (name: string, rect: AppletRect, fromPage: boolean) => __TAURI_INVOKE<AppletDone>("applet_open", { name, rect, fromPage }),
+	/**  Moves the applet that shows to `rect`. False when none shows. */
+	appletSetRect: (rect: AppletRect) => __TAURI_INVOKE<boolean>("applet_set_rect", { rect }),
+	/**
+	 *  Hides the applet that shows, puts the pages back on the stage and gives
+	 *  the keyboard back to where it was. The view stays, so the applet opens
+	 *  again as it was. The chrome hears `applet.left` as a UI command, as it
+	 *  does when the person leaves by the menu.
+	 */
+	appletLeave: () => __TAURI_INVOKE<boolean>("applet_leave"),
+	/**
+	 *  Removes applet `name`, every file it kept here and the keys of its
+	 *  outside connections. The chrome asks first.
+	 */
+	appletRemove: (name: string) => __TAURI_INVOKE<AppletDone>("applet_remove", { name }),
+	/**  Applet `name`'s outside AI connections: names and bases, never a key. */
+	appletConnectionsList: (name: string) => __TAURI_INVOKE<AppletConnections>("applet_connections_list", { name }),
+	/**
+	 *  Adds or changes connection `name` of `applet`. `key` may be left out to
+	 *  keep the present one, unless the server changes.
+	 */
+	appletConnectionSave: (applet: string, name: string, base: string, key: string | null) => __TAURI_INVOKE<AppletConnections>("applet_connection_save", { applet, name, base, key }),
+	/**  Removes connection `name` of `applet` and its key. */
+	appletConnectionRemove: (applet: string, name: string) => __TAURI_INVOKE<AppletConnections>("applet_connection_remove", { applet, name }),
 	haptic: (kind: HapticKind) => __TAURI_INVOKE<void>("haptic", { kind }),
 	/**  The Bookmarks panel's reads and writes, scoped to the focused profile. */
 	bookmarkCall: (expectedProfile: string, call: BookmarkCall) => __TAURI_INVOKE<BookmarkResponse>("bookmark_call", { expectedProfile, call }),
@@ -1071,6 +1111,60 @@ export type AccountV1 = {
 	/**  Hosted calls whose charge was not confirmed when they ended. */
 	unsettled: AccountRequestV1[],
 };
+
+/**  One outside AI connection as Settings shows it: never its key. */
+export type AppletConnection = {
+	name: string,
+	/**  The https address and path prefix, such as https://api.openai.com/v1. */
+	base: string,
+};
+
+/**  An applet's outside AI connections after a read or a change. */
+export type AppletConnections = { kind: "list"; connections: AppletConnection[] } | { kind: "refused"; message: string };
+
+/**  The answer of a command that changes one applet. */
+export type AppletDone = { kind: "done" } | { kind: "refused"; message: string };
+
+/**  How a pasted pairing link ended. */
+export type AppletPairing =
+/**  The person confirmed and the applet is kept; `message` says so. */
+{ kind: "paired"; message: string } |
+/**  The person said no in the native dialog. */
+{ kind: "cancelled" } |
+/**  The link or the pairing was refused; `message` says why. */
+{ kind: "refused"; message: string };
+
+/**  Where an applet view sits: CSS px from the main window's top left. */
+export type AppletRect = {
+	x: number | null,
+	y: number | null,
+	width: number | null,
+	height: number | null,
+};
+
+/**  One paired applet as Settings shows it. */
+export type AppletSummary = {
+	name: string,
+	/**  The applet server's name and port, as a person reads it. */
+	server: string,
+	/**  When the last sync round finished, in Unix milliseconds. */
+	last_sync_at: number | null,
+	last_error: string | null,
+	/**  Notes and files made here that the server has not taken yet. */
+	pending_entries: number,
+	pending_blobs: number,
+	syncing: boolean,
+	/**  A copy of the applet is on this Mac, so it opens offline. */
+	ready: boolean,
+	/**
+	 *  It held the window when Zephium last closed, or holds it now: the
+	 *  chrome opens it again as it starts.
+	 */
+	resume?: boolean,
+};
+
+/**  One applet after a sync the person asked for. */
+export type AppletSynced = { kind: "synced"; applet: AppletSummary } | { kind: "refused"; message: string };
 
 /**
  *  Stable diagnostics classification. Native/parser text and filter content

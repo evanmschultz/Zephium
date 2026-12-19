@@ -3,7 +3,8 @@
 //! local change log, and syncs them with its own server over Tailscale HTTPS.
 //!
 //! Everything here is plain data and files, tested on any host; the iOS glue
-//! is in `app/applet_*.rs`.
+//! is in `crates/zephium-mobile/src/app/applet_*.rs`, which reaches this crate
+//! as `zephium_mobile::applet`.
 //!
 //! - [`link`]: the `zephium-applet://pair?...` link and the words of its dialog.
 //! - [`registry`]: the paired applets and where each one's files live.
@@ -25,6 +26,9 @@
 pub mod calls;
 pub mod connections;
 pub mod copy;
+#[cfg(target_vendor = "apple")]
+mod device_clock;
+pub mod files;
 pub mod link;
 pub mod manifest;
 pub mod net;
@@ -33,6 +37,9 @@ pub mod store;
 pub mod sync;
 pub mod wire;
 
+#[cfg(target_vendor = "apple")]
+pub use device_clock::DeviceClock;
+
 #[cfg(test)]
 mod fake_server;
 #[cfg(test)]
@@ -40,6 +47,21 @@ mod scenario_tests;
 
 /// The scheme an applet's page is served under: `applet://<name>/`.
 pub const APPLET_SCHEME: &str = "applet";
+
+/// The website data store an applet's page keeps its storage in, on a host
+/// that gives each applet one (the Mac): one for each applet and server, so
+/// a page from a new server never reads what the old server's page kept.
+pub fn store_id(name: &str, origin: &str) -> [u8; 16] {
+    let mut input = Vec::with_capacity(32 + name.len() + origin.len());
+    input.extend_from_slice(b"zephium-applet-store\0");
+    input.extend_from_slice(name.as_bytes());
+    input.push(0);
+    input.extend_from_slice(origin.as_bytes());
+    let digest = ring::digest::digest(&ring::digest::SHA256, &input);
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest.as_ref()[..16]);
+    id
+}
 
 /// Whether `url` is an applet page address, `applet://<name>/...`.
 pub fn is_applet_url(url: &str) -> bool {
@@ -404,5 +426,16 @@ mod tests {
         assert!(is_sha256_hex(&hash));
         assert!(!is_sha256_hex(&hash.to_uppercase()));
         assert!(!is_sha256_hex(&hash[1..]));
+    }
+
+    #[test]
+    fn each_applet_and_server_has_a_store_of_its_own() {
+        let lara = store_id("lara", "https://mac.tail1.ts.net");
+        assert_eq!(lara, store_id("lara", "https://mac.tail1.ts.net"));
+        assert_ne!(lara, store_id("lara", "https://other.tail1.ts.net"));
+        assert_ne!(lara, store_id("notes", "https://mac.tail1.ts.net"));
+        // The parts cannot run into each other.
+        assert_ne!(store_id("ab", "c"), store_id("a", "bc"));
+        assert_ne!(lara, [0; 16]);
     }
 }

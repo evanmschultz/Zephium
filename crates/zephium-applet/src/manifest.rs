@@ -209,7 +209,7 @@ pub(crate) mod tests {
         json!({
             "v": 1, "name": "lara", "version": "0123456789abcdef", "entry": "index.html",
             "files": files.iter().map(|(path, bytes, kind)| json!({
-                "path": path, "sha256": crate::applet::sha256_hex(bytes), "size": bytes.len(), "type": kind,
+                "path": path, "sha256": crate::sha256_hex(bytes), "size": bytes.len(), "type": kind,
             })).collect::<Vec<_>>(),
         })
     }

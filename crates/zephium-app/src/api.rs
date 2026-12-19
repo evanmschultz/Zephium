@@ -579,6 +579,12 @@ pub enum Command {
     },
     /// Hides the pane; its tab keeps every page state.
     WorkPaneHide,
+    /// Fork: how much of the window an applet takes (`shell::applet_stage`).
+    AppletStageSet {
+        stage: crate::shell::AppletStage,
+        /// Leaving: the page in front takes the keyboard back.
+        focus_page: bool,
+    },
     BrowserChromeRestored {
         revision: u64,
         applied: bool,

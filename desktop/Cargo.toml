@@ -205,3 +205,6 @@ objc2-user-notifications = "0.3"
 objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
 raw-window-handle.workspace = true
 zephium-sync = { path = "../crates/zephium-sync", version = "=0.1.0" }
+zephium-applet = { path = "../crates/zephium-applet", version = "=0.1.0" }
+wry.workspace = true
+security-framework = { version = "=3.7.0", default-features = false }

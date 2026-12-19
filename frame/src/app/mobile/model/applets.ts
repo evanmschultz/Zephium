@@ -1,4 +1,4 @@
-import type { AppletInfo } from "../ipc";
+import type { AppletInfo, ConnectionUsage } from "../ipc";
 
 /** The scheme an applet's server prints its pairing link in. */
 const PREFIX = "zephium-applet://pair?";
@@ -48,6 +48,53 @@ export function isConnectionBase(text: string): boolean {
     !base.includes("#") &&
     /^[A-Za-z0-9\-._~/]*$/u.test(url.pathname)
   );
+}
+
+/** The caps a new connection gets, a day; native's defaults. */
+export const DEFAULT_TOKEN_CAP = 2_000_000;
+export const DEFAULT_REQUEST_CAP = 2_000;
+/** The highest caps native takes. */
+export const MAX_TOKEN_CAP = 1_000_000_000_000;
+export const MAX_REQUEST_CAP = 10_000_000;
+
+/**
+ * A daily cap as the person typed it: a whole number, digits with optional
+ * thousands separators ("," " " or "_"), at most `max`. 0 means no cap.
+ * Null when it does not read.
+ */
+export function parseCap(text: string, max: number): number | null {
+  const plain = text.trim().replace(/[, _]/gu, "");
+  if (!/^\d{1,13}$/u.test(plain)) return null;
+  const value = Number(plain);
+  return value <= max ? value : null;
+}
+
+/** A count as people read it: 2,000,000. */
+export function formatCount(n: number): string {
+  return n.toLocaleString("en-US");
+}
+
+/** Whether today's use reached either cap, so the next request is refused. */
+export function capReached(usage: ConnectionUsage): boolean {
+  return (
+    (usage.tokenCap > 0 && usage.tokensToday >= usage.tokenCap) ||
+    (usage.requestCap > 0 && usage.requestsToday >= usage.requestCap)
+  );
+}
+
+/**
+ * The applet a tab's address names (`applet://<name>/…`), or null: the same
+ * rule as native's `applet_name_of`. An applet's tab is in no space; it
+ * fills the screen while in front.
+ */
+export function appletNameOf(url: string): string | null {
+  const match = /^applet:\/\/([a-z][a-z0-9-]{0,31})(?=[/?#]|$)/iu.exec(url);
+  const name = match?.[1];
+  return name && /^[a-z][a-z0-9-]*$/u.test(name) ? name : null;
+}
+
+export function isAppletUrl(url: string): boolean {
+  return appletNameOf(url) !== null;
 }
 
 /** What is on this device only: notes and files not yet on the server. */
